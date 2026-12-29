@@ -3,13 +3,17 @@
  * Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
  *
  * pg_warp PostgreSQL extension entrypoint (_PG_init), GUCs, shared-memory
- * hooks, commit/abort/savepoint transaction callbacks, planner_hook
- * registration, and warp.status().
+ * hooks, object_access_hook (DROP EXTENSION teardown), commit/abort/prepare/
+ * savepoint transaction callbacks, planner_hook registration, and warp.status().
  */
 
 #include "pg_warp_internal.h"
 
 #include "access/xact.h"
+#include "catalog/objectaccess.h"
+#include "catalog/pg_database.h"
+#include "catalog/pg_extension.h"
+#include "commands/extension.h"
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "storage/ipc.h"
@@ -26,25 +30,26 @@ PG_MODULE_MAGIC;
 bool   pg_warp_guc_accelerate = false;
 double pg_warp_guc_min_cost = 100.0;
 bool   pg_warp_guc_allow_cpp_udf = false;
-bool  pg_warp_guc_allow_local_io = false;
-bool  pg_warp_guc_zygote = true;
-int   pg_warp_guc_zygote_cache_size = 512;
-int   pg_warp_guc_threads = 0;
-char *pg_warp_guc_backend = NULL;
-char *pg_warp_guc_warpdb_lib_path = NULL;
-char *pg_warp_guc_warpcc_lib_path = NULL;
+bool   pg_warp_guc_allow_local_io = false;
+bool   pg_warp_guc_zygote = true;
+int    pg_warp_guc_zygote_cache_size = 512;
+int    pg_warp_guc_threads = 0;
+char  *pg_warp_guc_backend = NULL;
+char  *pg_warp_guc_warpdb_lib_path = NULL;
+char  *pg_warp_guc_warpcc_lib_path = NULL;
 
-/* Track 2 incremental/continuous sync GUCs */
-bool  pg_warp_guc_sync_worker = true;
-char *pg_warp_guc_sync_database = NULL;
-int   pg_warp_guc_sync_interval_ms = 100;
-char *pg_warp_guc_sync_mode = NULL;
-int   pg_warp_guc_max_staleness_ms = 0;
-int   pg_warp_guc_sync_wait_ms = 0;
-int   pg_warp_guc_incremental_max_rows = 50000;
-int   pg_warp_guc_compact_wal_rows = 8192;
+/* Incremental/continuous sync GUCs */
+bool   pg_warp_guc_sync_worker = true;
+char  *pg_warp_guc_sync_database = NULL;
+int    pg_warp_guc_sync_interval_ms = 100;
+char  *pg_warp_guc_sync_mode = NULL;
+int    pg_warp_guc_max_staleness_ms = 0;
+int    pg_warp_guc_sync_wait_ms = 0;
+int    pg_warp_guc_incremental_max_rows = 50000;
+int    pg_warp_guc_compact_wal_rows = 8192;
 
 planner_hook_type pg_warp_prev_planner_hook = NULL;
+static object_access_hook_type pg_warp_prev_object_access_hook = NULL;
 
 extern void pg_warp_install_shmem_hooks(void);
 
@@ -61,13 +66,63 @@ check_sync_mode_guc(char **newval, void **extra, GucSource source)
     return false;
 }
 
+static bool
+check_backend_guc(char **newval, void **extra, GucSource source)
+{
+    (void) extra;
+    (void) source;
+    if (!newval || !*newval)
+        return false;
+    const char *v = *newval;
+    if (v[0] == '\0' ||
+        strcmp(v, "warpcc-jit") == 0 ||
+        strcmp(v, "warpcc") == 0 ||
+        strcmp(v, "ftlc") == 0 ||
+        strcmp(v, "clang") == 0 ||
+        strcmp(v, "gcc") == 0 ||
+        strcmp(v, "g++") == 0 ||
+        strcmp(v, "eval") == 0)
+        return true;
+    GUC_check_errdetail("pg_warp.backend must be empty or one of: warpcc-jit, warpcc, ftlc, clang, gcc, g++, eval.");
+    return false;
+}
+
+static void
+pg_warp_object_access_hook(ObjectAccessType access, Oid classId, Oid objectId,
+                           int subId, void *arg)
+{
+    if (pg_warp_prev_object_access_hook)
+        pg_warp_prev_object_access_hook(access, classId, objectId, subId, arg);
+
+    if (access == OAT_DROP && classId == ExtensionRelationId && OidIsValid(objectId))
+    {
+        char *ext_name = get_extension_name(objectId);
+        if (ext_name)
+        {
+            if (strcmp(ext_name, "pg_warp") == 0)
+                pg_warp_tx_queue_extension_drop();
+            pfree(ext_name);
+        }
+    }
+    else if (access == OAT_DROP && classId == DatabaseRelationId && OidIsValid(objectId))
+    {
+        pg_warp_shmem_request_sync_worker_stop(objectId);
+        pg_warp_shmem_clear_database(objectId);
+        pg_warp_remove_db_dir(objectId);
+    }
+}
+
 static void
 pg_warp_xact_callback(XactEvent event, void *arg)
 {
     (void) arg;
-    if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_PARALLEL_COMMIT)
+    if (event == XACT_EVENT_COMMIT)
     {
         pg_warp_tx_on_commit();
+    }
+    else if (event == XACT_EVENT_PREPARE)
+    {
+        pg_warp_tx_on_prepare();
     }
     else if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT)
     {
@@ -173,7 +228,7 @@ _PG_init(void)
         "",
         PGC_USERSET,
         0,
-        NULL,
+        check_backend_guc,
         NULL,
         NULL);
 
@@ -189,7 +244,7 @@ _PG_init(void)
         NULL,
         NULL);
 
-    /* Track 2 runtime GUCs (valid both preloaded and dynamically loaded) */
+    /* Runtime sync GUCs (valid both preloaded and dynamically loaded) */
     DefineCustomIntVariable(
         "pg_warp.sync_interval_ms",
         "Background micro-batch flush interval in milliseconds for pg_warp_sync.",
@@ -343,14 +398,17 @@ _PG_init(void)
             pg_warp_register_zygote_worker();
         if (pg_warp_guc_sync_worker && pg_warp_guc_sync_database && pg_warp_guc_sync_database[0])
             pg_warp_register_boot_sync_worker();
-    }
 
-    MarkGUCPrefixReserved("pg_warp");
+        MarkGUCPrefixReserved("pg_warp");
+    }
 
     pg_warp_register_custom_scan();
 
     pg_warp_prev_planner_hook = planner_hook;
     planner_hook = pg_warp_planner_hook;
+
+    pg_warp_prev_object_access_hook = object_access_hook;
+    object_access_hook = pg_warp_object_access_hook;
 
     RegisterXactCallback(pg_warp_xact_callback, NULL);
     RegisterSubXactCallback(pg_warp_subxact_callback, NULL);
@@ -378,41 +436,44 @@ pg_warp_status(PG_FUNCTION_ARGS)
 
     initStringInfo(&buf);
     appendStringInfo(&buf,
-        "{\"version\":\"0.4.0\","
+        "{\"version\":\"0.5.0\","
         "\"libwarpdb_available\":%s,"
         "\"zygote_socket_active\":%s,"
         "\"shmem_active\":%s,"
         "\"logical_wal_available\":%s,"
         "\"sync_worker_active\":%s,"
         "\"sync_worker_pid\":%d,"
-        "\"sync_worker_mode\":\"%s\","
-        "\"sync_worker_batches\":%llu,"
-        "\"sync_worker_rows\":%llu,"
-        "\"sync_mode\":\"%s\","
-        "\"max_staleness_ms\":%d,"
-        "\"accelerate\":%s,"
-        "\"min_cost\":%.2f,"
-        "\"allow_cpp_udf\":%s,"
-        "\"allow_local_io\":%s,"
-        "\"threads\":%d,"
-        "\"backend\":\"%s\"}",
+        "\"sync_worker_mode\":",
         (api && api->available) ? "true" : "false",
         zygote_ok ? "true" : "false",
         shmem_ok ? "true" : "false",
         logical_ok ? "true" : "false",
         worker_active ? "true" : "false",
-        (int) worker_pid,
-        worker_active ? (worker_logical ? "logical" : "replica") : "inactive",
+        (int) worker_pid);
+    pg_warp_append_json_str(&buf, worker_active ? (worker_logical ? "logical" : "replica") : "inactive");
+    appendStringInfo(&buf,
+        ",\"sync_worker_batches\":%llu,"
+        "\"sync_worker_rows\":%llu,"
+        "\"sync_mode\":",
         (unsigned long long) worker_batches,
-        (unsigned long long) worker_rows,
-        (pg_warp_guc_sync_mode && pg_warp_guc_sync_mode[0]) ? pg_warp_guc_sync_mode : "strict",
+        (unsigned long long) worker_rows);
+    pg_warp_append_json_str(&buf, (pg_warp_guc_sync_mode && pg_warp_guc_sync_mode[0]) ? pg_warp_guc_sync_mode : "strict");
+    appendStringInfo(&buf,
+        ",\"max_staleness_ms\":%d,"
+        "\"accelerate\":%s,"
+        "\"min_cost\":%.2f,"
+        "\"allow_cpp_udf\":%s,"
+        "\"allow_local_io\":%s,"
+        "\"threads\":%d,"
+        "\"backend\":",
         pg_warp_guc_max_staleness_ms,
         pg_warp_guc_accelerate ? "true" : "false",
         pg_warp_guc_min_cost,
         pg_warp_guc_allow_cpp_udf ? "true" : "false",
         pg_warp_guc_allow_local_io ? "true" : "false",
-        pg_warp_guc_threads,
-        (pg_warp_guc_backend && pg_warp_guc_backend[0]) ? pg_warp_guc_backend : "default");
+        pg_warp_guc_threads);
+    pg_warp_append_json_str(&buf, (pg_warp_guc_backend && pg_warp_guc_backend[0]) ? pg_warp_guc_backend : "default");
+    appendStringInfoChar(&buf, '}');
 
     res = DirectFunctionCall1(jsonb_in, CStringGetDatum(buf.data));
     pfree(buf.data);

@@ -17,7 +17,9 @@
 static bool
 warpjit_collation_is_deterministic(Oid collid)
 {
-    if (collid == InvalidOid || collid == C_COLLATION_OID)
+    if (collid == InvalidOid)
+        return false;
+    if (collid == C_COLLATION_OID)
         return true;
 
     return get_collation_isdeterministic(collid);
@@ -393,7 +395,7 @@ emit_float_binop(
     else if (strcmp(kind, "div") == 0)
     {
         warpjit_buf_printf(b,
-            "    if (__builtin_expect(b == %s, 0)) warpjit_err_div_zero();\n"
+            "    if (__builtin_expect(b == %s && !__builtin_isnan(a), 0)) warpjit_err_div_zero();\n"
             "    %s r = a / b;\n"
             "    if (__builtin_expect(__builtin_isinf(r) && !__builtin_isinf(a) && !__builtin_isinf(b), 0))\n"
             "      warpjit_err_float_overflow();\n"
@@ -517,12 +519,12 @@ warpjit_op_emit_func(
                 return true;
             case F_FLOAT4UM:
                 warpjit_buf_printf(b,
-                    "  { float a = d2f4(%s); %s = f42d(a != 0.0f ? -a : 0.0f); %s = 0; }\n",
+                    "  { float a = d2f4(%s); %s = f42d(-a); %s = 0; }\n",
                     a0_val, res_val, res_null);
                 return true;
             case F_FLOAT8UM:
                 warpjit_buf_printf(b,
-                    "  { double a = d2f8(%s); %s = f82d(a != 0.0 ? -a : 0.0); %s = 0; }\n",
+                    "  { double a = d2f8(%s); %s = f82d(-a); %s = 0; }\n",
                     a0_val, res_val, res_null);
                 return true;
             case F_FLOAT4ABS:
@@ -796,26 +798,27 @@ warpjit_op_emit_func(
             if (!allow_fallback_fcinfo)
                 return false;
             warpjit_buf_printf(b,
-                "  { u8 eq_%d = 0;\n"
-                "    if (__builtin_expect(wj_text_eq_fast(%s, %s, &eq_%d), 1)) {\n"
+                "  { Datum ta_%d = %s; Datum tb_%d = %s; u8 eq_%d = 0;\n"
+                "    if (__builtin_expect(wj_text_eq_fast(ta_%d, tb_%d, &eq_%d), 1)) {\n"
                 "      %s = (Datum)(%s(u32)eq_%d); %s = 0;\n"
                 "    } else {\n"
-                "      u8* fc_%d = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
-                "      RD(Datum, fc_%d, OFF_FC_ARGS + 0 * SZ_NLDATUM + OFF_NL_VAL) = %s;\n"
-                "      RD(u8,    fc_%d, OFF_FC_ARGS + 0 * SZ_NLDATUM + OFF_NL_NULL) = 0;\n"
-                "      RD(Datum, fc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL) = %s;\n"
-                "      RD(u8,    fc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_NULL) = 0;\n"
-                "      RD(u8, fc_%d, OFF_FC_ISNULL) = 0;\n"
-                "      void* fn_%d = RD(void*, STEP(%d), OFF_ST_FUNC_FNADDR);\n"
-                "      %s = warpjit_call_pgfn(fn_%d, fc_%d); %s = RD(u8, fc_%d, OFF_FC_ISNULL);\n"
+                "      u8* ffc_%d = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
+                "      RD(Datum, ffc_%d, OFF_FC_ARGS + 0 * SZ_NLDATUM + OFF_NL_VAL) = ta_%d;\n"
+                "      RD(u8,    ffc_%d, OFF_FC_ARGS + 0 * SZ_NLDATUM + OFF_NL_NULL) = 0;\n"
+                "      RD(Datum, ffc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL) = tb_%d;\n"
+                "      RD(u8,    ffc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_NULL) = 0;\n"
+                "      RD(u8, ffc_%d, OFF_FC_ISNULL) = 0;\n"
+                "      void* ffn_%d = RD(void*, STEP(%d), OFF_ST_FUNC_FNADDR);\n"
+                "      %s = warpjit_call_pgfn(ffn_%d, ffc_%d); %s = RD(u8, ffc_%d, OFF_FC_ISNULL);\n"
                 "    }\n"
                 "  }\n",
-                stepno, a0_val, a1_val, stepno,
+                stepno, a0_val, stepno, a1_val, stepno,
+                stepno, stepno, stepno,
                 res_val, invert, stepno, res_null,
                 stepno, stepno,
-                stepno, a0_val,
+                stepno, stepno,
                 stepno,
-                stepno, a1_val,
+                stepno, stepno,
                 stepno,
                 stepno,
                 stepno, stepno,
@@ -847,7 +850,7 @@ warpjit_op_emit_func(
             }
             warpjit_buf_printf(b,
                 "  { Datum na_%d = %s; Datum nb_%d = %s; i32 cmp = 0;\n"
-                "    if (wj_num_short_cmp_fast(na_%d, nb_%d, &cmp)) [[likely]] {\n"
+                "    if (__builtin_expect(wj_num_short_cmp_fast(na_%d, nb_%d, &cmp), 1)) {\n"
                 "      %s = %s; %s = 0;\n"
                 "    } else {\n"
                 "      u8* ffc_%d = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
@@ -879,7 +882,7 @@ warpjit_op_emit_func(
                 return false;
             warpjit_buf_printf(b,
                 "  { Datum na_%d = %s; Datum nb_%d = %s; Datum nr_%d = 0;\n"
-                "    if (wj_num_short_add_fast(na_%d, nb_%d, &nr_%d)) [[likely]] {\n"
+                "    if (__builtin_expect(wj_num_short_add_fast(na_%d, nb_%d, &nr_%d), 1)) {\n"
                 "      %s = nr_%d; %s = 0;\n"
                 "    } else {\n"
                 "      u8* ffc_%d = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
@@ -976,8 +979,8 @@ warpjit_op_emit_agg_trans(
                 "          RD(Datum, pg_%d, OFF_PG_TVAL) = (Datum)v_%d;\n"
                 "          RD(u8, pg_%d, OFF_PG_TNULL) = 0;\n"
                 "        } else {\n"
-                "          i64 cur_%d = (i64)RD(Datum, pg_%d, OFF_PG_TVAL);\n"
-                "          RD(Datum, pg_%d, OFF_PG_TVAL) = (Datum)(cur_%d + v_%d);\n"
+                "          u64 cur_%d = (u64)RD(Datum, pg_%d, OFF_PG_TVAL);\n"
+                "          RD(Datum, pg_%d, OFF_PG_TVAL) = (Datum)(cur_%d + (u64)v_%d);\n"
                 "        }\n"
                 "      }\n",
                 stepno, stepno, stepno,

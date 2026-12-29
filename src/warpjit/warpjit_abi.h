@@ -13,6 +13,10 @@
 
 #include "postgres.h"
 
+#ifdef WORDS_BIGENDIAN
+#error "warpjit requires a little-endian host"
+#endif
+
 #include "access/htup_details.h"
 #include "access/tupdesc.h"
 #include "executor/execExpr.h"
@@ -34,8 +38,9 @@ StaticAssertDecl(sizeof(Datum) == 8, "warpjit requires 64-bit Datum");
 StaticAssertDecl(sizeof(bool) == 1, "warpjit requires 1-byte bool");
 StaticAssertDecl(sizeof(AttrNumber) == 2, "warpjit requires 2-byte AttrNumber");
 StaticAssertDecl(sizeof(Oid) == 4, "warpjit requires 4-byte Oid");
+StaticAssertDecl(sizeof(size_t) == sizeof(unsigned long), "warpjit requires LP64 size_t == unsigned long");
 
-/* Dynamic string builder for generated zero-header C++23 source */
+/* Dynamic string builder for generated zero-header C23 source */
 typedef struct WarpJitBuf
 {
     char   *data;
@@ -88,7 +93,7 @@ typedef struct WarpJitModBox
     int32_t       refcount;
 } WarpJitModBox;
 
-/* Cached compiled expression function (L1 backend LRU cache) */
+/* Cached compiled expression function (O(1) hash bucket + intrusive LRU) */
 typedef struct WarpJitCacheEntry
 {
     WarpJitKey                key;
@@ -97,6 +102,7 @@ typedef struct WarpJitCacheEntry
     int32_t                   pin_count;
     struct WarpJitCacheEntry *prev;
     struct WarpJitCacheEntry *next;
+    struct WarpJitCacheEntry *hash_next;
 } WarpJitCacheEntry;
 
 /* Pending expression waiting for deferred batched first-call compilation */
@@ -104,6 +110,7 @@ typedef struct WarpJitPendingExpr
 {
     ExprState                  *state;
     WarpJitKey                  key;
+    int                         opt_level;
     char                       *fn_body;
     size_t                      fn_body_len;
     bool                        compiled;
@@ -115,6 +122,7 @@ typedef struct WarpJitPendingExpr
 typedef struct WarpJitContext
 {
     JitContext          base;           /* MUST be first field */
+    EState             *estate;
     ResourceOwner       resowner;
     WarpJitPendingExpr *pending_head;
     WarpJitPendingExpr *pending_tail;
@@ -122,7 +130,6 @@ typedef struct WarpJitContext
     WarpJitCacheEntry **pinned;
     int                 n_pinned;
     int                 cap_pinned;
-    bool                batch_done;
 } WarpJitContext;
 
 /* Global GUC settings (defined in warpjit_provider.c) */

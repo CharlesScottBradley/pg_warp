@@ -84,15 +84,16 @@ def test_upgrade_htap_groupby_partitions_cancel_replica(root: Path, libwarpdb: s
             "pg_warp.incremental_max_rows": "5000",
         },
     ) as pg:
-        # 1. Verify upgrade path 0.3 -> 0.4 + default status()
+        # 1. Verify upgrade path 0.3 -> 0.4 -> 0.5 + default status()
         pg.psql("CREATE EXTENSION pg_warp VERSION '0.3';")
         pg.psql("ALTER EXTENSION pg_warp UPDATE TO '0.4';")
+        pg.psql("ALTER EXTENSION pg_warp UPDATE TO '0.5';")
         ext_ver = pg.query_rows("SELECT extversion FROM pg_extension WHERE extname = 'pg_warp';")
-        assert ext_ver == ["0.4"], f"Expected extversion 0.4, got {ext_ver}"
+        assert ext_ver == ["0.5"], f"Expected extversion 0.5, got {ext_ver}"
         st = json.loads(pg.query_rows("SELECT warp.status();")[0])
-        assert st["version"] == "0.4.0", f"Expected version 0.4.0, got {st}"
+        assert st["version"] == "0.5.0", f"Expected version 0.5.0, got {st}"
         assert abs(float(st["min_cost"]) - 100.0) < 1e-6, f"Expected default min_cost=100.0, got {st}"
-        print("  [PASS] ALTER EXTENSION pg_warp UPDATE TO '0.4' + default status (version=0.4.0, min_cost=100.0)")
+        print("  [PASS] ALTER EXTENSION pg_warp UPDATE 0.3 -> 0.4 -> 0.5 + default status (version=0.5.0, min_cost=100.0)")
 
         # 2. Cost-based HTAP routing with default pg_warp.min_cost = 100.0
         pg.psql(
@@ -128,7 +129,7 @@ def test_upgrade_htap_groupby_partitions_cancel_replica(root: Path, libwarpdb: s
         assert_parity(pg, q_rng, expect_customscan=False, tag="htap-small-range-default")
 
         # Full analytical aggregation routes to Custom Scan (WarpDB) under default min_cost=100!
-        q_agg = "SELECT region, count(*), round(sum(amount)::numeric, 2) FROM htap_tx GROUP BY region ORDER BY region;"
+        q_agg = "SELECT region, count(*), sum(amount) FROM htap_tx GROUP BY region ORDER BY region;"
         assert_parity(pg, q_agg, expect_customscan=True, tag="htap-agg-default")
 
         # Override min_cost = 0 forces PK lookup through Custom Scan (WarpDB)
@@ -140,7 +141,7 @@ def test_upgrade_htap_groupby_partitions_cancel_replica(root: Path, libwarpdb: s
         # 3. GROUP BY CASE & expression keys accelerated via Custom Scan (WarpDB) on WarpDB v2.1.2
         q_gb_case = (
             "SELECT CASE WHEN amount >= 400.0 THEN 'high' WHEN amount >= 200.0 THEN 'mid' ELSE 'low' END AS tier, "
-            "count(*), round(sum(amount)::numeric, 2) "
+            "count(*), sum(amount) "
             "FROM htap_tx "
             "GROUP BY CASE WHEN amount >= 400.0 THEN 'high' WHEN amount >= 200.0 THEN 'mid' ELSE 'low' END "
             "HAVING count(*) > 100 "
@@ -150,7 +151,7 @@ def test_upgrade_htap_groupby_partitions_cancel_replica(root: Path, libwarpdb: s
 
         q_gb_simple = (
             "SELECT CASE region WHEN 'NORTH' THEN 1 WHEN 'SOUTH' THEN 2 ELSE 3 END AS grp, "
-            "count(*), round(avg(amount)::numeric, 4) "
+            "count(*), avg(amount) "
             "FROM htap_tx GROUP BY 1 ORDER BY 1;"
         )
         assert_parity(pg, q_gb_simple, expect_customscan=True, tag="group-by-simple-case")
@@ -270,9 +271,9 @@ def test_upgrade_htap_groupby_partitions_cancel_replica(root: Path, libwarpdb: s
         # mid-flight even on fast Apple Silicon cores.
         pg.psql(
             """
-            CREATE TABLE cancel_a (k int4 NOT NULL, v int8 NOT NULL);
+            CREATE TABLE cancel_a (k int4 NOT NULL, v int4 NOT NULL);
             INSERT INTO cancel_a SELECT (g % 2), g FROM generate_series(1, 50000) g;
-            CREATE TABLE cancel_b (k int4 NOT NULL, w int8 NOT NULL);
+            CREATE TABLE cancel_b (k int4 NOT NULL, w int4 NOT NULL);
             INSERT INTO cancel_b SELECT (g % 2), g FROM generate_series(1, 50000) g;
             SELECT * FROM warp.warpdb_sync('cancel_a'::regclass);
             SELECT * FROM warp.warpdb_sync('cancel_b'::regclass);

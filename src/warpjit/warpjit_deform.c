@@ -4,8 +4,11 @@
  *
  * Unrolled fixed-offset tuple deforming emitter (slot_compile_deform)
  * for TTSOpsBufferHeapTuple, TTSOpsHeapTuple, and TTSOpsMinimalTuple,
- * with exact fallback to slot_getsomeattrs_int on NULLs, varlena,
+ * with exact fallback to slot_getsomeattrs_int on empty slots, NULLs,
  * or missing attributes (ALTER TABLE ADD COLUMN DEFAULT).
+ *
+ * Supports fixed-length leading column prefixes even when trailing columns
+ * are varwidth (HEAP_FAST_MASK checks HEAP_HASNULL only).
  */
 
 #include "warpjit_abi.h"
@@ -124,22 +127,24 @@ warpjit_deform_emit(
         return;
     }
 
-    TupleDesc desc = op->d.fetch.known_desc;
+    TupleDesc   desc = op->d.fetch.known_desc;
     const char *tup_off_macro = (op->d.fetch.kind == &TTSOpsMinimalTuple)
                                     ? "OFF_MTTS_TUPLE"
                                     : "OFF_HTTS_TUPLE";
     const char *slot_off_macro = (op->d.fetch.kind == &TTSOpsMinimalTuple)
-                                    ? "OFF_MTTS_OFF"
-                                    : "OFF_HTTS_OFF";
+                                     ? "OFF_MTTS_OFF"
+                                     : "OFF_HTTS_OFF";
+    bool char_is_signed = (((char) -1) < 0);
 
+    /* Guard ht != NULL && th != NULL before dereferencing t_infomask */
     warpjit_buf_printf(b,
         "  { u8* sl_%d = %s;\n"
         "    if (__builtin_expect(RD(i16, sl_%d, OFF_TTS_NVALID) < %d, 1)) {\n"
         "      u8* ht_%d = RD(u8*, sl_%d, %s);\n"
-        "      u8* th_%d = RD(u8*, ht_%d, OFF_HTUP_TDATA);\n"
-        "      u16 im_%d = RD(u16, th_%d, OFF_HTHDR_INFOMASK);\n"
-        "      u16 na_%d = RD(u16, th_%d, OFF_HTHDR_INFOMASK2) & HEAP_NATTS_M;\n"
-        "      if (__builtin_expect((im_%d & HEAP_FAST_MASK) == 0u && na_%d >= %du, 1)) {\n"
+        "      u8* th_%d = ht_%d ? RD(u8*, ht_%d, OFF_HTUP_TDATA) : (u8*)0;\n"
+        "      if (__builtin_expect(th_%d != (u8*)0 && "
+        "(RD(u16, th_%d, OFF_HTHDR_INFOMASK) & HEAP_FAST_MASK) == 0u && "
+        "(RD(u16, th_%d, OFF_HTHDR_INFOMASK2) & HEAP_NATTS_M) >= %du, 1)) {\n"
         "        u8* tp_%d = th_%d + (usize)RD(u8, th_%d, OFF_HTHDR_HOFF);\n"
         "        Datum* tv_%d = RD(Datum*, sl_%d, OFF_TTS_VALUES);\n"
         "        u8* tn_%d = RD(u8*, sl_%d, OFF_TTS_ISNULL);\n"
@@ -147,10 +152,10 @@ warpjit_deform_emit(
         stepno, slot_expr,
         stepno, last_var,
         stepno, stepno, tup_off_macro,
-        stepno, stepno,
-        stepno, stepno,
-        stepno, stepno,
-        stepno, stepno, (unsigned int) last_var,
+        stepno, stepno, stepno,
+        stepno,
+        stepno,
+        stepno, (unsigned int) last_var,
         stepno, stepno, stepno,
         stepno, stepno,
         stepno, stepno,
@@ -167,9 +172,19 @@ warpjit_deform_emit(
             switch (att->attlen)
             {
                 case 1:
-                    warpjit_buf_printf(b,
-                        "        tv_%d[%d] = (Datum)(i64)(*(i8*)(tp_%d + %zu));\n",
-                        stepno, i, stepno, off);
+                    /* Match host CharGetDatum signedness (signed on x86_64/macOS, unsigned on Linux ARM64) */
+                    if (char_is_signed)
+                    {
+                        warpjit_buf_printf(b,
+                            "        tv_%d[%d] = (Datum)(i64)(*(i8*)(tp_%d + %zu));\n",
+                            stepno, i, stepno, off);
+                    }
+                    else
+                    {
+                        warpjit_buf_printf(b,
+                            "        tv_%d[%d] = (Datum)(u64)(*(u8*)(tp_%d + %zu));\n",
+                            stepno, i, stepno, off);
+                    }
                     break;
                 case 2:
                     warpjit_buf_printf(b,

@@ -178,11 +178,7 @@ class EphemeralPG:
                     [str(pg_cfg), "--sharedir"], text=True
                 ).strip()
                 ext_dst = Path(sharedir) / "extension"
-                if (
-                    not (ext_dst / "pg_warp.control").exists()
-                    and ext_dst.exists()
-                    and os.access(ext_dst, os.W_OK)
-                ):
+                if ext_dst.exists() and os.access(ext_dst, os.W_OK):
                     if (src_root / "pg_warp.control").exists():
                         shutil.copy2(src_root / "pg_warp.control", ext_dst / "pg_warp.control")
                     for sqlf in (src_root / "sql").glob("pg_warp--*.sql"):
@@ -279,15 +275,15 @@ class EphemeralPG:
             )
         return res
 
-    def query_rows(self, sql: str, setup_sql: str = "", user: str | None = None) -> list[str]:
+    def query_rows(self, sql: str, setup_sql: str = "", user: str | None = None, dbname: str = "postgres") -> list[str]:
         full = (setup_sql + "\n" if setup_sql else "") + sql
-        res = self.psql(full, user=user, check=True)
+        res = self.psql(full, dbname=dbname, user=user, check=True)
         lines = res.stdout.splitlines()
         return lines
 
-    def query_expect_error(self, sql: str, setup_sql: str = "", user: str | None = None) -> str:
+    def query_expect_error(self, sql: str, setup_sql: str = "", user: str | None = None, dbname: str = "postgres") -> str:
         full = (setup_sql + "\n" if setup_sql else "") + sql
-        res = self.psql(full, user=user, check=False)
+        res = self.psql(full, dbname=dbname, user=user, check=False)
         if res.returncode == 0:
             raise AssertionError(f"Expected SQL error, but succeeded with: {res.stdout!r}\nSQL: {sql}")
         return res.stderr.strip()

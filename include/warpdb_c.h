@@ -1,3 +1,10 @@
+/*
+ * Copyright (c) 2026 Charles Scott Bradley
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
+ *
+ * Vendored WarpDB C ABI header for optional runtime dlopen loading.
+ */
+
 #ifndef WARPDB_C_H
 #define WARPDB_C_H
 

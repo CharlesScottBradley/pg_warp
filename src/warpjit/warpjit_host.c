@@ -3,12 +3,13 @@
  * Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
  *
  * Host runtime helpers, PostgreSQL error trampolines, and closed-world
- * WarpccHostSym bindings for warpjit-compiled expression code.
+ * WarpccHostSym bindings for warpjit-compiled pure C23 expression code.
  */
 
 #include "warpjit_abi.h"
 
 #include "utils/expandeddatum.h"
+#include "utils/memutils.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -17,7 +18,7 @@
 #include <string.h>
 
 /* -------------------------------------------------------------------------
- * Dynamic string buffer helpers
+ * Dynamic string buffer helpers (overflow- and format-error-safe)
  * ------------------------------------------------------------------------- */
 void
 warpjit_buf_init(WarpJitBuf *b, size_t initial_cap)
@@ -46,15 +47,21 @@ warpjit_buf_reserve(WarpJitBuf *b, size_t extra)
 {
     if (b->oom)
         return false;
-    if (b->len + extra + 1 <= b->cap)
+    if (extra > SIZE_MAX - b->len - 1)
+    {
+        b->oom = true;
+        return false;
+    }
+    size_t need = b->len + extra + 1;
+    if (need <= b->cap)
         return true;
-    size_t ncap = b->cap;
-    while (ncap < b->len + extra + 1)
+    size_t ncap = b->cap > 0 ? b->cap : 256;
+    while (ncap < need)
     {
         if (ncap > (SIZE_MAX / 2))
         {
-            b->oom = true;
-            return false;
+            ncap = need;
+            break;
         }
         ncap *= 2;
     }
@@ -101,6 +108,7 @@ warpjit_buf_printf(WarpJitBuf *b, const char *fmt, ...)
     if (need < 0)
     {
         va_end(ap2);
+        b->oom = true;
         return;
     }
     if (!warpjit_buf_reserve(b, (size_t) need))
@@ -108,9 +116,14 @@ warpjit_buf_printf(WarpJitBuf *b, const char *fmt, ...)
         va_end(ap2);
         return;
     }
-    vsnprintf(b->data + b->len, (size_t) need + 1, fmt, ap2);
+    int written = vsnprintf(b->data + b->len, (size_t) need + 1, fmt, ap2);
     va_end(ap2);
-    b->len += (size_t) need;
+    if (written < 0)
+    {
+        b->oom = true;
+        return;
+    }
+    b->len += (size_t) written;
 }
 
 /* -------------------------------------------------------------------------
@@ -176,6 +189,22 @@ warpjit_make_ro(Datum d)
     return MakeExpandedObjectReadOnlyInternal(d);
 }
 
+static void *
+warpjit_mcxt_switch_tmp(void *econtext)
+{
+    ExprContext *ec = (ExprContext *) econtext;
+    if (ec && ec->ecxt_per_tuple_memory)
+        return (void *) MemoryContextSwitchTo(ec->ecxt_per_tuple_memory);
+    return (void *) CurrentMemoryContext;
+}
+
+static void
+warpjit_mcxt_restore(void *oldcxt)
+{
+    if (oldcxt)
+        MemoryContextSwitchTo((MemoryContext) oldcxt);
+}
+
 static Datum
 warpjit_call_pgfn(void *fn_addr, void *fcinfo)
 {
@@ -197,36 +226,57 @@ warpjit_call_evalboolsub(void *fn_addr, void *state, void *op, void *econtext)
     return fn((ExprState *) state, (ExprEvalStep *) op, (ExprContext *) econtext);
 }
 
+/* Exact mirror of PostgreSQL execExprInterp.c EEOP_IOCOERCE:
+ * invokes non-strict input functions (e.g. domain_in) even on NULL input,
+ * and checks fcinfo_out->isnull. */
 static void
 warpjit_exec_iocoerce(ExprState *state, ExprEvalStep *op)
 {
-    if (!(*op->resnull))
+    char *str;
+
+    if (*op->resnull)
+    {
+        str = NULL;
+    }
+    else
     {
         FunctionCallInfo fcinfo_out = op->d.iocoerce.fcinfo_data_out;
-        FunctionCallInfo fcinfo_in = op->d.iocoerce.fcinfo_data_in;
-        Datum            str;
 
         fcinfo_out->args[0].value = *op->resvalue;
         fcinfo_out->args[0].isnull = false;
         fcinfo_out->isnull = false;
-        str = FunctionCallInvoke(fcinfo_out);
+        str = DatumGetCString(FunctionCallInvoke(fcinfo_out));
+        if (fcinfo_out->isnull)
+            str = NULL;
+    }
 
-        fcinfo_in->args[0].value = str;
-        fcinfo_in->args[0].isnull = false;
+    if (str != NULL || !op->d.iocoerce.finfo_in->fn_strict)
+    {
+        FunctionCallInfo fcinfo_in = op->d.iocoerce.fcinfo_data_in;
+
+        fcinfo_in->args[0].value = PointerGetDatum(str);
+        fcinfo_in->args[0].isnull = (str == NULL);
         fcinfo_in->isnull = false;
         *op->resvalue = FunctionCallInvoke(fcinfo_in);
         *op->resnull = fcinfo_in->isnull;
     }
+    else
+    {
+        *op->resvalue = (Datum) 0;
+        *op->resnull = true;
+    }
     (void) state;
 }
 
+/* Exact mirror of PostgreSQL EEOP_ROWCOMPARE_STEP: honors fn_strict */
 static void
 warpjit_exec_rowcompare_step(ExprState *state, ExprEvalStep *op, int *jump_out)
 {
     FunctionCallInfo fcinfo = op->d.rowcompare_step.fcinfo_data;
     Datum            d;
 
-    if (fcinfo->args[0].isnull || fcinfo->args[1].isnull)
+    if (op->d.rowcompare_step.finfo->fn_strict &&
+        (fcinfo->args[0].isnull || fcinfo->args[1].isnull))
     {
         *op->resnull = true;
         *op->resvalue = (Datum) 0;
@@ -306,6 +356,8 @@ static const WarpccHostSym kWarpjitHostSyms[] = {
     {"warpjit_err_float_underflow", (void *) (uintptr_t) warpjit_err_float_underflow},
     {"warpjit_slot_getsomeattrs", (void *) (uintptr_t) warpjit_slot_getsomeattrs},
     {"warpjit_make_ro", (void *) (uintptr_t) warpjit_make_ro},
+    {"warpjit_mcxt_switch_tmp", (void *) (uintptr_t) warpjit_mcxt_switch_tmp},
+    {"warpjit_mcxt_restore", (void *) (uintptr_t) warpjit_mcxt_restore},
     {"warpjit_call_pgfn", (void *) (uintptr_t) warpjit_call_pgfn},
     {"warpjit_call_evalsub", (void *) (uintptr_t) warpjit_call_evalsub},
     {"warpjit_call_evalboolsub", (void *) (uintptr_t) warpjit_call_evalboolsub},
@@ -368,7 +420,7 @@ warpjit_host_symbols(size_t *out_count)
 }
 
 /* -------------------------------------------------------------------------
- * Zero-header C23 runtime preamble with exact host offsetof() constants
+ * Zero-header pure C23 runtime preamble with exact host offsetof() constants
  * ------------------------------------------------------------------------- */
 void
 warpjit_emit_runtime_preamble(WarpJitBuf *b)
@@ -384,19 +436,18 @@ warpjit_emit_runtime_preamble(WarpJitBuf *b)
         "typedef unsigned long long u64;\n"
         "typedef unsigned long usize;\n"
         "typedef u64 Datum;\n"
-        "typedef Datum (*PGFn)(void*);\n"
-        "typedef void (*EvalSub)(void*, void*, void*);\n"
-        "typedef u8 (*EvalBoolSub)(void*, void*, void*);\n"
         "\n"
         "void* warpjit_palloc(usize);\n"
-        "void warpjit_err_int2_overflow(void);\n"
-        "void warpjit_err_int4_overflow(void);\n"
-        "void warpjit_err_int8_overflow(void);\n"
-        "void warpjit_err_div_zero(void);\n"
-        "void warpjit_err_float_overflow(void);\n"
-        "void warpjit_err_float_underflow(void);\n"
+        "_Noreturn void warpjit_err_int2_overflow(void);\n"
+        "_Noreturn void warpjit_err_int4_overflow(void);\n"
+        "_Noreturn void warpjit_err_int8_overflow(void);\n"
+        "_Noreturn void warpjit_err_div_zero(void);\n"
+        "_Noreturn void warpjit_err_float_overflow(void);\n"
+        "_Noreturn void warpjit_err_float_underflow(void);\n"
         "void warpjit_slot_getsomeattrs(void*, int);\n"
         "Datum warpjit_make_ro(Datum);\n"
+        "void* warpjit_mcxt_switch_tmp(void*);\n"
+        "void warpjit_mcxt_restore(void*);\n"
         "Datum warpjit_call_pgfn(void*, void*);\n"
         "void warpjit_call_evalsub(void*, void*, void*, void*);\n"
         "u8 warpjit_call_evalboolsub(void*, void*, void*, void*);\n"
@@ -445,7 +496,7 @@ warpjit_emit_runtime_preamble(WarpJitBuf *b)
         "  u32 u = (u32)d; float f; __builtin_memcpy(&f, &u, 4); return f;\n"
         "}\n"
         "static inline Datum f42d(float f) {\n"
-        "  u32 u; __builtin_memcpy(&u, &f, 4); return (Datum)u;\n"
+        "  i32 s; __builtin_memcpy(&s, &f, 4); return (Datum)(i64)s;\n"
         "}\n"
         "static inline double d2f8(Datum d) {\n"
         "  double f; __builtin_memcpy(&f, &d, 8); return f;\n"
@@ -465,16 +516,22 @@ warpjit_emit_runtime_preamble(WarpJitBuf *b)
         "  const u8* ad; u32 al;\n"
         "  const u8* bd; u32 bl;\n"
         "  if ((ah & 1u) != 0u) {\n"
-        "    if (ah == 1u) return 0;\n"
+        "    if (__builtin_expect(ah == 1u, 0)) return 0;\n"
         "    al = (u32)(ah >> 1) - 1u; ad = a + 1;\n"
         "  } else if ((ah & 3u) == 0u) {\n"
-        "    u32 w; __builtin_memcpy(&w, a, 4); al = (w >> 2) - 4u; ad = a + 4;\n"
+        "    u32 w; __builtin_memcpy(&w, a, 4);\n"
+        "    u32 l = (w >> 2);\n"
+        "    if (__builtin_expect(l < 4u, 0)) return 0;\n"
+        "    al = l - 4u; ad = a + 4;\n"
         "  } else { return 0; }\n"
         "  if ((bh & 1u) != 0u) {\n"
-        "    if (bh == 1u) return 0;\n"
+        "    if (__builtin_expect(bh == 1u, 0)) return 0;\n"
         "    bl = (u32)(bh >> 1) - 1u; bd = b + 1;\n"
         "  } else if ((bh & 3u) == 0u) {\n"
-        "    u32 w; __builtin_memcpy(&w, b, 4); bl = (w >> 2) - 4u; bd = b + 4;\n"
+        "    u32 w; __builtin_memcpy(&w, b, 4);\n"
+        "    u32 l = (w >> 2);\n"
+        "    if (__builtin_expect(l < 4u, 0)) return 0;\n"
+        "    bl = l - 4u; bd = b + 4;\n"
         "  } else { return 0; }\n"
         "  if (al != bl) { *out = 0; return 1; }\n"
         "  *out = (al == 0 || __builtin_memcmp(ad, bd, (usize)al) == 0) ? 1 : 0;\n"
@@ -484,44 +541,44 @@ warpjit_emit_runtime_preamble(WarpJitBuf *b)
         "  const u8* p = (const u8*)d;\n"
         "  u8 h = p[0];\n"
         "  if ((h & 1u) != 0u) {\n"
-        "    if (h == 1u) [[unlikely]] return 0;\n"
+        "    if (__builtin_expect(h == 1u, 0)) return 0;\n"
         "    u32 l = (u32)(h >> 1);\n"
-        "    if (l < 3u) [[unlikely]] return 0;\n"
+        "    if (__builtin_expect(l < 3u, 0)) return 0;\n"
         "    *len_out = l - 1u; *body_out = p + 1; return 1;\n"
         "  }\n"
         "  if ((h & 3u) == 0u) {\n"
         "    u32 w; __builtin_memcpy(&w, p, 4);\n"
         "    u32 l = (w >> 2);\n"
-        "    if (l < 6u) [[unlikely]] return 0;\n"
+        "    if (__builtin_expect(l < 6u, 0)) return 0;\n"
         "    *len_out = l - 4u; *body_out = p + 4; return 1;\n"
         "  }\n"
         "  return 0;\n"
         "}\n"
         "static inline int wj_num_short_cmp_fast(Datum da, Datum db, i32* out) {\n"
         "  const u8 *ba, *bb; u32 la, lb;\n"
-        "  if (!wj_num_unpack(da, &ba, &la) || !wj_num_unpack(db, &bb, &lb)) [[unlikely]] return 0;\n"
+        "  if (__builtin_expect(!wj_num_unpack(da, &ba, &la) || !wj_num_unpack(db, &bb, &lb), 0)) return 0;\n"
         "  u16 ha, hb;\n"
         "  __builtin_memcpy(&ha, ba, 2); __builtin_memcpy(&hb, bb, 2);\n"
-        "  if ((ha & 0xC000u) != 0x8000u || (hb & 0xC000u) != 0x8000u) [[unlikely]] return 0;\n"
-        "  if (((la - 2u) & 1u) != 0u || ((lb - 2u) & 1u) != 0u) [[unlikely]] return 0;\n"
+        "  if (__builtin_expect((ha & 0xC000u) != 0x8000u || (hb & 0xC000u) != 0x8000u, 0)) return 0;\n"
+        "  if (__builtin_expect(((la - 2u) & 1u) != 0u || ((lb - 2u) & 1u) != 0u, 0)) return 0;\n"
         "  u32 na = (la - 2u) >> 1, nb = (lb - 2u) >> 1;\n"
         "  u32 sa = (ha & 0x2000u) != 0u, sb = (hb & 0x2000u) != 0u;\n"
         "  if (na == 0u && nb == 0u) { *out = 0; return 1; }\n"
         "  if (na == 0u) {\n"
         "    u16 db0; __builtin_memcpy(&db0, bb + 2, 2);\n"
-        "    if (db0 == 0u) [[unlikely]] return 0;\n"
+        "    if (__builtin_expect(db0 == 0u, 0)) return 0;\n"
         "    *out = sb ? 1 : -1; return 1;\n"
         "  }\n"
         "  if (nb == 0u) {\n"
         "    u16 da0; __builtin_memcpy(&da0, ba + 2, 2);\n"
-        "    if (da0 == 0u) [[unlikely]] return 0;\n"
+        "    if (__builtin_expect(da0 == 0u, 0)) return 0;\n"
         "    *out = sa ? -1 : 1; return 1;\n"
         "  }\n"
         "  u16 da0, db0, dal, dbl;\n"
         "  __builtin_memcpy(&da0, ba + 2, 2); __builtin_memcpy(&db0, bb + 2, 2);\n"
         "  __builtin_memcpy(&dal, ba + 2 + (usize)(na - 1u) * 2u, 2);\n"
         "  __builtin_memcpy(&dbl, bb + 2 + (usize)(nb - 1u) * 2u, 2);\n"
-        "  if (da0 == 0u || db0 == 0u || dal == 0u || dbl == 0u) [[unlikely]] return 0;\n"
+        "  if (__builtin_expect(da0 == 0u || db0 == 0u || dal == 0u || dbl == 0u, 0)) return 0;\n"
         "  if (sa != sb) { *out = sa ? -1 : 1; return 1; }\n"
         "  u32 wau = (u32)(ha & 0x007Fu), wbu = (u32)(hb & 0x007Fu);\n"
         "  i32 wa = (wau & 0x0040u) ? (i32)(wau | ~0x007Fu) : (i32)wau;\n"
@@ -539,10 +596,10 @@ warpjit_emit_runtime_preamble(WarpJitBuf *b)
         "}\n"
         "static inline int wj_num_short_add_fast(Datum da, Datum db, Datum* out) {\n"
         "  const u8 *ba, *bb; u32 la, lb;\n"
-        "  if (!wj_num_unpack(da, &ba, &la) || !wj_num_unpack(db, &bb, &lb)) [[unlikely]] return 0;\n"
+        "  if (__builtin_expect(!wj_num_unpack(da, &ba, &la) || !wj_num_unpack(db, &bb, &lb), 0)) return 0;\n"
         "  u16 ha, hb;\n"
         "  __builtin_memcpy(&ha, ba, 2); __builtin_memcpy(&hb, bb, 2);\n"
-        "  if ((ha & 0xC000u) != 0x8000u || (hb & 0xC000u) != 0x8000u) [[unlikely]] return 0;\n"
+        "  if (__builtin_expect((ha & 0xC000u) != 0x8000u || (hb & 0xC000u) != 0x8000u, 0)) return 0;\n"
         "  if ((ha & 0x207Fu) != (hb & 0x207Fu)) return 0;\n"
         "  if (la != lb || (la != 4u && la != 6u)) return 0;\n"
         "  u32 dsa = (ha >> 7) & 0x3Fu, dsb = (hb >> 7) & 0x3Fu;\n"
@@ -550,7 +607,7 @@ warpjit_emit_runtime_preamble(WarpJitBuf *b)
         "  u16 hr = (u16)((ha & 0xA07Fu) | (u16)(dso << 7));\n"
         "  if (la == 4u) {\n"
         "    u16 a0, b0; __builtin_memcpy(&a0, ba + 2, 2); __builtin_memcpy(&b0, bb + 2, 2);\n"
-        "    if (a0 == 0u || b0 == 0u) [[unlikely]] return 0;\n"
+        "    if (__builtin_expect(a0 == 0u || b0 == 0u, 0)) return 0;\n"
         "    u32 s0 = (u32)a0 + (u32)b0;\n"
         "    if (s0 >= 10000u) return 0;\n"
         "    u8* r = (u8*)warpjit_palloc(8u);\n"
@@ -563,7 +620,7 @@ warpjit_emit_runtime_preamble(WarpJitBuf *b)
         "  u16 a0, a1, b0, b1;\n"
         "  __builtin_memcpy(&a0, ba + 2, 2); __builtin_memcpy(&a1, ba + 4, 2);\n"
         "  __builtin_memcpy(&b0, bb + 2, 2); __builtin_memcpy(&b1, bb + 4, 2);\n"
-        "  if (a0 == 0u || b0 == 0u || a1 == 0u || b1 == 0u) [[unlikely]] return 0;\n"
+        "  if (__builtin_expect(a0 == 0u || b0 == 0u || a1 == 0u || b1 == 0u, 0)) return 0;\n"
         "  u32 s1 = (u32)a1 + (u32)b1;\n"
         "  u32 c = (s1 >= 10000u) ? 1u : 0u;\n"
         "  if (c) s1 -= 10000u;\n"
@@ -595,7 +652,9 @@ warpjit_emit_runtime_preamble(WarpJitBuf *b)
         "#define OFF_ST_CONST_NULL   %zu\n"
         "#define OFF_ST_FUNC_FCINFO  %zu\n"
         "#define OFF_ST_FUNC_FNADDR  %zu\n"
+#if WARPJIT_HAS_FUNC_MAKE_RO
         "#define OFF_ST_FUNC_MAKERO  %zu\n"
+#endif
         "#define OFF_ST_BOOL_ANYNULL %zu\n"
         "#define OFF_ST_CASE_VAL     %zu\n"
         "#define OFF_ST_CASE_NULL    %zu\n"
@@ -677,7 +736,9 @@ warpjit_emit_runtime_preamble(WarpJitBuf *b)
         offsetof(ExprEvalStep, d.constval.isnull),
         offsetof(ExprEvalStep, d.func.fcinfo_data),
         offsetof(ExprEvalStep, d.func.fn_addr),
+#if WARPJIT_HAS_FUNC_MAKE_RO
         offsetof(ExprEvalStep, d.func.make_ro),
+#endif
         offsetof(ExprEvalStep, d.boolexpr.anynull),
         offsetof(ExprEvalStep, d.casetest.value),
         offsetof(ExprEvalStep, d.casetest.isnull),
@@ -743,7 +804,7 @@ warpjit_emit_runtime_preamble(WarpJitBuf *b)
         offsetof(AggStatePerGroupData, transValueIsNull),
         offsetof(AggStatePerGroupData, noTransValue),
         (unsigned int) HEAP_NATTS_MASK,
-        (unsigned int) (HEAP_HASNULL | HEAP_HASVARWIDTH),
+        (unsigned int) HEAP_HASNULL,
         (unsigned int) TTS_FLAG_SLOW);
 
     warpjit_buf_puts(b,

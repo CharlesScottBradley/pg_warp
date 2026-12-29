@@ -228,7 +228,7 @@ def test_customscan_parity_and_mvcc_freshness(pg: EphemeralPG):
 
     # 1. Verify Custom Scan (WarpDB) appears in EXPLAIN & EXPLAIN ANALYZE when pg_warp.accelerate = on
     q_join = (
-        "SELECT c.region, count(*), round(sum(o.amount)::numeric, 2)::numeric(12,2), min(o.o_date), max(o.o_date) "
+        "SELECT c.region, count(*), sum(o.amount), min(o.o_date), max(o.o_date) "
         "FROM orders o JOIN customers c ON o.c_id = c.c_id "
         "WHERE o.status IN ('OPEN', 'CLOSED') AND o.amount >= 15.0 "
         "GROUP BY c.region "
@@ -249,7 +249,7 @@ def test_customscan_parity_and_mvcc_freshness(pg: EphemeralPG):
         "SELECT DISTINCT status FROM orders ORDER BY status;",
         "SELECT c.tier, count(*), sum(CASE WHEN o.status = 'OPEN' THEN o.amount ELSE 0.0 END) FROM orders o JOIN customers c ON o.c_id = c.c_id GROUP BY c.tier ORDER BY c.tier;",
         "SELECT o_id, status, amount FROM orders WHERE status LIKE 'OP%' AND o_date >= DATE '2024-06-01' ORDER BY o_id DESC LIMIT 10 OFFSET 5;",
-        "PREPARE qp(text, float8) AS SELECT count(*), round(sum(amount)::numeric, 2)::numeric(12,2) FROM orders WHERE status = $1 AND amount > $2; EXECUTE qp('OPEN', 50.0); EXECUTE qp('CLOSED', 100.0); DEALLOCATE qp;",
+        "PREPARE qp(text, float8) AS SELECT count(*), sum(amount) FROM orders WHERE status = $1 AND amount > $2; EXECUTE qp('OPEN', 50.0); EXECUTE qp('CLOSED', 100.0); DEALLOCATE qp;",
     ]
     for idx, sql in enumerate(parity_sqls):
         r_pg = pg.query_rows("SET pg_warp.accelerate = off;\n" + sql)
@@ -329,9 +329,11 @@ def test_customscan_parity_and_mvcc_freshness(pg: EphemeralPG):
     assert rls_cnt == ["1"], f"RLS policy violated: expected 1 row, got {rls_cnt}"
 
     # 7. Drop mirror cleanly
+    rls_dir = pg.query_rows("SELECT dir_path FROM warp.mirrors WHERE mirror_name = 'rls_tbl';")[0]
+    assert Path(rls_dir).exists(), f"Expected mirror dir to exist before drop: {rls_dir}"
     dropped = pg.query_rows("SELECT warp.warpdb_drop_mirror('rls_tbl');")
     assert dropped == ["t"], f"Expected drop_mirror='t', got {dropped}"
-    assert not (Path(pg.pgdata) / "pg_warpdb" / "rls_tbl").exists(), "Expected mirror directory removed"
+    assert not Path(rls_dir).exists(), f"Expected mirror directory removed: {rls_dir}"
 
     print("  [PASS] CustomScan (WarpDB) parity, MVCC uncommitted+committed DML fallback, RLS guard, drop_mirror")
 
@@ -439,9 +441,9 @@ def test_arrow_large_utf8_attnotnull_and_short_numeric_decimal(pg: EphemeralPG):
     a_wdb = pg.query_rows("SET pg_warp.accelerate = on;\n" + q_agg)
     assert a_pg == a_wdb, f"v0.2 Arrow aggregate parity mismatch:\nPG:  {a_pg}\nWDB: {a_wdb}"
 
-    # Verify status reports version 0.4.0
+    # Verify status reports version 0.5.0
     st = json.loads(pg.query_rows("SELECT warp.status();")[0])
-    assert st["version"] == "0.4.0", f"Expected version 0.4.0, got {st}"
+    assert st["version"] == "0.5.0", f"Expected version 0.5.0, got {st}"
     assert st["min_cost"] == 0.0, f"Expected min_cost=0.0 in bridge test cluster, got {st}"
 
     print("  [PASS] v0.2 Arrow large_utf8 ('U'), attnotnull fast path, reltuples pre-sizing, short-NUMERIC DECIMAL128")

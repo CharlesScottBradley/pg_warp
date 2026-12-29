@@ -1,8 +1,19 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 """
-Head-to-head PostgreSQL JIT provider benchmark:
-  warpjit (cold + L1 cached) vs. llvmjit (when available) vs. jit = off.
+Fair Head-to-Head PostgreSQL JIT Provider Benchmark (pg_warp v0.5.0):
+  warpjit (cold zygote compile + warm L1 cache) vs. llvmjit vs. jit = off.
+
+Methodology fixes in v0.5.0:
+  - Measures BOTH authentic PostgreSQL stock JIT thresholds
+    (jit_above_cost=100000, jit_inline_above_cost=500000, jit_optimize_above_cost=500000)
+    AND forced JIT thresholds (all 0) so LLVM compile time is never unfairly inflated
+    on small queries while pure compiler latency is still compared apples-to-apples.
+  - Explicitly records jit_inlining_ms alongside jit_gen_ms, jit_opt_ms, jit_em_ms.
+  - Uses shared_buffers = '1GB' to prevent 5M-row buffer-pool churn.
+  - Includes BOTH dense NOT NULL numeric workloads AND realistic nullable text +
+    short-NUMERIC workloads.
+  - Clearly distinguishes cold zygote compile (cache_size=0) vs warm L1 hit vs llvmjit.
 
 Copyright (c) 2026 Charles Scott Bradley
 Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
@@ -21,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests"))
 from run_pg_tests import EphemeralPG
 
 
-WORKLOADS = [
+DENSE_WORKLOADS = [
     (
         "arith_filter_agg",
         "SELECT count(*), sum(c2 * 3 + c9 * 7 - c1::int4), "
@@ -55,11 +66,28 @@ WORKLOADS = [
     ),
 ]
 
+MIXED_WORKLOADS = [
+    (
+        "nullable_text_filter_agg",
+        "SELECT region, count(*), sum(qty), sum(price) "
+        "FROM {tbl_mix} "
+        "WHERE status = 'OPEN' AND qty IS NOT NULL AND price > 25.00 "
+        "GROUP BY region ORDER BY region;",
+    ),
+    (
+        "short_numeric_agg",
+        "SELECT count(*), sum(price + tax), min(price), max(price) "
+        "FROM {tbl_mix} "
+        "WHERE price >= 10.00 AND tax IS NOT NULL;",
+    ),
+]
 
-def setup_tables(pg: EphemeralPG, scales: list[int]):
+
+def setup_tables(pg: EphemeralPG, scales: list[int]) -> None:
     parts = ["SET jit = off;"]
     for n in scales:
         tbl = f"t_bench_{n}"
+        tbl_mix = f"t_mix_{n}"
         parts.append(
             f"""
             CREATE UNLOGGED TABLE {tbl} (
@@ -93,13 +121,32 @@ def setup_tables(pg: EphemeralPG, scales: list[int]):
             FROM generate_series(1, {n}) g;
             VACUUM FREEZE {tbl};
             ANALYZE {tbl};
+
+            CREATE UNLOGGED TABLE {tbl_mix} (
+                id     int4 NOT NULL,
+                region text NOT NULL,
+                status text,
+                qty    int4,
+                price  numeric(12, 2) NOT NULL,
+                tax    numeric(12, 2)
+            );
+            INSERT INTO {tbl_mix}
+            SELECT
+                g,
+                CASE g % 4 WHEN 0 THEN 'NORTH' WHEN 1 THEN 'SOUTH' WHEN 2 THEN 'EAST' ELSE 'WEST' END,
+                CASE WHEN g % 10 = 0 THEN NULL WHEN g % 3 = 0 THEN 'OPEN' ELSE 'CLOSED' END,
+                CASE WHEN g % 7 = 0 THEN NULL ELSE (g % 50) + 1 END,
+                (((g % 200) + 1) * 1.25)::numeric(12, 2),
+                CASE WHEN g % 11 = 0 THEN NULL ELSE (((g % 20) + 1) * 0.15)::numeric(12, 2) END
+            FROM generate_series(1, {n}) g;
+            VACUUM FREEZE {tbl_mix};
+            ANALYZE {tbl_mix};
             """
         )
     pg.psql("\n".join(parts))
 
 
 def parse_explain_json(raw_stdout: str) -> list[dict]:
-    """Parse one or more JSON outputs from EXPLAIN (ANALYZE, FORMAT JSON)."""
     results = []
     buf = []
     depth = 0
@@ -132,10 +179,7 @@ def parse_explain_json(raw_stdout: str) -> list[dict]:
             timing = jit_info.get("Timing") or {}
             jit_total = float(timing.get("Total", 0.0))
             gen_raw = timing.get("Generation", 0.0)
-            if isinstance(gen_raw, dict):
-                jit_gen = float(gen_raw.get("Total", 0.0))
-            else:
-                jit_gen = float(gen_raw)
+            jit_gen = float(gen_raw.get("Total", 0.0)) if isinstance(gen_raw, dict) else float(gen_raw)
             jit_inlining = float(timing.get("Inlining", 0.0))
             jit_opt = float(timing.get("Optimization", 0.0))
             jit_em = float(timing.get("Emission", 0.0))
@@ -157,8 +201,20 @@ def parse_explain_json(raw_stdout: str) -> list[dict]:
     return results
 
 
-def measure_cold(pg: EphemeralPG, setup_sql: str, sql: str, trials: int) -> dict:
-    """Measure fresh-backend cold execution (one new psql backend per trial)."""
+def summarize_samples(samples: list[dict]) -> dict:
+    return {
+        "exec_ms": round(statistics.median(s["exec_ms"] for s in samples), 3),
+        "jit_total_ms": round(statistics.median(s["jit_total_ms"] for s in samples), 3),
+        "jit_gen_ms": round(statistics.median(s["jit_gen_ms"] for s in samples), 3),
+        "jit_inlining_ms": round(statistics.median(s["jit_inlining_ms"] for s in samples), 3),
+        "jit_opt_ms": round(statistics.median(s["jit_opt_ms"] for s in samples), 3),
+        "jit_em_ms": round(statistics.median(s["jit_em_ms"] for s in samples), 3),
+        "run_only_ms": round(statistics.median(s["run_only_ms"] for s in samples), 3),
+        "jit_functions": samples[0]["jit_functions"],
+    }
+
+
+def measure_cold_fresh_backend(pg: EphemeralPG, setup_sql: str, sql: str, trials: int) -> dict:
     samples = []
     for _ in range(trials):
         full = setup_sql + "\nEXPLAIN (ANALYZE, BUFFERS OFF, FORMAT JSON) " + sql
@@ -166,47 +222,29 @@ def measure_cold(pg: EphemeralPG, setup_sql: str, sql: str, trials: int) -> dict
         parsed = parse_explain_json(res.stdout)
         assert len(parsed) == 1, f"Expected 1 JSON explain, got {len(parsed)}"
         samples.append(parsed[0])
-
-    return {
-        "exec_ms": round(statistics.median(s["exec_ms"] for s in samples), 3),
-        "jit_total_ms": round(statistics.median(s["jit_total_ms"] for s in samples), 3),
-        "jit_gen_ms": round(statistics.median(s["jit_gen_ms"] for s in samples), 3),
-        "jit_opt_ms": round(statistics.median(s["jit_opt_ms"] for s in samples), 3),
-        "jit_em_ms": round(statistics.median(s["jit_em_ms"] for s in samples), 3),
-        "run_only_ms": round(statistics.median(s["run_only_ms"] for s in samples), 3),
-        "jit_functions": samples[0]["jit_functions"],
-    }
+    return summarize_samples(samples)
 
 
 def measure_warm_session(pg: EphemeralPG, setup_sql: str, sql: str, warmup: int, trials: int) -> dict:
-    """Measure repeated execution in one live backend session."""
     lines = [setup_sql]
     for _ in range(warmup + trials):
         lines.append("EXPLAIN (ANALYZE, BUFFERS OFF, FORMAT JSON) " + sql)
     res = pg.psql("\n".join(lines))
     parsed = parse_explain_json(res.stdout)
     assert len(parsed) == warmup + trials, f"Expected {warmup + trials} results, got {len(parsed)}"
-    samples = parsed[warmup:]
-    return {
-        "exec_ms": round(statistics.median(s["exec_ms"] for s in samples), 3),
-        "jit_total_ms": round(statistics.median(s["jit_total_ms"] for s in samples), 3),
-        "jit_gen_ms": round(statistics.median(s["jit_gen_ms"] for s in samples), 3),
-        "jit_opt_ms": round(statistics.median(s["jit_opt_ms"] for s in samples), 3),
-        "jit_em_ms": round(statistics.median(s["jit_em_ms"] for s in samples), 3),
-        "run_only_ms": round(statistics.median(s["run_only_ms"] for s in samples), 3),
-        "jit_functions": samples[0]["jit_functions"],
-    }
+    return summarize_samples(parsed[warmup:])
 
 
 def run_provider_suite(
     build_dir: str,
+    root_dir: str,
     provider: str,
+    regime: str,
     scales: list[int],
     cold_trials: int,
     warm_trials: int,
-    extra_conf: dict | None = None,
 ) -> tuple[str, dict]:
-    """Run jit=off (if provider=='off') or provider cold+warm across all scales & workloads."""
+    """Run provider under either 'forced' (jit_*_cost=0) or 'stock' (PG default thresholds)."""
     pg_provider = "warpjit" if provider == "off" else provider
     base_session_sql = (
         "SET max_parallel_workers_per_gather = 0;\n"
@@ -215,6 +253,14 @@ def run_provider_suite(
     )
     if provider == "off":
         sess_sql = base_session_sql + "SET jit = off;\n"
+    elif regime == "stock":
+        sess_sql = (
+            base_session_sql
+            + "SET jit = on;\n"
+            + "SET jit_above_cost = 100000;\n"
+            + "SET jit_inline_above_cost = 500000;\n"
+            + "SET jit_optimize_above_cost = 500000;\n"
+        )
     else:
         sess_sql = (
             base_session_sql
@@ -224,8 +270,20 @@ def run_provider_suite(
             + "SET jit_optimize_above_cost = 0;\n"
         )
 
+    extra_conf = {
+        "shared_buffers": "'1GB'",
+        "work_mem": "'128MB'",
+    }
+    preload = "pg_warp" if provider == "warpjit" else None
+
     out = {}
-    with EphemeralPG(build_dir, jit_provider=pg_provider, extra_conf=extra_conf) as pg:
+    with EphemeralPG(
+        build_dir,
+        jit_provider=pg_provider,
+        shared_preload_libraries=preload,
+        extension_dir=root_dir if preload else None,
+        extra_conf=extra_conf,
+    ) as pg:
         pg_ver = pg.query_rows("SHOW server_version;")[0]
         if provider != "off":
             avail = pg.query_rows("SET jit = on; SET jit_above_cost = 1000000; SELECT pg_jit_available();")[0]
@@ -233,163 +291,191 @@ def run_provider_suite(
                 return pg_ver, {"available": False}
 
         setup_tables(pg, scales)
-
-        # Prime OS page cache + shared_buffers once
         for n in scales:
-            pg.psql(f"SET jit = off; SELECT count(*) FROM t_bench_{n};")
+            pg.psql(f"SET jit = off; SELECT count(*) FROM t_bench_{n}; SELECT count(*) FROM t_mix_{n};")
 
         out["available"] = True
+        out["regime"] = regime
         out["scales"] = {}
+        all_workloads = [(w, t, "dense") for w, t in DENSE_WORKLOADS] + [(w, t, "mixed") for w, t in MIXED_WORKLOADS]
+
         for n in scales:
-            scale_key = str(n)
-            out["scales"][scale_key] = {}
+            sk = str(n)
+            out["scales"][sk] = {}
             tbl = f"t_bench_{n}"
-            for wname, tmpl in WORKLOADS:
-                sql = tmpl.format(tbl=tbl)
+            tbl_mix = f"t_mix_{n}"
+            for wname, tmpl, wkind in all_workloads:
+                sql = tmpl.format(tbl=tbl, tbl_mix=tbl_mix)
                 if provider == "off":
                     warm = measure_warm_session(pg, sess_sql, sql, warmup=1, trials=warm_trials)
-                    out["scales"][scale_key][wname] = {"warm": warm, "cold": warm, "cold_compile": warm}
+                    out["scales"][sk][wname] = {"kind": wkind, "warm": warm, "cold_compile": warm, "fresh_backend": warm}
                 else:
-                    cold = measure_cold(pg, sess_sql, sql, trials=cold_trials)
+                    fresh = measure_cold_fresh_backend(pg, sess_sql, sql, trials=cold_trials)
                     warm = measure_warm_session(pg, sess_sql, sql, warmup=1, trials=warm_trials)
                     if provider == "warpjit":
-                        # Live backend with L1 cache disabled: true per-query fresh compile (apples-to-apples with llvmjit)
-                        cold_cmp = measure_warm_session(
-                            pg, sess_sql + "SET warpjit.cache_size = 0;\n", sql, warmup=1, trials=cold_trials
+                        # True per-query fresh compile with BOTH backend L1 cache AND zygote bypassed
+                        cold_nocache = measure_warm_session(
+                            pg,
+                            sess_sql + "SET warpjit.cache_size = 0;\nSET warpjit.use_zygote = off;\n",
+                            sql,
+                            warmup=1,
+                            trials=cold_trials,
+                        )
+                        # Fresh compile via shared pg_warp_zygote (backend L1 cache off, zygote cache active)
+                        zygote_only = measure_warm_session(
+                            pg,
+                            sess_sql + "SET warpjit.cache_size = 0;\nSET warpjit.use_zygote = on;\n",
+                            sql,
+                            warmup=1,
+                            trials=cold_trials,
+                        )
+                        out["scales"][sk][wname] = {
+                            "kind": wkind,
+                            "fresh_backend": fresh,
+                            "cold_compile_nocache": cold_nocache,
+                            "zygote_shared_cache": zygote_only,
+                            "warm_l1_cached": warm,
+                        }
+                        print(
+                            f"  [{provider:7s}|{regime:6s}] n={n:>7d} {wname:24s} "
+                            f"nocache={cold_nocache['exec_ms']:7.2f}ms(jit={cold_nocache['jit_total_ms']:5.2f}) | "
+                            f"zygote={zygote_only['exec_ms']:7.2f}ms(jit={zygote_only['jit_total_ms']:5.2f}) | "
+                            f"L1={warm['exec_ms']:7.2f}ms(jit={warm['jit_total_ms']:4.2f})"
                         )
                     else:
-                        cold_cmp = warm
-                    out["scales"][scale_key][wname] = {
-                        "cold": cold,
-                        "cold_compile": cold_cmp,
-                        "warm": warm,
-                    }
-                    print(
-                        f"  [{provider:7s}] rows={n:>7d} {wname:18s} "
-                        f"fresh={cold['exec_ms']:7.2f}ms (jit={cold['jit_total_ms']:6.2f}ms) | "
-                        f"nocache={cold_cmp['exec_ms']:7.2f}ms (jit={cold_cmp['jit_total_ms']:6.2f}ms) | "
-                        f"warm={warm['exec_ms']:7.2f}ms (jit={warm['jit_total_ms']:5.2f}ms)"
-                    )
+                        out["scales"][sk][wname] = {
+                            "kind": wkind,
+                            "fresh_backend": fresh,
+                            "cold_compile_nocache": warm,
+                            "warm": warm,
+                        }
+                        print(
+                            f"  [{provider:7s}|{regime:6s}] n={n:>7d} {wname:24s} "
+                            f"fresh={fresh['exec_ms']:7.2f}ms(jit={fresh['jit_total_ms']:6.2f}, inl={fresh['jit_inlining_ms']:5.2f}) | "
+                            f"warm={warm['exec_ms']:7.2f}ms(jit={warm['jit_total_ms']:6.2f}, inl={warm['jit_inlining_ms']:5.2f})"
+                        )
     return pg_ver, out
 
 
 def detect_cpu_label() -> str:
-    sys_name = platform.system()
-    if sys_name == "Darwin":
+    if platform.system() == "Darwin":
         try:
-            brand = subprocess.check_output(
-                ["sysctl", "-n", "machdep.cpu.brand_string"], text=True
-            ).strip()
+            brand = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
             cores = subprocess.check_output(["sysctl", "-n", "hw.ncpu"], text=True).strip()
             return f"{brand} ({cores} cores)"
         except Exception:
             return f"Apple Silicon ({os.cpu_count()} cores)"
-    else:
-        arch = platform.machine().lower()
-        arch_label = "x86_64" if arch in ("x86_64", "amd64") else "ARM64"
-        return f"{arch_label} Linux ({os.cpu_count()} cores)"
+    arch = platform.machine().lower()
+    arch_label = "x86_64" if arch in ("x86_64", "amd64") else "ARM64"
+    return f"{arch_label} Linux ({os.cpu_count()} cores)"
 
 
-def main():
+def compute_regime_summary(scales: list[int], off_res: dict, wj_res: dict, ll_res: dict | None) -> dict:
+    summary = {}
+    all_names = [w for w, _ in DENSE_WORKLOADS] + [w for w, _ in MIXED_WORKLOADS]
+    for n in scales:
+        sk = str(n)
+        s_off = off_res["scales"][sk]
+        s_wj = wj_res["scales"][sk]
+        s_ll = ll_res["scales"][sk] if (ll_res and ll_res.get("available")) else None
+
+        off_tot = sum(s_off[w]["warm"]["exec_ms"] for w in all_names)
+        wj_nocache_tot = sum(s_wj[w]["cold_compile_nocache"]["exec_ms"] for w in all_names)
+        wj_nocache_jit = sum(s_wj[w]["cold_compile_nocache"]["jit_total_ms"] for w in all_names)
+        wj_zyg_tot = sum(s_wj[w]["zygote_shared_cache"]["exec_ms"] for w in all_names)
+        wj_zyg_jit = sum(s_wj[w]["zygote_shared_cache"]["jit_total_ms"] for w in all_names)
+        wj_l1_tot = sum(s_wj[w]["warm_l1_cached"]["exec_ms"] for w in all_names)
+        wj_l1_jit = sum(s_wj[w]["warm_l1_cached"]["jit_total_ms"] for w in all_names)
+
+        entry = {
+            "jit_off_total_ms": round(off_tot, 2),
+            "warpjit_nocache_total_ms": round(wj_nocache_tot, 2),
+            "warpjit_nocache_jit_ms": round(wj_nocache_jit, 2),
+            "warpjit_zygote_total_ms": round(wj_zyg_tot, 2),
+            "warpjit_zygote_jit_ms": round(wj_zyg_jit, 2),
+            "warpjit_l1_total_ms": round(wj_l1_tot, 2),
+            "warpjit_l1_jit_ms": round(wj_l1_jit, 2),
+            "speedup_nocache_vs_off": round(off_tot / max(wj_nocache_tot, 0.001), 2),
+            "speedup_zygote_vs_off": round(off_tot / max(wj_zyg_tot, 0.001), 2),
+            "speedup_l1_vs_off": round(off_tot / max(wj_l1_tot, 0.001), 2),
+        }
+        if s_ll:
+            ll_tot = sum(s_ll[w]["warm"]["exec_ms"] for w in all_names)
+            ll_jit = sum(s_ll[w]["warm"]["jit_total_ms"] for w in all_names)
+            ll_inl = sum(s_ll[w]["warm"]["jit_inlining_ms"] for w in all_names)
+            entry["llvmjit_total_ms"] = round(ll_tot, 2)
+            entry["llvmjit_jit_ms"] = round(ll_jit, 2)
+            entry["llvmjit_inlining_ms"] = round(ll_inl, 2)
+            entry["speedup_nocache_vs_llvm"] = round(ll_tot / max(wj_nocache_tot, 0.001), 2)
+            entry["speedup_zygote_vs_llvm"] = round(ll_tot / max(wj_zyg_tot, 0.001), 2)
+            entry["speedup_l1_vs_llvm"] = round(ll_tot / max(wj_l1_tot, 0.001), 2)
+            if wj_nocache_jit > 0 and ll_jit > 0:
+                entry["compile_speedup_nocache_vs_llvm"] = round(ll_jit / wj_nocache_jit, 2)
+            if wj_zyg_jit > 0 and ll_jit > 0:
+                entry["compile_speedup_zygote_vs_llvm"] = round(ll_jit / wj_zyg_jit, 2)
+        summary[sk] = entry
+    return summary
+
+
+def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True, help="Output JSON path")
     ap.add_argument("--scales", default="10000,100000,1000000,5000000")
-    ap.add_argument("--cold-trials", type=int, default=5)
+    ap.add_argument("--cold-trials", type=int, default=3)
     ap.add_argument("--warm-trials", type=int, default=5)
     ap.add_argument("--skip-llvm", action="store_true")
+    ap.add_argument("--version", default="0.5.0")
     args = ap.parse_args()
 
     root = Path(__file__).resolve().parent.parent
     build_dir = str(root / "build")
     scales = [int(x) for x in args.scales.split(",")]
 
-    print(f"Benchmarking warpjit on {detect_cpu_label()} across scales={scales}...")
-    pg_ver, off_res = run_provider_suite(build_dir, "off", scales, args.cold_trials, args.warm_trials)
-    _, warp_res = run_provider_suite(build_dir, "warpjit", scales, args.cold_trials, args.warm_trials)
+    print(f"Benchmarking fair warpjit v{args.version} on {detect_cpu_label()} across scales={scales}...")
+    pg_ver, off_res = run_provider_suite(build_dir, str(root), "off", "stock", scales, args.cold_trials, args.warm_trials)
 
-    llvm_res = {"available": False}
-    if not args.skip_llvm:
-        _, llvm_res = run_provider_suite(build_dir, "llvmjit", scales, args.cold_trials, args.warm_trials)
-
-    # Compute summary metrics cleanly
-    summary = {}
-    for n in scales:
-        sk = str(n)
-        s_off = off_res["scales"][sk]
-        s_wj = warp_res["scales"][sk]
-        s_ll = llvm_res["scales"][sk] if llvm_res.get("available") else None
-
-        entry = {}
-        for wname, _ in WORKLOADS:
-            off_ms = s_off[wname]["warm"]["exec_ms"]
-            wj_cold = s_wj[wname]["cold"]["exec_ms"]
-            wj_nocache = s_wj[wname]["cold_compile"]["exec_ms"]
-            wj_warm = s_wj[wname]["warm"]["exec_ms"]
-            wj_jit_cold = s_wj[wname]["cold"]["jit_total_ms"]
-            wj_jit_nocache = s_wj[wname]["cold_compile"]["jit_total_ms"]
-            wj_jit_warm = s_wj[wname]["warm"]["jit_total_ms"]
-            w_entry = {
-                "jit_off_ms": off_ms,
-                "warpjit_fresh_ms": wj_cold,
-                "warpjit_fresh_jit_ms": wj_jit_cold,
-                "warpjit_cold_compile_ms": wj_nocache,
-                "warpjit_cold_compile_jit_ms": wj_jit_nocache,
-                "warpjit_warm_ms": wj_warm,
-                "warpjit_warm_jit_ms": wj_jit_warm,
-                "warpjit_cold_compile_vs_off": round(off_ms / wj_nocache, 2) if wj_nocache > 0 else 0.0,
-                "warpjit_warm_vs_off": round(off_ms / wj_warm, 2) if wj_warm > 0 else 0.0,
-            }
-            if s_ll:
-                ll_cold = s_ll[wname]["cold"]["exec_ms"]
-                ll_warm = s_ll[wname]["warm"]["exec_ms"]
-                ll_jit_cold = s_ll[wname]["cold"]["jit_total_ms"]
-                ll_jit_warm = s_ll[wname]["warm"]["jit_total_ms"]
-                w_entry.update(
-                    {
-                        "llvmjit_fresh_ms": ll_cold,
-                        "llvmjit_fresh_jit_ms": ll_jit_cold,
-                        "llvmjit_warm_ms": ll_warm,
-                        "llvmjit_warm_jit_ms": ll_jit_warm,
-                        "llvmjit_warm_vs_off": round(off_ms / ll_warm, 2) if ll_warm > 0 else 0.0,
-                        "compile_speedup_nocache_vs_llvm": round(ll_jit_warm / wj_jit_nocache, 1)
-                        if wj_jit_nocache > 0
-                        else 0.0,
-                        "compile_speedup_fresh_vs_llvm": round(ll_jit_cold / wj_jit_cold, 1)
-                        if wj_jit_cold > 0
-                        else 0.0,
-                        "warpjit_nocache_vs_llvm": round(ll_warm / wj_nocache, 2)
-                        if wj_nocache > 0
-                        else 0.0,
-                        "warpjit_warm_vs_llvm": round(ll_warm / wj_warm, 2)
-                        if wj_warm > 0
-                        else 0.0,
-                    }
-                )
-            entry[wname] = w_entry
-        summary[sk] = entry
+    regimes_out = {}
+    for regime in ("forced", "stock"):
+        _, wj_res = run_provider_suite(build_dir, str(root), "warpjit", regime, scales, args.cold_trials, args.warm_trials)
+        ll_res = {"available": False}
+        if not args.skip_llvm:
+            _, ll_res = run_provider_suite(build_dir, str(root), "llvmjit", regime, scales, args.cold_trials, args.warm_trials)
+        regimes_out[regime] = {
+            "warpjit": wj_res,
+            "llvmjit": ll_res,
+            "summary": compute_regime_summary(scales, off_res, wj_res, ll_res),
+        }
 
     doc = {
-        "benchmark": "pg_warp_v0_4_warpjit",
-        "platform": platform.system().lower(),
+        "version": args.version,
+        "benchmark": "warpjit_provider_comparison",
+        "platform": detect_cpu_label(),
+        "os": platform.system(),
         "arch": platform.machine(),
-        "cpu": detect_cpu_label(),
-        "postgres_version": pg_ver,
+        "postgresql_version": pg_ver,
+        "shared_buffers": "1GB",
         "scales": scales,
-        "cold_trials": args.cold_trials,
-        "warm_trials": args.warm_trials,
-        "llvmjit_available": bool(llvm_res.get("available", False)),
-        "summary": summary,
-        "raw": {
-            "jit_off": off_res,
-            "warpjit": warp_res,
-            "llvmjit": llvm_res,
-        },
+        "workloads_dense": [w for w, _ in DENSE_WORKLOADS],
+        "workloads_mixed": [w for w, _ in MIXED_WORKLOADS],
+        "jit_off": off_res,
+        "regimes": regimes_out,
     }
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(doc, indent=2) + "\n")
-    print(f"Wrote locked benchmark artifact to {out_path}")
+    out_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    print(f"\nWrote fair warpjit benchmark results to {out_path}")
+    for regime in ("forced", "stock"):
+        print(f"--- Regime: {regime} ---")
+        for n in scales:
+            s = regimes_out[regime]["summary"][str(n)]
+            ll_str = f" | llvm={s['llvmjit_total_ms']}ms(jit={s['llvmjit_jit_ms']}ms,inl={s['llvmjit_inlining_ms']}ms)" if "llvmjit_total_ms" in s else ""
+            print(
+                f"  n={n:>7d}: off={s['jit_off_total_ms']}ms | "
+                f"wj_nocache={s['warpjit_nocache_total_ms']}ms(jit={s['warpjit_nocache_jit_ms']}ms) | "
+                f"wj_zygote={s['warpjit_zygote_total_ms']}ms | "
+                f"wj_L1={s['warpjit_l1_total_ms']}ms{ll_str}"
+            )
 
 
 if __name__ == "__main__":

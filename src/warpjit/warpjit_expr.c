@@ -2,8 +2,9 @@
  * Copyright (c) 2026 Charles Scott Bradley
  * Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
  *
- * Pointer-independent PostgreSQL ExprState -> zero-header C++23 codegen
- * with 128-bit structural hashing and static def-use register promotion.
+ * Pointer-independent PostgreSQL ExprState -> zero-header C23 codegen
+ * with 128-bit structural hashing and alias-verified static def-use
+ * register promotion.
  */
 
 #include "warpjit_abi.h"
@@ -189,6 +190,8 @@ warpjit_opcode_supported(ExprEvalOp opcode)
     }
 }
 
+/* Strictly pure-write producers only (NEVER read-modify-write opcodes such as
+ * NULLTEST / BOOLTEST, which read *op->resvalue / *op->resnull written earlier). */
 static bool
 warpjit_step_can_promote_producer(ExprEvalOp op)
 {
@@ -208,12 +211,6 @@ warpjit_step_can_promote_producer(ExprEvalOp op)
         case EEOP_FUNCEXPR_STRICT_1:
         case EEOP_FUNCEXPR_STRICT_2:
 #endif
-        case EEOP_NULLTEST_ISNULL:
-        case EEOP_NULLTEST_ISNOTNULL:
-        case EEOP_BOOLTEST_IS_TRUE:
-        case EEOP_BOOLTEST_IS_NOT_TRUE:
-        case EEOP_BOOLTEST_IS_FALSE:
-        case EEOP_BOOLTEST_IS_NOT_FALSE:
         case EEOP_AGGREF:
             return true;
         default:
@@ -233,10 +230,119 @@ warpjit_is_strict_func_op(ExprEvalOp op)
 }
 
 static bool
+step_may_alias_arg(
+    const ExprEvalStep *st,
+    ExprEvalOp          oc,
+    FunctionCallInfo    cons_fc,
+    const Datum        *arg_v,
+    const bool         *arg_n)
+{
+    switch (oc)
+    {
+        case EEOP_CASE_TESTVAL:
+        case EEOP_DOMAIN_TESTVAL:
+            return (st->d.casetest.value == arg_v || st->d.casetest.isnull == arg_n);
+
+        case EEOP_MAKE_READONLY:
+            return (st->d.make_readonly.value == arg_v || st->d.make_readonly.isnull == arg_n);
+
+        case EEOP_BOOL_AND_STEP_FIRST:
+        case EEOP_BOOL_AND_STEP:
+        case EEOP_BOOL_AND_STEP_LAST:
+        case EEOP_BOOL_OR_STEP_FIRST:
+        case EEOP_BOOL_OR_STEP:
+        case EEOP_BOOL_OR_STEP_LAST:
+            return (st->d.boolexpr.anynull == arg_n);
+
+        case EEOP_FUNCEXPR:
+        case EEOP_FUNCEXPR_STRICT:
+#if WARPJIT_HAS_FUNCEXPR_STRICT_12
+        case EEOP_FUNCEXPR_STRICT_1:
+        case EEOP_FUNCEXPR_STRICT_2:
+#endif
+        case EEOP_FUNCEXPR_FUSAGE:
+        case EEOP_FUNCEXPR_STRICT_FUSAGE:
+        case EEOP_DISTINCT:
+        case EEOP_NOT_DISTINCT:
+        case EEOP_NULLIF:
+            return (st->d.func.fcinfo_data == cons_fc);
+
+        case EEOP_ROWCOMPARE_STEP:
+            return (st->d.rowcompare_step.fcinfo_data == cons_fc);
+
+        case EEOP_ARRAYEXPR:
+            if (st->d.arrayexpr.nelems > 0)
+            {
+                const Datum *ev = st->d.arrayexpr.elemvalues;
+                const bool  *en = st->d.arrayexpr.elemnulls;
+                int          ne = st->d.arrayexpr.nelems;
+                if ((arg_v >= ev && arg_v < ev + ne) || (arg_n >= en && arg_n < en + ne))
+                    return true;
+            }
+            return false;
+
+        case EEOP_ROW:
+            if (st->d.row.tupdesc && st->d.row.tupdesc->natts > 0)
+            {
+                const Datum *ev = st->d.row.elemvalues;
+                const bool  *en = st->d.row.elemnulls;
+                int          ne = st->d.row.tupdesc->natts;
+                if ((arg_v >= ev && arg_v < ev + ne) || (arg_n >= en && arg_n < en + ne))
+                    return true;
+            }
+            return false;
+
+        case EEOP_MINMAX:
+            if (st->d.minmax.nelems > 0)
+            {
+                const Datum *ev = st->d.minmax.values;
+                const bool  *en = st->d.minmax.nulls;
+                int          ne = st->d.minmax.nelems;
+                if ((arg_v >= ev && arg_v < ev + ne) || (arg_n >= en && arg_n < en + ne))
+                    return true;
+            }
+            return false;
+
+#if WARPJIT_HAS_HASHDATUM
+        case EEOP_HASHDATUM_FIRST:
+        case EEOP_HASHDATUM_FIRST_STRICT:
+        case EEOP_HASHDATUM_NEXT32:
+        case EEOP_HASHDATUM_NEXT32_STRICT:
+            if (st->d.hashdatum.fcinfo_data == cons_fc)
+                return true;
+            if (st->d.hashdatum.iresult &&
+                (&st->d.hashdatum.iresult->value == arg_v ||
+                 &st->d.hashdatum.iresult->isnull == arg_n))
+                return true;
+            return false;
+#endif
+
+        case EEOP_AGG_STRICT_DESERIALIZE:
+        case EEOP_AGG_DESERIALIZE:
+            return (st->d.agg_deserialize.fcinfo_data == cons_fc);
+
+        case EEOP_AGG_STRICT_INPUT_CHECK_ARGS:
+#if WARPJIT_HAS_AGG_STRICT_ARGS_1
+        case EEOP_AGG_STRICT_INPUT_CHECK_ARGS_1:
+#endif
+            return (st->d.agg_strict_input_check.args == cons_fc->args);
+
+        case EEOP_AGG_STRICT_INPUT_CHECK_NULLS:
+            return (st->d.agg_strict_input_check.nulls != NULL &&
+                    st->d.agg_strict_input_check.nargs > 0 &&
+                    arg_n >= st->d.agg_strict_input_check.nulls &&
+                    arg_n < st->d.agg_strict_input_check.nulls + st->d.agg_strict_input_check.nargs);
+
+        default:
+            return false;
+    }
+}
+
+static bool
 warpjit_build_plan(ExprState *state, int jit_flags, WarpJitStepPlan *plans)
 {
-    int n = state->steps_len;
-    bool allow_inline = ((jit_flags & PGJIT_INLINE) != 0 || warpjit_guc_inline_ops);
+    int  n = state->steps_len;
+    bool allow_inline = ((jit_flags & PGJIT_INLINE) != 0 && warpjit_guc_inline_ops);
 
     if (n <= 0 || n > 4096)
         return false;
@@ -353,18 +459,7 @@ warpjit_build_plan(ExprState *state, int jit_flags, WarpJitStepPlan *plans)
     }
 
     /* Static def-use register promotion for single-writer / single-reader chains
-     * feeding inlined EEOP_FUNCEXPR_STRICT* arguments within a basic block.
-     *
-     * Safety invariant: step i can write to a local register (rv_i, rn_i)
-     * instead of *steps[i].resvalue iff:
-     *   1. steps[i].resvalue == &steps[j].d.func.fcinfo_data->args[k].value
-     *      and steps[i].resnull == &steps[j].d.func.fcinfo_data->args[k].isnull
-     *      for some j > i with plans[j].inlined_func == true and k in {0, 1}.
-     *   2. No step other than i writes to steps[i].resvalue (checked over all 0..n-1).
-     *   3. No jump target exists in (i, j] (ensuring i strictly dominates j in straight-line CFG).
-     *   4. No other non-inlined step reads steps[i].resvalue (which is private to steps[j]'s fcinfo_data->args[k]).
-     *   5. Step i is a known producer opcode that honors register target.
-     */
+     * feeding inlined EEOP_FUNCEXPR_STRICT* arguments within a straight-line block. */
     for (int j = 0; j < n; j++)
     {
         if (!plans[j].inlined_func)
@@ -385,6 +480,9 @@ warpjit_build_plan(ExprState *state, int jit_flags, WarpJitStepPlan *plans)
             int    writer_cnt = 0;
             bool   aliased = false;
 
+            if (arg_v == &state->resvalue || arg_n == &state->resnull)
+                continue;
+
             for (int i = 0; i < n; i++)
             {
                 if (state->steps[i].resvalue == arg_v ||
@@ -403,26 +501,10 @@ warpjit_build_plan(ExprState *state, int jit_flags, WarpJitStepPlan *plans)
                         break;
                     }
                 }
-                /* Also ensure no casetest / make_readonly / agg_strict_input_check references this slot */
-                ExprEvalOp oc = plans[i].opcode;
-                if (oc == EEOP_CASE_TESTVAL || oc == EEOP_DOMAIN_TESTVAL)
+                if (i != j && step_may_alias_arg(&state->steps[i], plans[i].opcode, fc, arg_v, arg_n))
                 {
-                    if (state->steps[i].d.casetest.value == arg_v)
-                        aliased = true;
-                }
-                else if (oc == EEOP_MAKE_READONLY)
-                {
-                    if (state->steps[i].d.make_readonly.value == arg_v)
-                        aliased = true;
-                }
-                else if (oc == EEOP_AGG_STRICT_INPUT_CHECK_ARGS
-#if WARPJIT_HAS_AGG_STRICT_ARGS_1
-                         || oc == EEOP_AGG_STRICT_INPUT_CHECK_ARGS_1
-#endif
-                )
-                {
-                    if (state->steps[i].d.agg_strict_input_check.args == fc->args)
-                        aliased = true;
+                    aliased = true;
+                    break;
                 }
             }
 
@@ -430,14 +512,7 @@ warpjit_build_plan(ExprState *state, int jit_flags, WarpJitStepPlan *plans)
                 continue;
             if (!warpjit_step_can_promote_producer(plans[writer].opcode))
                 continue;
-            if ((plans[writer].opcode == EEOP_FUNCEXPR ||
-                 warpjit_is_strict_func_op(plans[writer].opcode)) &&
-                !plans[writer].inlined_func)
-            {
-                /* Even non-inlined func calls return Datum directly and can store to rv_i! */
-            }
 
-            /* Check no jump target between writer+1 and j inclusive, and no jump out in [writer, j) */
             bool straight_line = true;
             for (int t = writer + 1; t <= j; t++)
             {
@@ -467,7 +542,7 @@ warpjit_hash_plan(ExprState *state, int jit_flags, const WarpJitStepPlan *plans,
     warpjit_key_init(key);
     warpjit_key_mix32(key, (uint32_t) PG_VERSION_NUM);
     warpjit_key_mix32(key, (uint32_t) (jit_flags & (PGJIT_OPT3 | PGJIT_INLINE | PGJIT_DEFORM)));
-    warpjit_key_mix32(key, (uint32_t) warpjit_guc_opt_level);
+    warpjit_key_mix32(key, (uint32_t) (warpjit_guc_opt_level == 0 ? 0 : 3));
     warpjit_key_mix32(key, (uint32_t) n);
 
     for (int i = 0; i < n; i++)
@@ -483,7 +558,6 @@ warpjit_hash_plan(ExprState *state, int jit_flags, const WarpJitStepPlan *plans,
         warpjit_key_mix32(key, (uint32_t) (pl->arg_producer[0] + 1));
         warpjit_key_mix32(key, (uint32_t) (pl->arg_producer[1] + 1));
 
-        /* Distinguish whether resvalue points directly to &state->resvalue (fast path) */
         uint32_t res_kind = (op->resvalue == &state->resvalue && op->resnull == &state->resnull) ? 1U : 0U;
         warpjit_key_mix32(key, res_kind);
 
@@ -640,15 +714,12 @@ warpjit_expr_supported_and_hash(ExprState *state, int jit_flags, WarpJitKey *key
     if (n <= 0 || n > 4096)
         return false;
 
-    plans = (WarpJitStepPlan *) malloc((size_t) n * sizeof(WarpJitStepPlan));
-    if (!plans)
-        return false;
-
+    plans = (WarpJitStepPlan *) palloc((size_t) n * sizeof(WarpJitStepPlan));
     ok = warpjit_build_plan(state, jit_flags, plans);
     if (ok && key_out)
         warpjit_hash_plan(state, jit_flags, plans, key_out);
 
-    free(plans);
+    pfree(plans);
     return ok;
 }
 
@@ -722,7 +793,7 @@ slot_macro_for_var(ExprEvalOp op)
     }
 }
 
-/* Flush cached es_rv/es_rn into state->resvalue/resnull before calling host helper */
+/* Flush cached es_rv/es_rn into state->resvalue/resnull before host helpers or pointer reads */
 static void
 emit_flush_es(WarpJitBuf *b)
 {
@@ -756,13 +827,10 @@ warpjit_expr_emit_function(
     if (n <= 0 || n > 4096)
         return false;
 
-    plans = (WarpJitStepPlan *) malloc((size_t) n * sizeof(WarpJitStepPlan));
-    if (!plans)
-        return false;
-
+    plans = (WarpJitStepPlan *) palloc((size_t) n * sizeof(WarpJitStepPlan));
     if (!warpjit_build_plan(state, jit_flags, plans))
     {
-        free(plans);
+        pfree(plans);
         return false;
     }
 
@@ -1190,11 +1258,47 @@ warpjit_expr_emit_function(
 #endif
 
             case EEOP_CASE_TESTVAL:
-            case EEOP_DOMAIN_TESTVAL:
+                /* Flush es_rv/es_rn first because d.casetest.value may point to &state->resvalue.
+                 * On PG 16/17, NULL d.casetest.value reads from econtext->caseValue_*. */
+                emit_flush_es(b);
+#if WARPJIT_HAS_PARAM_SET_AND_EXT
                 warpjit_buf_printf(b,
                     "  %s = *RD(Datum*, STEP(%d), OFF_ST_CASE_VAL);\n"
                     "  %s = *RD(u8*, STEP(%d), OFF_ST_CASE_NULL);\n",
                     rv, i, rn, i);
+#else
+                warpjit_buf_printf(b,
+                    "  { Datum* cv_%d = RD(Datum*, STEP(%d), OFF_ST_CASE_VAL);\n"
+                    "    if (cv_%d) {\n"
+                    "      %s = *cv_%d;\n"
+                    "      %s = *RD(u8*, STEP(%d), OFF_ST_CASE_NULL);\n"
+                    "    } else {\n"
+                    "      %s = RD(Datum, ec, OFF_EC_CASEVAL);\n"
+                    "      %s = RD(u8, ec, OFF_EC_CASENULL);\n"
+                    "    }\n"
+                    "  }\n", i, i, i, rv, i, rn, i, rv, rn);
+#endif
+                break;
+
+            case EEOP_DOMAIN_TESTVAL:
+                emit_flush_es(b);
+#if WARPJIT_HAS_PARAM_SET_AND_EXT
+                warpjit_buf_printf(b,
+                    "  %s = *RD(Datum*, STEP(%d), OFF_ST_CASE_VAL);\n"
+                    "  %s = *RD(u8*, STEP(%d), OFF_ST_CASE_NULL);\n",
+                    rv, i, rn, i);
+#else
+                warpjit_buf_printf(b,
+                    "  { Datum* dv_%d = RD(Datum*, STEP(%d), OFF_ST_CASE_VAL);\n"
+                    "    if (dv_%d) {\n"
+                    "      %s = *dv_%d;\n"
+                    "      %s = *RD(u8*, STEP(%d), OFF_ST_CASE_NULL);\n"
+                    "    } else {\n"
+                    "      %s = RD(Datum, ec, OFF_EC_DOMVAL);\n"
+                    "      %s = RD(u8, ec, OFF_EC_DOMNULL);\n"
+                    "    }\n"
+                    "  }\n", i, i, i, rv, i, rn, i, rv, rn);
+#endif
                 break;
 
 #if WARPJIT_HAS_PARAM_SET_AND_EXT
@@ -1214,6 +1318,7 @@ warpjit_expr_emit_function(
 #endif
 
             case EEOP_MAKE_READONLY:
+                emit_flush_es(b);
                 warpjit_buf_printf(b,
                     "  { u8 n = *RD(u8*, STEP(%d), OFF_ST_MKRO_NULL);\n"
                     "    %s = n;\n"
@@ -1262,10 +1367,19 @@ warpjit_expr_emit_function(
             }
 
             case EEOP_NULLIF:
+                /* Apply make_ro BEFORE calling equality function (matches PG 16.7+/17.3+/18.0
+                 * fix for R/W expanded objects). */
                 warpjit_buf_printf(b,
                     "  { u8* fc = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
                     "    u8 n0 = RD(u8, fc, OFF_FC_ARGS + OFF_NL_NULL);\n"
                     "    u8 n1 = RD(u8, fc, OFF_FC_ARGS + SZ_NLDATUM + OFF_NL_NULL);\n"
+                    "    Datum a0 = RD(Datum, fc, OFF_FC_ARGS + OFF_NL_VAL);\n"
+#if WARPJIT_HAS_FUNC_MAKE_RO
+                    "    if (!n0 && RD(u8, STEP(%d), OFF_ST_FUNC_MAKERO)) {\n"
+                    "      a0 = wj_ro(a0);\n"
+                    "      RD(Datum, fc, OFF_FC_ARGS + OFF_NL_VAL) = a0;\n"
+                    "    }\n"
+#endif
                     "    if (!n0 && !n1) {\n"
                     "      RD(u8, fc, OFF_FC_ISNULL) = 0;\n"
                     "      void* fn = RD(void*, STEP(%d), OFF_ST_FUNC_FNADDR);\n"
@@ -1274,12 +1388,15 @@ warpjit_expr_emit_function(
                     "        %s = 0; %s = 1; goto L_nullif_done_%d;\n"
                     "      }\n"
                     "    }\n"
-                    "    %s = RD(Datum, fc, OFF_FC_ARGS + OFF_NL_VAL);\n"
+                    "    %s = a0;\n"
                     "    %s = n0;\n"
-                    "    if (!n0 && RD(u8, STEP(%d), OFF_ST_FUNC_MAKERO)) %s = wj_ro(%s);\n"
                     "  L_nullif_done_%d: ;\n"
                     "  }\n",
-                    i, i, rv, rn, i, rv, rn, i, rv, rv, i);
+                    i,
+#if WARPJIT_HAS_FUNC_MAKE_RO
+                    i,
+#endif
+                    i, rv, rn, i, rv, rn, i);
                 break;
 
             case EEOP_SQLVALUEFUNCTION:
@@ -1417,7 +1534,8 @@ warpjit_expr_emit_function(
                     "    if (__builtin_expect(RD(u8, fc, OFF_FC_ARGS + OFF_NL_NULL), 0)) {\n",
                     i);
                 if (pl->opcode == EEOP_HASHDATUM_FIRST_STRICT)
-                    warpjit_buf_printf(b, "      %s = 0; %s = 1; goto L_%d;\n", rv, rn, op->d.hashdatum.jumpdone);
+                    warpjit_buf_printf(b, "      %s = 0; %s = 1; es_rv = 0; es_rn = 1; goto L_%d;\n",
+                                       rv, rn, op->d.hashdatum.jumpdone);
                 else
                     warpjit_buf_printf(b, "      %s = 0; %s = 0;\n", rv, rn);
                 warpjit_buf_printf(b,
@@ -1439,7 +1557,8 @@ warpjit_expr_emit_function(
                     "    if (__builtin_expect(RD(u8, fc, OFF_FC_ARGS + OFF_NL_NULL), 0)) {\n",
                     i, i);
                 if (pl->opcode == EEOP_HASHDATUM_NEXT32_STRICT)
-                    warpjit_buf_printf(b, "      %s = 0; %s = 1; goto L_%d;\n", rv, rn, op->d.hashdatum.jumpdone);
+                    warpjit_buf_printf(b, "      %s = 0; %s = 1; es_rv = 0; es_rn = 1; goto L_%d;\n",
+                                       rv, rn, op->d.hashdatum.jumpdone);
                 else
                     warpjit_buf_printf(b, "      %s = (Datum)h; %s = 0;\n", rv, rn);
                 warpjit_buf_printf(b,
@@ -1533,12 +1652,15 @@ warpjit_expr_emit_function(
                     warpjit_buf_printf(b,
                         "    if (RD(u8, fc, OFF_FC_ARGS + OFF_NL_NULL)) goto L_%d;\n",
                         op->d.agg_deserialize.jumpnull);
+                /* Switch to short-lived per-tuple memory context during deserializefn */
                 warpjit_buf_printf(b,
+                    "    void* oc_%d = warpjit_mcxt_switch_tmp(ec);\n"
                     "    RD(u8, fc, OFF_FC_ISNULL) = 0;\n"
                     "    u8* fl = RD(u8*, fc, OFF_FC_FLINFO);\n"
                     "    void* fn = RD(void*, fl, OFF_FL_FNADDR);\n"
                     "    %s = warpjit_call_pgfn(fn, fc); %s = RD(u8, fc, OFF_FC_ISNULL);\n"
-                    "  }\n", rv, rn);
+                    "    warpjit_mcxt_restore(oc_%d);\n"
+                    "  }\n", i, rv, rn, i);
                 break;
 
 #if WARPJIT_HAS_AGG_STRICT_ARGS_1
@@ -1626,7 +1748,11 @@ warpjit_expr_emit_function(
                 }
                 else
                 {
+                    /* Switch CurrentMemoryContext to short-lived per-tuple tmpcontext so
+                     * transfn temporary allocations (NUMERIC/text/JSONB/array) never leak
+                     * into ExecutorState across millions of rows. */
                     warpjit_buf_printf(b,
+                        "      void* oc_%d = warpjit_mcxt_switch_tmp(ec);\n"
                         "      RD(u8*, agg_%d, OFF_AGG_CURCTX) = RD(u8*, STEP(%d), OFF_ST_AGG_TR_CTX);\n"
                         "      RD(int, agg_%d, OFF_AGG_CURSET) = %d;\n"
                         "      RD(u8*, agg_%d, OFF_AGG_CURPT) = pt_%d;\n"
@@ -1636,6 +1762,7 @@ warpjit_expr_emit_function(
                         "      void* tfn_%d = RD(void*, pt_%d, OFF_PT_TRANSFN_ADDR);\n"
                         "      Datum nv_%d = warpjit_call_pgfn(tfn_%d, fc_%d);\n"
                         "      u8 nn_%d = RD(u8, fc_%d, OFF_FC_ISNULL);\n",
+                        i,
                         i, i, i, op->d.agg_trans.setno, i, i,
                         i, i, i, i, i,
                         i, i, i, i, i, i, i);
@@ -1652,8 +1779,9 @@ warpjit_expr_emit_function(
 
                     warpjit_buf_printf(b,
                         "      RD(Datum, pg_%d, OFF_PG_TVAL) = nv_%d;\n"
-                        "      RD(u8, pg_%d, OFF_PG_TNULL) = nn_%d;\n",
-                        i, i, i, i);
+                        "      RD(u8, pg_%d, OFF_PG_TNULL) = nn_%d;\n"
+                        "      warpjit_mcxt_restore(oc_%d);\n",
+                        i, i, i, i, i);
                 }
 
                 warpjit_buf_puts(b, "    }\n  }\n");
@@ -1687,7 +1815,7 @@ warpjit_expr_emit_function(
                 break;
 
             default:
-                free(plans);
+                pfree(plans);
                 return false;
         }
     }
@@ -1697,6 +1825,6 @@ warpjit_expr_emit_function(
         "  return es_rv;\n"
         "}\n\n");
 
-    free(plans);
+    pfree(plans);
     return !b->oom;
 }

@@ -1,21 +1,35 @@
-# pg_warp Makefile (PG_CONFIG-driven, macOS PG 18.6 & Linux PG 16-18)
+# pg_warp Makefile (PG_CONFIG-driven, macOS PG 16-18 & Linux PG 16-18)
 # Copyright (c) 2026 Charles Scott Bradley
 # Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
 
 UNAME_S := $(shell uname -s)
 
 ifndef PG_CONFIG
-  ifeq ($(UNAME_S),Darwin)
-    ifneq ($(wildcard /opt/homebrew/opt/postgresql@18/bin/pg_config),)
-      PG_CONFIG := /opt/homebrew/opt/postgresql@18/bin/pg_config
+  PG_CONFIG_IN_PATH := $(shell command -v pg_config 2>/dev/null)
+  ifneq ($(PG_CONFIG_IN_PATH),)
+    PG_PATH_BINDIR := $(shell $(PG_CONFIG_IN_PATH) --bindir 2>/dev/null)
+    ifneq ($(wildcard $(PG_PATH_BINDIR)/postgres),)
+      PG_CONFIG := $(PG_CONFIG_IN_PATH)
+    endif
+  endif
+  ifndef PG_CONFIG
+    ifeq ($(UNAME_S),Darwin)
+      ifneq ($(wildcard /opt/homebrew/opt/postgresql@18/bin/pg_config),)
+        PG_CONFIG := /opt/homebrew/opt/postgresql@18/bin/pg_config
+      else ifneq ($(wildcard /opt/homebrew/opt/postgresql@17/bin/pg_config),)
+        PG_CONFIG := /opt/homebrew/opt/postgresql@17/bin/pg_config
+      else ifneq ($(wildcard /opt/homebrew/opt/postgresql@16/bin/pg_config),)
+        PG_CONFIG := /opt/homebrew/opt/postgresql@16/bin/pg_config
+      else
+        PG_CONFIG := pg_config
+      endif
     else
       PG_CONFIG := pg_config
     endif
-  else
-    PG_CONFIG := pg_config
   endif
 endif
 
+PG_BINDIR     := $(shell $(PG_CONFIG) --bindir)
 PG_INC_SERVER := $(shell $(PG_CONFIG) --includedir-server)
 PG_INC_CLIENT := $(shell $(PG_CONFIG) --includedir)
 PG_CPPFLAGS   := $(shell $(PG_CONFIG) --cppflags)
@@ -35,21 +49,53 @@ ifeq ($(wildcard $(PG_INC_SERVER)/postgres.h),)
   endif
 endif
 
-CC := $(shell $(PG_CONFIG) --cc)
-ifeq ($(UNAME_S),Darwin)
-  DLSUFFIX    := .dylib
-  SHLIB_FLAGS := -bundle -undefined dynamic_lookup
-  DL_LIB      :=
-else
-  DLSUFFIX    := .so
-  SHLIB_FLAGS := -shared
-  DL_LIB      := -ldl
+CC ?= $(shell $(PG_CONFIG) --cc)
+ifeq ($(origin CC), default)
+  CC := $(shell $(PG_CONFIG) --cc)
 endif
 
-CFLAGS_COMMON := -std=gnu11 -O3 -fPIC -fno-strict-aliasing -fwrapv \
-                 -Wall -Wextra -Werror \
+ifeq ($(UNAME_S),Darwin)
+  DLSUFFIX := .dylib
+  ifneq ($(wildcard $(PG_BINDIR)/postgres),)
+    # Use PGXS two-level namespace binding against postgres so backend symbols
+    # (e.g. hash_create / hash_search) never collide with libsystem_c.dylib.
+    SHLIB_FLAGS := -bundle -bundle_loader $(PG_BINDIR)/postgres
+  else
+    SHLIB_FLAGS := -bundle -undefined dynamic_lookup
+  endif
+  DL_LIB         :=
+  HARDEN_CFLAGS  := -fstack-protector-strong
+  HARDEN_LDFLAGS :=
+else
+  DLSUFFIX       := .so
+  SHLIB_FLAGS    := -shared
+  DL_LIB         := -ldl
+  HARDEN_CFLAGS  := -fstack-protector-strong
+  HARDEN_LDFLAGS := -Wl,-z,relro,-z,now
+endif
+
+ifeq ($(SANITIZE),1)
+  OPT_FLAGS      := -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined
+  SAN_LDFLAGS    := -fsanitize=address,undefined
+  FORTIFY_FLAGS  :=
+else
+  OPT_FLAGS      := -O3
+  SAN_LDFLAGS    :=
+  ifeq ($(UNAME_S),Linux)
+    FORTIFY_FLAGS := -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+  else
+    FORTIFY_FLAGS :=
+  endif
+endif
+
+CFLAGS_COMMON := -std=gnu11 $(OPT_FLAGS) -fPIC -fno-strict-aliasing -fwrapv \
+                 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(FORTIFY_FLAGS) \
+                 -MMD -MP \
                  -Iinclude -Isrc/warpjit -Isrc/pg_warp \
-                 -isystem $(PG_INC_SERVER) -isystem $(PG_INC_CLIENT) $(PG_CPPFLAGS)
+                 -isystem $(PG_INC_SERVER) -isystem $(PG_INC_CLIENT) \
+                 $(PG_CPPFLAGS) $(CPPFLAGS) $(CFLAGS)
+
+LDFLAGS_COMMON := $(SHLIB_FLAGS) $(HARDEN_LDFLAGS) $(SAN_LDFLAGS) $(LDFLAGS)
 
 BUILD_DIR := build
 
@@ -74,11 +120,14 @@ PGWARP_SRCS := \
 
 WARPJIT_OBJS := $(patsubst src/warpjit/%.c,$(BUILD_DIR)/warpjit/%.o,$(WARPJIT_SRCS))
 PGWARP_OBJS  := $(patsubst src/pg_warp/%.c,$(BUILD_DIR)/pg_warp/%.o,$(PGWARP_SRCS))
+ALL_DEPS     := $(WARPJIT_OBJS:.o=.d) $(PGWARP_OBJS:.o=.d)
 
 WARPJIT_TARGET := $(BUILD_DIR)/warpjit$(DLSUFFIX)
 PGWARP_TARGET  := $(BUILD_DIR)/pg_warp$(DLSUFFIX)
 
-.PHONY: all warpjit pg_warp clean info
+SQL_FILES := $(wildcard sql/pg_warp--*.sql)
+
+.PHONY: all warpjit pg_warp install uninstall test clean info
 
 all: warpjit pg_warp
 
@@ -86,28 +135,60 @@ warpjit: $(WARPJIT_TARGET)
 
 pg_warp: $(PGWARP_TARGET)
 
-$(BUILD_DIR)/warpjit/%.o: src/warpjit/%.c include/warpcc_jit.h include/zygote_ipc.h src/warpjit/warpjit_abi.h src/warpjit/warpjit_compat.h
+$(BUILD_DIR)/warpjit/%.o: src/warpjit/%.c
 	@mkdir -p $(BUILD_DIR)/warpjit
 	$(CC) $(CFLAGS_COMMON) -c $< -o $@
 
-$(BUILD_DIR)/pg_warp/%.o: src/pg_warp/%.c include/warpcc_jit.h include/warpdb_c.h include/zygote_ipc.h src/pg_warp/pg_warp_internal.h src/pg_warp/pg_warp_compat.h
+$(BUILD_DIR)/pg_warp/%.o: src/pg_warp/%.c
 	@mkdir -p $(BUILD_DIR)/pg_warp
 	$(CC) $(CFLAGS_COMMON) -c $< -o $@
 
 $(WARPJIT_TARGET): $(WARPJIT_OBJS)
 	@mkdir -p $(BUILD_DIR)
-	$(CC) $(SHLIB_FLAGS) $^ -o $@ $(DL_LIB) -lpthread
+	$(CC) $(LDFLAGS_COMMON) $^ -o $@ $(DL_LIB) -lpthread
 
 $(PGWARP_TARGET): $(PGWARP_OBJS)
 	@mkdir -p $(BUILD_DIR)
-	$(CC) $(SHLIB_FLAGS) $^ -o $@ $(DL_LIB) -lpthread
+	$(CC) $(LDFLAGS_COMMON) $^ -o $@ $(DL_LIB) -lpthread
+
+install: all
+	install -d "$(DESTDIR)$(PG_PKGLIBDIR)"
+	install -d "$(DESTDIR)$(PG_SHAREDIR)/extension"
+	install -m 755 "$(WARPJIT_TARGET)" "$(DESTDIR)$(PG_PKGLIBDIR)/warpjit$(DLSUFFIX)"
+	install -m 755 "$(PGWARP_TARGET)" "$(DESTDIR)$(PG_PKGLIBDIR)/pg_warp$(DLSUFFIX)"
+	install -m 644 pg_warp.control "$(DESTDIR)$(PG_SHAREDIR)/extension/pg_warp.control"
+	for f in $(SQL_FILES); do \
+		install -m 644 "$$f" "$(DESTDIR)$(PG_SHAREDIR)/extension/$$(basename $$f)"; \
+	done
+
+uninstall:
+	rm -f "$(DESTDIR)$(PG_PKGLIBDIR)/warpjit$(DLSUFFIX)" \
+	      "$(DESTDIR)$(PG_PKGLIBDIR)/pg_warp$(DLSUFFIX)" \
+	      "$(DESTDIR)$(PG_SHAREDIR)/extension/pg_warp.control"
+	for f in $(SQL_FILES); do \
+		rm -f "$(DESTDIR)$(PG_SHAREDIR)/extension/$$(basename $$f)"; \
+	done
+
+test: all
+	python3 tests/test_warpjit_correctness.py
+	python3 tests/test_pg_warp_bridge.py
+	python3 tests/test_incremental_sync.py
+	python3 tests/test_deparse_coverage.py
+	python3 tests/test_v0_4_htap_partition_cancel.py
+	@if [ -f tests/test_v0_5_redteam_hardening.py ]; then python3 tests/test_v0_5_redteam_hardening.py; fi
 
 info:
 	@echo "PG_CONFIG     = $(PG_CONFIG)"
 	@echo "PG_VERSION    = $(shell $(PG_CONFIG) --version)"
+	@echo "PG_BINDIR     = $(PG_BINDIR)"
+	@echo "PG_PKGLIBDIR  = $(PG_PKGLIBDIR)"
+	@echo "PG_SHAREDIR   = $(PG_SHAREDIR)"
 	@echo "CC            = $(CC)"
 	@echo "DLSUFFIX      = $(DLSUFFIX)"
+	@echo "SHLIB_FLAGS   = $(SHLIB_FLAGS)"
 	@echo "PG_INC_SERVER = $(PG_INC_SERVER)"
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+-include $(ALL_DEPS)

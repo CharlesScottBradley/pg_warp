@@ -2,18 +2,19 @@
  * Copyright (c) 2026 Charles Scott Bradley
  * Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
  *
- * Native PostgreSQL 18 logical decoding output plugin (_PG_output_plugin_init)
- * for zero-trigger WAL change capture on pg_warp mirrors.
+ * Native PostgreSQL 16/17/18 logical decoding output plugin
+ * (_PG_output_plugin_init) for zero-trigger WAL change capture on pg_warp
+ * mirrors.
  *
- * When invoked in-process by pg_warp_sync (via pg_warp_decode_set_active_collector),
- * captures HeapTuple changes for mirrored relations directly in memory with
- * O(1) shared-memory relation filtering. When invoked externally (e.g. via
- * pg_logical_slot_peek_binary_changes for diagnostics), emits compact binary
- * summary frames.
+ * Safely materializes VARTAG_INDIRECT reconstructed TOAST values into the
+ * collector MemoryContext inside change_cb while txn->toast_hash is still
+ * live, and flags VARATT_IS_EXTERNAL_ONDISK unchanged TOAST columns so the
+ * drain engine resolves them without ever wedging on VACUUMed TOAST chunks.
  */
 
 #include "pg_warp_internal.h"
 
+#include "access/detoast.h"
 #include "access/htup_details.h"
 #include "access/transam.h"
 #include "miscadmin.h"
@@ -67,11 +68,98 @@ pg_warp_decode_collector_free(PgWarpDecodeCollector *c)
     c->cap_rows = 0;
 }
 
+/*
+ * Deep-copy a reorderbuffer tuple into collector->mcxt, materializing any
+ * VARTAG_INDIRECT pointers (which live in txn->toast_hash and are freed
+ * immediately after change_cb returns) and detecting VARATT_IS_EXTERNAL_ONDISK
+ * unchanged TOAST pointers (which must never be detoasted post-VACUUM).
+ */
+static HeapTuple
+copy_decoded_tuple_safe(
+    MemoryContext mcxt,
+    TupleDesc     tupdesc,
+    HeapTuple     tup,
+    bool         *out_has_ondisk_toast)
+{
+    if (!tup)
+        return NULL;
+
+    MemoryContext oldcxt = MemoryContextSwitchTo(mcxt);
+
+    /* Fast path: no external TOAST pointers at all */
+    if (!HeapTupleHasExternal(tup) || !tupdesc)
+    {
+        HeapTuple copy = heap_copytuple(tup);
+        MemoryContextSwitchTo(oldcxt);
+        return copy;
+    }
+
+    int    natts = tupdesc->natts;
+    Datum  stack_vals[64];
+    bool   stack_nulls[64];
+    bool   stack_detoasted[64];
+    Datum *vals = (natts <= 64) ? stack_vals : (Datum *) palloc((size_t) natts * sizeof(Datum));
+    bool  *nulls = (natts <= 64) ? stack_nulls : (bool *) palloc((size_t) natts * sizeof(bool));
+    bool  *detoasted = (natts <= 64) ? stack_detoasted : (bool *) palloc0((size_t) natts * sizeof(bool));
+    if (natts <= 64)
+        memset(stack_detoasted, 0, (size_t) natts * sizeof(bool));
+
+    heap_deform_tuple(tup, tupdesc, vals, nulls);
+
+    for (int i = 0; i < natts; i++)
+    {
+        if (nulls[i])
+            continue;
+        Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+        if (att->attisdropped || att->attlen != -1)
+            continue;
+
+        struct varlena *v = (struct varlena *) DatumGetPointer(vals[i]);
+        if (!v)
+            continue;
+
+        if (VARATT_IS_EXTERNAL_INDIRECT(v))
+        {
+            /* Materialize now while txn->toast_hash is still live */
+            struct varlena *mat = pg_detoast_datum_copy(v);
+            vals[i] = PointerGetDatum(mat);
+            detoasted[i] = true;
+        }
+        else if (VARATT_IS_EXTERNAL_ONDISK(v))
+        {
+            /* Unchanged TOASTed column on UPDATE: do NOT call toast_fetch_datum
+             * (VACUUM may already have removed chunks). Flag for safe resolution. */
+            if (out_has_ondisk_toast)
+                *out_has_ondisk_toast = true;
+            vals[i] = (Datum) 0;
+            nulls[i] = true;
+        }
+    }
+
+    HeapTuple formed = heap_form_tuple(tupdesc, vals, nulls);
+
+    for (int i = 0; i < natts; i++)
+    {
+        if (detoasted[i])
+            pfree(DatumGetPointer(vals[i]));
+    }
+    if (natts > 64)
+    {
+        pfree(vals);
+        pfree(nulls);
+        pfree(detoasted);
+    }
+
+    MemoryContextSwitchTo(oldcxt);
+    return formed;
+}
+
 static bool
 collector_append_row(
     PgWarpDecodeCollector *c,
     Oid                    relid,
     Oid                    leaf_relid,
+    TupleDesc              tupdesc,
     char                   op,
     TransactionId          xid,
     HeapTuple              oldtuple,
@@ -98,16 +186,18 @@ collector_append_row(
         c->cap_rows = ncap;
     }
 
+    MemoryContextSwitchTo(oldcxt);
+
     PgWarpDecodedRow *r = &c->rows[c->n_rows++];
     r->relid = relid;
     r->leaf_relid = leaf_relid;
     r->op = op;
+    r->has_external_ondisk_toast = false;
     r->commit_lsn = InvalidXLogRecPtr;
     r->xid = xid;
-    r->oldtuple = oldtuple ? heap_copytuple(oldtuple) : NULL;
-    r->newtuple = newtuple ? heap_copytuple(newtuple) : NULL;
+    r->oldtuple = copy_decoded_tuple_safe(c->mcxt, tupdesc, oldtuple, NULL);
+    r->newtuple = copy_decoded_tuple_safe(c->mcxt, tupdesc, newtuple, &r->has_external_ondisk_toast);
 
-    MemoryContextSwitchTo(oldcxt);
     return true;
 }
 
@@ -176,6 +266,7 @@ pg_warp_decode_change(
             g_active_collector,
             relid,
             leaf_relid,
+            RelationGetDescr(relation),
             op,
             txn->xid,
             PG_WARP_REORDER_TUPLE(change->data.tp.oldtuple),
@@ -183,7 +274,6 @@ pg_warp_decode_change(
     }
     else
     {
-        /* Diagnostic binary frame for pg_logical_slot_peek_binary_changes() */
         OutputPluginPrepareWrite(ctx, true);
         appendStringInfoChar(ctx->out, op);
         appendBinaryStringInfo(ctx->out, (const char *) &relid, sizeof(Oid));
@@ -213,7 +303,7 @@ pg_warp_decode_truncate(
 
         if (g_active_collector)
         {
-            collector_append_row(g_active_collector, relid, leaf_relid, 'T', txn->xid, NULL, NULL);
+            collector_append_row(g_active_collector, relid, leaf_relid, NULL, 'T', txn->xid, NULL, NULL);
         }
         else
         {

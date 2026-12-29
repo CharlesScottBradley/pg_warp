@@ -2,11 +2,11 @@
  * Copyright (c) 2026 Charles Scott Bradley
  * Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
  *
- * SQL entrypoints for WarpDB execution inside PostgreSQL:
- *   - pg_warp.warpdb_sql(query text) RETURNS SETOF record
- *   - pg_warp.warpdb_query_json(query text) RETURNS jsonb
- *   - pg_warp.warpdb_explain(query text, emit_cpp bool) RETURNS text
- *   - pg_warp.warpdb_register_udf(...) / warpdb_register_udaf(...)
+ * Superuser-only SQL entrypoints for direct WarpDB execution inside PostgreSQL:
+ *   - warp.warpdb_sql(query text) RETURNS SETOF record
+ *   - warp.warpdb_query_json(query text) RETURNS jsonb
+ *   - warp.warpdb_explain(query text, emit_cpp bool) RETURNS text
+ *   - warp.warpdb_register_udf(...) / warpdb_register_udaf(...)
  */
 
 #include "pg_warp_internal.h"
@@ -17,17 +17,42 @@
 #include "utils/builtins.h"
 #include "utils/jsonb.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
+static void
+require_superuser_for_warpdb_sql(const char *fn_name)
+{
+    if (!superuser())
+        ereport(ERROR,
+                (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                 errmsg("permission denied: only superusers may call warp.%s()", fn_name)));
+}
+
+static bool
+explain_arrow_is_null(const struct ArrowArray *ca, int64_t pos)
+{
+    if (!ca || pos < 0 || pos >= ca->offset + ca->length)
+        return true;
+    if (ca->null_count == 0 || ca->n_buffers < 1 || !ca->buffers[0])
+        return false;
+    const uint8_t *bm = (const uint8_t *) ca->buffers[0];
+    return ((bm[pos >> 3] >> (pos & 7)) & 1u) == 0u;
+}
+
 /* -------------------------------------------------------------------------
- * pg_warp.warpdb_sql(query text) RETURNS SETOF record
+ * warp.warpdb_sql(query text) RETURNS SETOF record
  * ------------------------------------------------------------------------- */
 PG_FUNCTION_INFO_V1(pg_warp_sql_srf);
 
 Datum
 pg_warp_sql_srf(PG_FUNCTION_ARGS)
 {
+    require_superuser_for_warpdb_sql("warpdb_sql");
+    if (PG_ARGISNULL(0))
+        PG_RETURN_NULL();
+
     char             *query = text_to_cstring(PG_GETARG_TEXT_PP(0));
     ReturnSetInfo    *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
     const WarpdbApi  *api = pg_warp_get_warpdb_api();
@@ -83,13 +108,17 @@ pg_warp_sql_srf(PG_FUNCTION_ARGS)
 }
 
 /* -------------------------------------------------------------------------
- * pg_warp.warpdb_query_json(query text) RETURNS jsonb
+ * warp.warpdb_query_json(query text) RETURNS jsonb
  * ------------------------------------------------------------------------- */
 PG_FUNCTION_INFO_V1(pg_warp_query_json);
 
 Datum
 pg_warp_query_json(PG_FUNCTION_ARGS)
 {
+    require_superuser_for_warpdb_sql("warpdb_query_json");
+    if (PG_ARGISNULL(0))
+        PG_RETURN_NULL();
+
     char             *query = text_to_cstring(PG_GETARG_TEXT_PP(0));
     const WarpdbApi  *api = pg_warp_get_warpdb_api();
     warpdb_session_t *sess = pg_warp_get_session(true);
@@ -138,36 +167,53 @@ pg_warp_query_json(PG_FUNCTION_ARGS)
 }
 
 /* -------------------------------------------------------------------------
- * pg_warp.warpdb_explain(query text, emit_cpp bool DEFAULT false) RETURNS text
+ * warp.warpdb_explain(query text, emit_cpp bool DEFAULT false) RETURNS text
  * ------------------------------------------------------------------------- */
 PG_FUNCTION_INFO_V1(pg_warp_explain);
+
+static text *
+pg_warp_explain_emit_cpp(const WarpdbApi *api, warpdb_session_t *sess, const char *query)
+{
+    if (!api->generate_cpp_fn)
+        ereport(ERROR, (errmsg("pg_warp: warpdb_generate_cpp symbol unavailable")));
+    CHECK_FOR_INTERRUPTS();
+    char *cpp = api->generate_cpp_fn(sess, query, 0);
+    if (!cpp)
+    {
+        ereport(ERROR,
+                (errmsg("pg_warp: warpdb_generate_cpp failed: %s",
+                        api->last_error_fn ? api->last_error_fn() : "unknown")));
+    }
+    text *volatile t = NULL;
+    PG_TRY();
+    {
+        t = cstring_to_text(cpp);
+    }
+    PG_FINALLY();
+    {
+        if (api->free_string_fn)
+            api->free_string_fn(cpp);
+    }
+    PG_END_TRY();
+    return t;
+}
 
 Datum
 pg_warp_explain(PG_FUNCTION_ARGS)
 {
+    require_superuser_for_warpdb_sql("warpdb_explain");
+    if (PG_ARGISNULL(0))
+        PG_RETURN_NULL();
+
     char             *query = text_to_cstring(PG_GETARG_TEXT_PP(0));
-    bool              emit_cpp = PG_ARGISNULL(1) ? false : PG_GETARG_BOOL(1);
+    bool              emit_cpp = (PG_NARGS() >= 2 && !PG_ARGISNULL(1)) ? PG_GETARG_BOOL(1) : false;
     const WarpdbApi  *api = pg_warp_get_warpdb_api();
     warpdb_session_t *sess = pg_warp_get_session(true);
 
     pg_warp_sync_all_fresh_mirrors_in_session(sess);
 
     if (emit_cpp)
-    {
-        if (!api->generate_cpp_fn)
-            ereport(ERROR, (errmsg("pg_warp: warpdb_generate_cpp symbol unavailable")));
-        char *cpp = api->generate_cpp_fn(sess, query, 0);
-        if (!cpp)
-        {
-            ereport(ERROR,
-                    (errmsg("pg_warp: warpdb_generate_cpp failed: %s",
-                            api->last_error_fn ? api->last_error_fn() : "unknown")));
-        }
-        text *t = cstring_to_text(cpp);
-        if (api->free_string_fn)
-            api->free_string_fn(cpp);
-        PG_RETURN_TEXT_P(t);
-    }
+        PG_RETURN_TEXT_P(pg_warp_explain_emit_cpp(api, sess, query));
 
     StringInfoData exp_sql;
     initStringInfo(&exp_sql);
@@ -197,27 +243,42 @@ pg_warp_explain(PG_FUNCTION_ARGS)
     initStringInfo(&out);
     PG_TRY();
     {
-        if (schema.n_children >= 1 && array.n_children >= 1)
+        if (schema.n_children >= 1 && array.n_children >= 1 &&
+            schema.children && array.children &&
+            schema.children[0] && array.children[0] &&
+            schema.children[0]->format)
         {
             const struct ArrowSchema *cs = schema.children[0];
             const struct ArrowArray  *ca = array.children[0];
             for (int64_t r = 0; r < array.length; r++)
             {
+                CHECK_FOR_INTERRUPTS();
                 if (r > 0)
                     appendStringInfoChar(&out, '\n');
+
+                int64_t p = array.offset + ca->offset + r;
+                if (explain_arrow_is_null(ca, p))
+                    continue;
+                if (ca->n_buffers < 3 || !ca->buffers || !ca->buffers[1])
+                    continue;
+
                 if (strcmp(cs->format, "u") == 0)
                 {
                     const int32_t *offs = (const int32_t *) ca->buffers[1];
                     const char    *bytes = (const char *) ca->buffers[2];
-                    int64_t        p = ca->offset + r;
-                    appendBinaryStringInfo(&out, bytes + offs[p], offs[p + 1] - offs[p]);
+                    int32_t        lo = offs[p];
+                    int32_t        hi = offs[p + 1];
+                    if (hi > lo && bytes)
+                        appendBinaryStringInfo(&out, bytes + lo, hi - lo);
                 }
                 else if (strcmp(cs->format, "U") == 0)
                 {
                     const int64_t *offs = (const int64_t *) ca->buffers[1];
                     const char    *bytes = (const char *) ca->buffers[2];
-                    int64_t        p = ca->offset + r;
-                    appendBinaryStringInfo(&out, bytes + offs[p], (int) (offs[p + 1] - offs[p]));
+                    int64_t        lo = offs[p];
+                    int64_t        hi = offs[p + 1];
+                    if (hi > lo && (hi - lo) <= INT_MAX && bytes)
+                        appendBinaryStringInfo(&out, bytes + lo, (int) (hi - lo));
                 }
             }
         }
@@ -251,11 +312,16 @@ pg_warp_register_udf_common(PG_FUNCTION_ARGS, bool is_udaf)
                  errmsg("permission denied: pg_warp.allow_cpp_udf is off"),
                  errhint("Set pg_warp.allow_cpp_udf = on as superuser to enable checked C++23 UDFs.")));
 
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) || PG_ARGISNULL(3))
+        ereport(ERROR,
+                (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                 errmsg("pg_warp: fn_name, args_json, ret_type, and body must not be NULL")));
+
     char *fn_name = text_to_cstring(PG_GETARG_TEXT_PP(0));
     char *args_json = text_to_cstring(PG_GETARG_TEXT_PP(1));
     char *ret_type = text_to_cstring(PG_GETARG_TEXT_PP(2));
     char *body = text_to_cstring(PG_GETARG_TEXT_PP(3));
-    char *helpers = PG_ARGISNULL(4) ? pstrdup("") : text_to_cstring(PG_GETARG_TEXT_PP(4));
+    char *helpers = (PG_NARGS() >= 5 && !PG_ARGISNULL(4)) ? text_to_cstring(PG_GETARG_TEXT_PP(4)) : pstrdup("");
 
     const WarpdbApi  *api = pg_warp_get_warpdb_api();
     warpdb_session_t *sess = pg_warp_get_session(true);

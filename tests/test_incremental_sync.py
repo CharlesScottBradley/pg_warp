@@ -140,7 +140,7 @@ def test_replica_mode_suite(root: Path, libwarpdb: str) -> None:
         pg.psql("SELECT * FROM warp.warpdb_sync('acct'::regclass);")
         assert_customscan_parity(
             pg,
-            "SELECT count(*), round(sum(bal)::numeric, 2), min(id), max(id) FROM acct;",
+            "SELECT count(*), sum(bal), min(id), max(id) FROM acct;",
             expect_customscan=True,
             tag="replica-single-pk-dml",
         )
@@ -163,7 +163,7 @@ def test_replica_mode_suite(root: Path, libwarpdb: str) -> None:
         )
         assert_customscan_parity(
             pg,
-            "SELECT count(*), sum(qty), round(sum(price)::numeric, 2) FROM comp_items;",
+            "SELECT count(*), sum(qty), sum(price) FROM comp_items;",
             expect_customscan=True,
             tag="replica-composite-pk-agg",
         )
@@ -359,7 +359,7 @@ def test_replica_mode_suite(root: Path, libwarpdb: str) -> None:
         # 10. 8-connection concurrent OLTP writer stress test (ZERO deadlocks, ZERO row-lock serialization)
         pg.psql(
             """
-            CREATE TABLE stress_oltp (id int8 PRIMARY KEY, worker int4 NOT NULL, v int8 NOT NULL);
+            CREATE TABLE stress_oltp (id int8 PRIMARY KEY, worker int4 NOT NULL, v int4 NOT NULL);
             INSERT INTO stress_oltp SELECT g, 0, g FROM generate_series(1, 500) g;
             SELECT * FROM warp.warpdb_sync('stress_oltp'::regclass);
             """
@@ -499,7 +499,7 @@ def test_logical_mode_suite(root: Path, libwarpdb: str) -> None:
 
         assert_customscan_parity(
             pg,
-            "SELECT count(*), round(sum(amount)::numeric, 2), min(id), max(id) FROM l_orders;",
+            "SELECT count(*), sum(amount), min(id), max(id) FROM l_orders;",
             True,
             "logical-bgw-orders-agg",
         )
@@ -511,7 +511,7 @@ def test_logical_mode_suite(root: Path, libwarpdb: str) -> None:
         )
         assert_customscan_parity(
             pg,
-            "SELECT count(*), round(sum(val)::numeric, 2) FROM l_events;",
+            "SELECT count(*), sum(val) FROM l_events;",
             True,
             "logical-bgw-nonpk-append",
         )
@@ -554,7 +554,7 @@ def test_non_preloaded_fallback(root: Path, libwarpdb: str) -> None:
     ) as pg:
         pg.psql("CREATE EXTENSION pg_warp;")
         st = json.loads(pg.query_rows("SELECT warp.status();")[0])
-        assert st["shmem_active"] is False and st["version"] == "0.4.0", f"Unexpected non-preloaded status: {st}"
+        assert st["shmem_active"] is False and st["version"] == "0.5.0", f"Unexpected non-preloaded status: {st}"
         pg.psql("CREATE TABLE np (id int4 PRIMARY KEY, x int4 NOT NULL); INSERT INTO np VALUES (1, 10), (2, 20);")
         pg.psql("SELECT * FROM warp.warpdb_sync('np'::regclass);")
         exp_np = "\n".join(pg.query_rows("LOAD 'pg_warp'; SET pg_warp.accelerate = on; SET pg_warp.min_cost = 0; EXPLAIN SELECT sum(x) FROM np;"))

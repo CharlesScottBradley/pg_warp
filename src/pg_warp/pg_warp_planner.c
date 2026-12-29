@@ -2,18 +2,26 @@
  * Copyright (c) 2026 Charles Scott Bradley
  * Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
  *
- * Opt-in planner_hook + CustomScan (WarpDB) executor node.
+ * Opt-in planner_hook + CustomScan (WarpDB) executor node (v0.5.0).
  *
- * Active strictly when pg_warp.accelerate = on (default off).
- * Never scrapes debug_query_string: uses pg_warp_deparse_query(Query *parse),
- * preserves PG rtable & permInfos so ExecCheckPermissions enforces GRANTs,
- * re-verifies mirror freshness on execution, binds $1..$N from
- * estate->es_param_list_info, streams Arrow rows into TupleTableSlots,
- * and reports WarpDB metrics cleanly in EXPLAIN / EXPLAIN ANALYZE.
+ * Architecture:
+ *   1. Fast O(N_rtes) mirrored-relation pre-check short-circuits non-mirrored
+ *      queries before copyObject() or extra planner work.
+ *   2. Plans once with PostgreSQL's own planner, preserving PG's native rtable,
+ *      permInfos (GRANTs + view permissions), subplans, relationOids, costs,
+ *      and embedding the native Plan inside CustomScan->custom_plans as a
+ *      zero-error runtime fallback for stale prepared plans or non-finite
+ *      runtime parameter values.
+ *   3. Owns WarpDB results and exported Arrow buffers via a MemoryContextCallback
+ *      on estate->es_query_cxt so errors, cancellations, and disconnects never
+ *      leak C/C++ heap memory.
+ *   4. Executes WarpDB lazily on first ExecCustomScan() and refreshes cleanly
+ *      on ReScanCustomScan() whenever bound parameters change.
  */
 
 #include "pg_warp_internal.h"
 
+#include "access/xact.h"
 #include "catalog/pg_type_d.h"
 #if PG_VERSION_NUM >= 180000
 #include "commands/explain_format.h"
@@ -22,11 +30,13 @@
 #endif
 #include "executor/executor.h"
 #include "jit/jit.h"
+#include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/timestamp.h"
 
 #include <math.h>
@@ -34,7 +44,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct WarpDBScanState
+typedef struct WarpDBScanState WarpDBScanState;
+
+typedef struct WarpScanCleanupArg
+{
+    WarpDBScanState *ws;
+} WarpScanCleanupArg;
+
+struct WarpDBScanState
 {
     CustomScanState     css;           /* MUST be first field */
     char               *warp_sql;
@@ -47,35 +64,78 @@ typedef struct WarpDBScanState
     struct ArrowArray   arrow_array;
     int64               cur_row;
     bool                executed;
+    bool                use_fallback;
+    PlanState          *fallback_ps;
+    WarpScanCleanupArg *cleanup_arg;
 
     char                stats_backend[64];
     double              stats_exec_ms;
     double              stats_compile_ms;
-} WarpDBScanState;
+};
 
 static const CustomExecMethods warp_exec_methods;
 static const CustomScanMethods warp_scan_methods;
 
 /* -------------------------------------------------------------------------
- * Minimal JSON string/number extraction for WarpDB stats_json
+ * Clean JSON key scanner for WarpDB stats_json (respects escapes & whitespace)
  * ------------------------------------------------------------------------- */
+static const char *
+find_json_key_value(const char *json, const char *key)
+{
+    if (!json || !key)
+        return NULL;
+    size_t      klen = strlen(key);
+    const char *p = json;
+    while (*p)
+    {
+        if (*p == '"')
+        {
+            p++;
+            const char *start = p;
+            while (*p && *p != '"')
+            {
+                if (*p == '\\' && p[1])
+                    p += 2;
+                else
+                    p++;
+            }
+            size_t tok_len = (size_t) (p - start);
+            if (*p == '"')
+                p++;
+            const char *q = p;
+            while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r')
+                q++;
+            if (*q == ':')
+            {
+                q++;
+                while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r')
+                    q++;
+                if (tok_len == klen && memcmp(start, key, klen) == 0)
+                    return q;
+            }
+        }
+        else
+        {
+            p++;
+        }
+    }
+    return NULL;
+}
+
 static void
 extract_json_str(const char *json, const char *key, char *out, size_t out_sz)
 {
     out[0] = '\0';
-    if (!json)
+    const char *p = find_json_key_value(json, key);
+    if (!p || *p != '"')
         return;
-    char pat[128];
-    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
-    const char *p = strstr(json, pat);
-    if (!p)
-        return;
-    p += strlen(pat);
+    p++;
     size_t i = 0;
-    while (p[i] && p[i] != '"' && i + 1 < out_sz)
+    while (*p && *p != '"' && i + 1 < out_sz)
     {
-        out[i] = p[i];
-        i++;
+        if (*p == '\\' && p[1])
+            p++;
+        out[i++] = *p++;
     }
     out[i] = '\0';
 }
@@ -83,58 +143,29 @@ extract_json_str(const char *json, const char *key, char *out, size_t out_sz)
 static double
 extract_json_num(const char *json, const char *key)
 {
-    if (!json)
-        return 0.0;
-    char pat[128];
-    snprintf(pat, sizeof(pat), "\"%s\":", key);
-    const char *p = strstr(json, pat);
+    const char *p = find_json_key_value(json, key);
     if (!p)
         return 0.0;
-    p += strlen(pat);
-    while (*p == ' ' || *p == '\t')
-        p++;
     return strtod(p, NULL);
 }
 
 /* -------------------------------------------------------------------------
- * Serialize PostgreSQL ParamListInfo ($1..$N) into WarpDB options_json
+ * Serialize validated PG ParamListInfo ($1..$N) into WarpDB options_json.
+ * Returns false if any runtime parameter has a non-finite value (NaN/Inf/
+ * +/-infinity date or timestamp) so execution falls back cleanly to PG.
  * ------------------------------------------------------------------------- */
-static void
-append_json_str_escaped(StringInfo buf, const char *s, size_t len)
-{
-    appendStringInfoChar(buf, '"');
-    for (size_t i = 0; i < len; i++)
-    {
-        unsigned char c = (unsigned char) s[i];
-        switch (c)
-        {
-            case '"':  appendStringInfoString(buf, "\\\""); break;
-            case '\\': appendStringInfoString(buf, "\\\\"); break;
-            case '\n': appendStringInfoString(buf, "\\n"); break;
-            case '\r': appendStringInfoString(buf, "\\r"); break;
-            case '\t': appendStringInfoString(buf, "\\t"); break;
-            default:
-                if (c < 0x20)
-                    appendStringInfo(buf, "\\u%04x", (unsigned int) c);
-                else
-                    appendStringInfoChar(buf, (char) c);
-                break;
-        }
-    }
-    appendStringInfoChar(buf, '"');
-}
-
-static char *
-build_warp_options_json(ParamListInfo pinfo, int n_params)
+static bool
+build_warp_options_json(ParamListInfo pinfo, int n_params, char **out_json)
 {
     StringInfoData buf;
     initStringInfo(&buf);
-    appendStringInfoString(&buf, "{");
+    appendStringInfoChar(&buf, '{');
 
     bool need_comma = false;
     if (pg_warp_guc_backend && pg_warp_guc_backend[0])
     {
-        appendStringInfo(&buf, "\"backend\":\"%s\"", pg_warp_guc_backend);
+        appendStringInfoString(&buf, "\"backend\":");
+        pg_warp_append_json_str(&buf, pg_warp_guc_backend);
         need_comma = true;
     }
     if (pg_warp_guc_threads > 0)
@@ -189,28 +220,51 @@ build_warp_options_json(ParamListInfo pinfo, int n_params)
                     appendStringInfo(&buf, "%lld", (long long) DatumGetInt64(prm->value));
                     break;
                 case FLOAT4OID:
-                    appendStringInfo(&buf, "%.9g", (double) DatumGetFloat4(prm->value));
+                {
+                    float v = DatumGetFloat4(prm->value);
+                    if (!isfinite(v))
+                        goto fail;
+                    appendStringInfo(&buf, "%.9g", (double) v);
                     break;
+                }
                 case FLOAT8OID:
-                    appendStringInfo(&buf, "%.17g", DatumGetFloat8(prm->value));
+                {
+                    double v = DatumGetFloat8(prm->value);
+                    if (!isfinite(v))
+                        goto fail;
+                    appendStringInfo(&buf, "%.17g", v);
                     break;
+                }
                 case NUMERICOID:
                 {
                     char *s = DatumGetCString(DirectFunctionCall1(numeric_out, prm->value));
-                    appendStringInfo(&buf, "{\"__warp_type__\":\"decimal\",\"v\":\"%s\"}", s);
+                    if (strcmp(s, "NaN") == 0 || strstr(s, "Infinity") != NULL)
+                    {
+                        pfree(s);
+                        goto fail;
+                    }
+                    appendStringInfoString(&buf, "{\"__warp_type__\":\"decimal\",\"v\":");
+                    pg_warp_append_json_str(&buf, s);
+                    appendStringInfoChar(&buf, '}');
                     pfree(s);
                     break;
                 }
                 case DATEOID:
                 {
-                    int32_t d = (int32_t) DatumGetDateADT(prm->value) + PG_WARP_EPOCH_DAYS_OFFSET;
+                    DateADT pd = DatumGetDateADT(prm->value);
+                    if (DATE_NOT_FINITE(pd))
+                        goto fail;
+                    int32_t d = (int32_t) pd + PG_WARP_EPOCH_DAYS_OFFSET;
                     appendStringInfo(&buf, "{\"__warp_type__\":\"date32\",\"v\":%d}", (int) d);
                     break;
                 }
                 case TIMESTAMPOID:
                 case TIMESTAMPTZOID:
                 {
-                    int64_t ts = (int64_t) DatumGetTimestamp(prm->value) + PG_WARP_EPOCH_USECS_OFFSET;
+                    Timestamp pts = DatumGetTimestamp(prm->value);
+                    if (TIMESTAMP_NOT_FINITE(pts))
+                        goto fail;
+                    int64_t ts = (int64_t) pts + PG_WARP_EPOCH_USECS_OFFSET;
                     appendStringInfo(&buf, "{\"__warp_type__\":\"%s\",\"v\":%lld}",
                                      prm->ptype == TIMESTAMPTZOID ? "timestamptz" : "timestamp",
                                      (long long) ts);
@@ -220,29 +274,183 @@ build_warp_options_json(ParamListInfo pinfo, int n_params)
                 case VARCHAROID:
                 case BPCHAROID:
                 {
-                    text *t = DatumGetTextPP(prm->value);
-                    append_json_str_escaped(&buf, VARDATA_ANY(t), (size_t) VARSIZE_ANY_EXHDR(t));
+                    text  *t = DatumGetTextPP(prm->value);
+                    char  *ptr = VARDATA_ANY(t);
+                    size_t len = (size_t) VARSIZE_ANY_EXHDR(t);
+                    if (prm->ptype == BPCHAROID)
+                    {
+                        while (len > 0 && ptr[len - 1] == ' ')
+                            len--;
+                    }
+                    char *tmp = (char *) palloc(len + 1);
+                    if (len > 0)
+                        memcpy(tmp, ptr, len);
+                    tmp[len] = '\0';
+                    pg_warp_append_json_str(&buf, tmp);
+                    pfree(tmp);
                     if ((Pointer) t != DatumGetPointer(prm->value))
                         pfree(t);
                     break;
                 }
                 default:
-                {
-                    Oid   out_oid;
-                    bool  isvarlena;
-                    getTypeOutputInfo(prm->ptype, &out_oid, &isvarlena);
-                    char *s = OidOutputFunctionCall(out_oid, prm->value);
-                    append_json_str_escaped(&buf, s, strlen(s));
-                    pfree(s);
-                    break;
-                }
+                    goto fail;
             }
         }
         appendStringInfoChar(&buf, '}');
     }
 
     appendStringInfoChar(&buf, '}');
-    return buf.data;
+    *out_json = buf.data;
+    return true;
+
+fail:
+    pfree(buf.data);
+    *out_json = NULL;
+    return false;
+}
+
+/* -------------------------------------------------------------------------
+ * Resource release & MemoryContextCallback cleanup (zero leaks on error/cancel)
+ * ------------------------------------------------------------------------- */
+static void
+warp_release_result(WarpDBScanState *ws)
+{
+    const WarpdbApi *api = pg_warp_get_warpdb_api();
+
+    pg_warp_arrow_release(&ws->arrow_schema, &ws->arrow_array);
+    if (ws->result && api && api->result_free_fn)
+    {
+        api->result_free_fn(ws->result);
+        ws->result = NULL;
+    }
+    ws->cur_row = 0;
+    ws->executed = false;
+}
+
+static void
+warp_scan_mcxt_reset_cb(void *arg)
+{
+    WarpScanCleanupArg *ca = (WarpScanCleanupArg *) arg;
+    if (ca && ca->ws)
+    {
+        WarpDBScanState *ws = ca->ws;
+        ca->ws = NULL;
+        ws->cleanup_arg = NULL;
+        warp_release_result(ws);
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Lazy WarpDB execution with silent fallback to embedded native PG Plan
+ * ------------------------------------------------------------------------- */
+static bool
+warp_activate_fallback(WarpDBScanState *ws)
+{
+    CustomScan *cscan = (CustomScan *) ws->css.ss.ps.plan;
+    EState     *estate = ws->css.ss.ps.state;
+
+    warp_release_result(ws);
+    if (!cscan || cscan->custom_plans == NIL)
+        return false;
+
+    if (!ws->fallback_ps)
+    {
+        Plan *fb_plan = (Plan *) linitial(cscan->custom_plans);
+        ws->fallback_ps = ExecInitNode(fb_plan, estate, 0);
+    }
+    else
+    {
+        ExecReScan(ws->fallback_ps);
+    }
+    ws->use_fallback = true;
+    ws->executed = true;
+    return true;
+}
+
+static void
+warp_execute_now(WarpDBScanState *ws)
+{
+    EState          *estate = ws->css.ss.ps.state;
+    const WarpdbApi *api = pg_warp_get_warpdb_api();
+
+    warp_release_result(ws);
+    ws->use_fallback = false;
+    ws->stats_backend[0] = '\0';
+    ws->stats_exec_ms = 0.0;
+    ws->stats_compile_ms = 0.0;
+
+    /* Fall back cleanly under SERIALIZABLE (preserves SSI predicate locks) */
+    if (IsolationIsSerializable() || !api || !api->available)
+    {
+        if (warp_activate_fallback(ws))
+            return;
+        ereport(ERROR, (errmsg("pg_warp: WarpDB runtime unavailable")));
+    }
+
+    warpdb_session_t *sess = pg_warp_get_session(false);
+    if (!sess)
+    {
+        if (warp_activate_fallback(ws))
+            return;
+        ereport(ERROR, (errmsg("pg_warp: failed to open WarpDB session")));
+    }
+
+    /* Re-verify mirror freshness & register in session (protects prepared plans) */
+    ListCell *lc;
+    foreach(lc, ws->mirror_oids)
+    {
+        Oid              relid = lfirst_oid(lc);
+        PgWarpMirrorInfo mi;
+        if (!pg_warp_lookup_mirror(relid, &mi) || !mi.is_fresh ||
+            !pg_warp_ensure_mirror_registered(sess, &mi))
+        {
+            if (warp_activate_fallback(ws))
+                return;
+            ereport(ERROR,
+                    (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                     errmsg("pg_warp: mirrored table was modified after plan preparation"),
+                     errhint("Re-plan the query or call warp.warpdb_sync() before executing.")));
+        }
+    }
+
+    char *opts_json = NULL;
+    if (!build_warp_options_json(estate->es_param_list_info, ws->n_params, &opts_json))
+    {
+        if (warp_activate_fallback(ws))
+            return;
+        ereport(ERROR, (errmsg("pg_warp: unsupported runtime parameter value")));
+    }
+
+    ws->result = pg_warp_execute_cancellable(sess, ws->warp_sql, opts_json);
+    pfree(opts_json);
+
+    if (!ws->result)
+    {
+        ereport(ERROR,
+                (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
+                 errmsg("pg_warp: CustomScan WarpDB execution failed: %s",
+                        api->last_error_fn ? api->last_error_fn() : "unknown")));
+    }
+
+    if (api->export_arrow_fn(ws->result, &ws->arrow_schema, &ws->arrow_array) != 0)
+    {
+        const char *err = api->last_error_fn ? api->last_error_fn() : "Arrow export failed";
+        warp_release_result(ws);
+        ereport(ERROR,
+                (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
+                 errmsg("pg_warp: CustomScan Arrow export failed: %s", err)));
+    }
+
+    if (api->stats_json_fn)
+    {
+        const char *sj = api->stats_json_fn(ws->result);
+        extract_json_str(sj, "backend", ws->stats_backend, sizeof(ws->stats_backend));
+        ws->stats_exec_ms = extract_json_num(sj, "exec_ms");
+        ws->stats_compile_ms = extract_json_num(sj, "compile_ms");
+    }
+
+    ws->cur_row = 0;
+    ws->executed = true;
 }
 
 /* -------------------------------------------------------------------------
@@ -272,6 +480,9 @@ warp_begin_custom_scan(CustomScanState *node, EState *estate, int eflags)
     memset(&ws->arrow_array, 0, sizeof(ws->arrow_array));
     ws->cur_row = 0;
     ws->executed = false;
+    ws->use_fallback = false;
+    ws->fallback_ps = NULL;
+    ws->cleanup_arg = NULL;
     ws->stats_backend[0] = '\0';
     ws->stats_exec_ms = 0.0;
     ws->stats_compile_ms = 0.0;
@@ -279,56 +490,16 @@ warp_begin_custom_scan(CustomScanState *node, EState *estate, int eflags)
     if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
         return;
 
-    /* Re-verify mirror freshness at execution start (protects cached/prepared plans!) */
-    warpdb_session_t *sess = pg_warp_get_session(true);
-    const WarpdbApi  *api = pg_warp_get_warpdb_api();
-
-    ListCell *lc;
-    foreach(lc, ws->mirror_oids)
-    {
-        Oid              relid = lfirst_oid(lc);
-        PgWarpMirrorInfo mi;
-        if (!pg_warp_lookup_mirror(relid, &mi) || !mi.is_fresh)
-        {
-            ereport(ERROR,
-                    (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-                     errmsg("pg_warp: mirrored table was modified after plan preparation"),
-                     errhint("Re-plan the query or call pg_warp.warpdb_sync() before executing.")));
-        }
-        pg_warp_ensure_mirror_registered(sess, &mi);
-    }
-
-    char *opts_json = build_warp_options_json(estate->es_param_list_info, ws->n_params);
-    ws->result = pg_warp_execute_cancellable(sess, ws->warp_sql, opts_json);
-    pfree(opts_json);
-
-    if (!ws->result)
-    {
-        ereport(ERROR,
-                (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
-                 errmsg("pg_warp: CustomScan WarpDB execution failed: %s",
-                        api->last_error_fn ? api->last_error_fn() : "unknown")));
-    }
-
-    if (api->export_arrow_fn(ws->result, &ws->arrow_schema, &ws->arrow_array) != 0)
-    {
-        const char *err = api->last_error_fn ? api->last_error_fn() : "Arrow export failed";
-        api->result_free_fn(ws->result);
-        ws->result = NULL;
-        ereport(ERROR,
-                (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
-                 errmsg("pg_warp: CustomScan Arrow export failed: %s", err)));
-    }
-
-    if (api->stats_json_fn)
-    {
-        const char *sj = api->stats_json_fn(ws->result);
-        extract_json_str(sj, "backend", ws->stats_backend, sizeof(ws->stats_backend));
-        ws->stats_exec_ms = extract_json_num(sj, "exec_ms");
-        ws->stats_compile_ms = extract_json_num(sj, "compile_ms");
-    }
-
-    ws->executed = true;
+    /* Register cleanup callback on es_query_cxt so cancel/error never leaks C++ heap */
+    MemoryContextCallback *cb = (MemoryContextCallback *) MemoryContextAllocZero(
+        estate->es_query_cxt, sizeof(MemoryContextCallback));
+    WarpScanCleanupArg *carg = (WarpScanCleanupArg *) MemoryContextAllocZero(
+        estate->es_query_cxt, sizeof(WarpScanCleanupArg));
+    carg->ws = ws;
+    cb->func = warp_scan_mcxt_reset_cb;
+    cb->arg = carg;
+    ws->cleanup_arg = carg;
+    MemoryContextRegisterResetCallback(estate->es_query_cxt, cb);
 }
 
 static TupleTableSlot *
@@ -337,7 +508,17 @@ warp_exec_custom_scan(CustomScanState *node)
     WarpDBScanState *ws = (WarpDBScanState *) node;
     TupleTableSlot  *slot = node->ss.ss_ScanTupleSlot;
 
-    if (!ws->executed || ws->cur_row >= (int64) ws->arrow_array.length)
+    if (!ws->executed)
+        warp_execute_now(ws);
+
+    if (ws->use_fallback)
+    {
+        if (!ws->fallback_ps)
+            return ExecClearTuple(slot);
+        return ExecProcNode(ws->fallback_ps);
+    }
+
+    if (ws->cur_row >= (int64) ws->arrow_array.length)
         return ExecClearTuple(slot);
 
     pg_warp_arrow_fill_slot(&ws->arrow_schema, &ws->arrow_array,
@@ -350,22 +531,38 @@ static void
 warp_end_custom_scan(CustomScanState *node)
 {
     WarpDBScanState *ws = (WarpDBScanState *) node;
-    const WarpdbApi *api = pg_warp_get_warpdb_api();
 
-    pg_warp_arrow_release(&ws->arrow_schema, &ws->arrow_array);
-    if (ws->result && api && api->result_free_fn)
+    if (ws->cleanup_arg)
     {
-        api->result_free_fn(ws->result);
-        ws->result = NULL;
+        ws->cleanup_arg->ws = NULL;
+        ws->cleanup_arg = NULL;
     }
-    ws->executed = false;
+    if (ws->fallback_ps)
+    {
+        ExecEndNode(ws->fallback_ps);
+        ws->fallback_ps = NULL;
+    }
+    warp_release_result(ws);
+    ws->use_fallback = false;
 }
 
 static void
 warp_rescan_custom_scan(CustomScanState *node)
 {
     WarpDBScanState *ws = (WarpDBScanState *) node;
-    ws->cur_row = 0;
+
+    if (ws->use_fallback)
+    {
+        if (ws->fallback_ps)
+            ExecReScan(ws->fallback_ps);
+        return;
+    }
+
+    /* Re-execute lazily on next ExecCustomScan whenever parameters changed */
+    if (node->ss.ps.chgParam != NULL || ws->n_params > 0)
+        warp_release_result(ws);
+    else
+        ws->cur_row = 0;
 }
 
 static void
@@ -378,10 +575,17 @@ warp_explain_custom_scan(CustomScanState *node, List *ancestors, ExplainState *e
     ExplainPropertyText("WarpDB SQL", ws->warp_sql ? ws->warp_sql : "", es);
     if (es->analyze && ws->executed)
     {
-        if (ws->stats_backend[0])
-            ExplainPropertyText("WarpDB Backend", ws->stats_backend, es);
-        ExplainPropertyFloat("WarpDB Compile Time", "ms", ws->stats_compile_ms, 3, es);
-        ExplainPropertyFloat("WarpDB Exec Time", "ms", ws->stats_exec_ms, 3, es);
+        if (ws->use_fallback)
+        {
+            ExplainPropertyText("WarpDB Execution", "native-pg-fallback", es);
+        }
+        else
+        {
+            if (ws->stats_backend[0])
+                ExplainPropertyText("WarpDB Backend", ws->stats_backend, es);
+            ExplainPropertyFloat("WarpDB Compile Time", "ms", ws->stats_compile_ms, 3, es);
+            ExplainPropertyFloat("WarpDB Exec Time", "ms", ws->stats_exec_ms, 3, es);
+        }
     }
 }
 
@@ -413,6 +617,67 @@ pg_warp_register_custom_scan(void)
 }
 
 /* -------------------------------------------------------------------------
+ * Fast O(N_rtes) pre-check: avoid copyObject() & double work on non-mirrored SQL
+ * ------------------------------------------------------------------------- */
+static bool query_references_mirrored_rel(Query *parse, int depth);
+
+static bool
+sublink_mirrored_walker(Node *node, int *depth)
+{
+    if (!node)
+        return false;
+    if (IsA(node, SubLink))
+    {
+        SubLink *sl = (SubLink *) node;
+        if (sl->subselect && IsA(sl->subselect, Query) &&
+            query_references_mirrored_rel((Query *) sl->subselect, *depth + 1))
+            return true;
+    }
+    return expression_tree_walker(node, sublink_mirrored_walker, depth);
+}
+
+static bool
+query_references_mirrored_rel(Query *parse, int depth)
+{
+    if (!parse || depth > 16)
+        return false;
+
+    bool      use_shmem = pg_warp_shmem_available();
+    ListCell *lc;
+
+    foreach(lc, parse->rtable)
+    {
+        RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
+        if (rte->rtekind == RTE_RELATION && OidIsValid(rte->relid))
+        {
+            if (!use_shmem)
+                return true; /* Without shmem, let full lookup decide */
+            if (pg_warp_shmem_is_mirrored(MyDatabaseId, rte->relid))
+                return true;
+        }
+        else if (rte->rtekind == RTE_SUBQUERY && rte->subquery)
+        {
+            if (query_references_mirrored_rel(rte->subquery, depth + 1))
+                return true;
+        }
+    }
+
+    foreach(lc, parse->cteList)
+    {
+        CommonTableExpr *cte = (CommonTableExpr *) lfirst(lc);
+        if (cte && cte->ctequery && IsA(cte->ctequery, Query) &&
+            query_references_mirrored_rel((Query *) cte->ctequery, depth + 1))
+            return true;
+    }
+
+    int d = depth;
+    if (query_tree_walker(parse, sublink_mirrored_walker, &d, QTW_IGNORE_RT_SUBQUERIES))
+        return true;
+
+    return false;
+}
+
+/* -------------------------------------------------------------------------
  * Opt-in planner_hook: emits CustomScan (WarpDB) strictly for certified ASTs
  * ------------------------------------------------------------------------- */
 static bool g_in_planner_hook = false;
@@ -429,47 +694,28 @@ pg_warp_planner_hook(
         parse != NULL &&
         parse->commandType == CMD_SELECT &&
         !(cursorOptions & CURSOR_OPT_SCROLL) &&
-        pg_warp_mirrors_table_exists())
+        !IsolationIsSerializable() &&
+        pg_warp_mirrors_table_exists() &&
+        query_references_mirrored_rel(parse, 0))
     {
         const WarpdbApi *api = pg_warp_get_warpdb_api();
         if (api && api->available)
         {
             PlannedStmt *volatile pg_plan = NULL;
-            Query       *volatile deparse_src = parse;
+            Query       *volatile deparse_src = (Query *) copyObject(parse);
             PgWarpDeparsedQuery dep;
-            bool                deparsed_ok = false;
+            volatile bool       deparsed_ok = false;
 
-            /* Cost-based HTAP routing: when pg_warp.min_cost > 0, consult PostgreSQL's
-             * own planner first so indexed OLTP point lookups stay on native B-tree scans
-             * without paying CustomScan round-trip overhead. */
-            if (pg_warp_guc_min_cost > 0.0)
-            {
-                deparse_src = (Query *) copyObject(parse);
-                g_in_planner_hook = true;
-                PG_TRY();
-                {
-                    if (pg_warp_prev_planner_hook)
-                        pg_plan = pg_warp_prev_planner_hook(parse, query_string, cursorOptions, boundParams);
-                    else
-                        pg_plan = standard_planner(parse, query_string, cursorOptions, boundParams);
-                }
-                PG_FINALLY();
-                {
-                    g_in_planner_hook = false;
-                }
-                PG_END_TRY();
-
-                if (pg_plan && pg_plan->planTree &&
-                    pg_plan->planTree->total_cost < pg_warp_guc_min_cost)
-                {
-                    return pg_plan;
-                }
-            }
-
+            /* 1. Plan once with PostgreSQL's own planner: provides native cost for
+             * pg_warp.min_cost, authentic rtable/permInfos/subplans/relationOids, and
+             * a zero-error runtime fallback Plan inside CustomScan->custom_plans. */
             g_in_planner_hook = true;
             PG_TRY();
             {
-                deparsed_ok = pg_warp_deparse_query(deparse_src, &dep);
+                if (pg_warp_prev_planner_hook)
+                    pg_plan = pg_warp_prev_planner_hook(parse, query_string, cursorOptions, boundParams);
+                else
+                    pg_plan = standard_planner(parse, query_string, cursorOptions, boundParams);
             }
             PG_FINALLY();
             {
@@ -477,13 +723,38 @@ pg_warp_planner_hook(
             }
             PG_END_TRY();
 
+            if (!pg_plan || !pg_plan->planTree)
+                return pg_plan;
+
+            if (pg_warp_guc_min_cost > 0.0 &&
+                pg_plan->planTree->total_cost < pg_warp_guc_min_cost)
+                return pg_plan;
+
+            /* 2. Certify and deparse pristine Query* AST inside PG_TRY/PG_CATCH so any
+             * unexpected deparser error delegates cleanly to pg_plan instead of aborting. */
+            MemoryContext save_cxt = CurrentMemoryContext;
+            memset(&dep, 0, sizeof(dep));
+            g_in_planner_hook = true;
+            PG_TRY();
+            {
+                deparsed_ok = pg_warp_deparse_query(deparse_src, &dep);
+            }
+            PG_CATCH();
+            {
+                MemoryContextSwitchTo(save_cxt);
+                FlushErrorState();
+                deparsed_ok = false;
+            }
+            PG_END_TRY();
+            g_in_planner_hook = false;
+
             if (deparsed_ok)
             {
                 /* Build targetlist & custom_scan_tlist matching deparse_src->targetList */
-                List     *plan_tlist = NIL;
-                List     *scan_tlist = NIL;
+                List      *plan_tlist = NIL;
+                List      *scan_tlist = NIL;
                 AttrNumber resno = 1;
-                ListCell *lc;
+                ListCell  *lc;
 
                 foreach(lc, deparse_src->targetList)
                 {
@@ -512,17 +783,18 @@ pg_warp_planner_hook(
                 }
 
                 CustomScan *cscan = makeNode(CustomScan);
-                cscan->scan.plan.startup_cost = 0.0;
-                cscan->scan.plan.total_cost = 1.0;
-                cscan->scan.plan.plan_rows = 1000.0;
-                cscan->scan.plan.plan_width = 32;
+                cscan->scan.plan.startup_cost = pg_plan->planTree->startup_cost;
+                cscan->scan.plan.total_cost = pg_plan->planTree->total_cost;
+                cscan->scan.plan.plan_rows = pg_plan->planTree->plan_rows;
+                cscan->scan.plan.plan_width = pg_plan->planTree->plan_width;
                 cscan->scan.plan.targetlist = plan_tlist;
                 cscan->scan.plan.qual = NIL;
                 cscan->scan.plan.lefttree = NULL;
                 cscan->scan.plan.righttree = NULL;
                 cscan->scan.scanrelid = 0;
                 cscan->flags = 0;
-                cscan->custom_plans = NIL;
+                /* Embed native PG Plan inside custom_plans for silent runtime fallback */
+                cscan->custom_plans = list_make1(pg_plan->planTree);
                 cscan->custom_exprs = NIL;
                 cscan->custom_scan_tlist = scan_tlist;
                 cscan->custom_relids = NULL;
@@ -533,40 +805,25 @@ pg_warp_planner_hook(
                     dep.mirror_oids,
                     makeInteger(dep.n_params));
 
-                PlannedStmt *stmt = makeNode(PlannedStmt);
-                stmt->commandType = CMD_SELECT;
-                stmt->queryId = deparse_src->queryId;
-                stmt->hasReturning = false;
-                stmt->hasModifyingCTE = false;
-                stmt->canSetTag = true;
-                stmt->transientPlan = true;
-                stmt->dependsOnRole = true;
-                stmt->parallelModeNeeded = false;
-                stmt->jitFlags = PGJIT_NONE;
-                stmt->planTree = (Plan *) cscan;
-                stmt->rtable = dep.all_rtable ? copyObject(dep.all_rtable) : copyObject(deparse_src->rtable);
-#if PG_VERSION_NUM >= 160000
-                stmt->permInfos = dep.all_perminfos ? copyObject(dep.all_perminfos) : copyObject(deparse_src->rteperminfos);
-#endif
-                stmt->resultRelations = NIL;
-                stmt->appendRelations = NIL;
-                stmt->subplans = NIL;
-                stmt->rewindPlanIDs = NULL;
-                stmt->rowMarks = NIL;
-                stmt->relationOids = copyObject(dep.mirror_oids);
-                stmt->invalItems = NIL;
-                stmt->paramExecTypes = NIL;
-                stmt->utilityStmt = NULL;
-                stmt->stmt_location = deparse_src->stmt_location;
-                stmt->stmt_len = deparse_src->stmt_len;
+                /* Wrap pg_plan directly so PG's own rtable, permInfos, subplans,
+                 * paramExecTypes, invalItems, and canSetTag stay 100% authentic. */
+                pg_plan->planTree = (Plan *) cscan;
+                pg_plan->transientPlan = true;
+                pg_plan->dependsOnRole = true;
+                pg_plan->jitFlags = PGJIT_NONE;
+
+                foreach(lc, dep.dep_rel_oids)
+                {
+                    Oid dep_oid = lfirst_oid(lc);
+                    if (!list_member_oid(pg_plan->relationOids, dep_oid))
+                        pg_plan->relationOids = lappend_oid(pg_plan->relationOids, dep_oid);
+                }
 
                 pg_warp_free_deparsed(&dep);
-                return stmt;
+                return pg_plan;
             }
 
-            /* Reuse already-planned native PG plan when deparser declines */
-            if (pg_plan)
-                return pg_plan;
+            return pg_plan;
         }
     }
 

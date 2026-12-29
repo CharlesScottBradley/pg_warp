@@ -2,6 +2,8 @@
 -- Copyright (c) 2026 Charles Scott Bradley
 -- Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
 
+\echo Use "ALTER EXTENSION pg_warp UPDATE TO '0.3'" to load this file. \quit
+
 ALTER TABLE warp.mirrors
     ADD COLUMN IF NOT EXISTS schema_hash bigint NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS pk_cols text[] NOT NULL DEFAULT '{}'::text[],
@@ -75,7 +77,35 @@ RETURNS TABLE(
     worker_active boolean
 )
 LANGUAGE c
-AS 'pg_warp', 'pg_warp_sync_status';
+AS 'MODULE_PATHNAME', 'pg_warp_sync_status';
+
+CREATE OR REPLACE FUNCTION warp.warpdb_mirrors()
+RETURNS TABLE(
+    relid oid,
+    table_name text,
+    mirror_name text,
+    row_count bigint,
+    synced_epoch bigint,
+    dirty_epoch bigint,
+    is_fresh boolean,
+    synced_at timestamptz
+)
+LANGUAGE sql
+STABLE
+AS $$
+    SELECT
+        m.relid,
+        m.relid::regclass::text AS table_name,
+        m.mirror_name,
+        s.row_count,
+        s.synced_epoch,
+        s.dirty_epoch,
+        s.is_fresh,
+        m.synced_at
+    FROM warp.mirrors m
+    JOIN warp.warpdb_sync_status() s ON s.relid = m.relid
+    ORDER BY m.mirror_name;
+$$;
 
 CREATE OR REPLACE FUNCTION warp.warpdb_sync_catchup(
     rel regclass DEFAULT NULL,
