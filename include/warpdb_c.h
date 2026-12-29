@@ -1,0 +1,181 @@
+#ifndef WARPDB_C_H
+#define WARPDB_C_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#ifndef ARROW_C_DATA_INTERFACE
+#define ARROW_C_DATA_INTERFACE
+#define ARROW_FLAG_DICTIONARY_ORDERED 1
+#define ARROW_FLAG_NULLABLE 2
+#define ARROW_FLAG_MAP_KEYS_SORTED 4
+
+struct ArrowSchema {
+    const char* format;
+    const char* name;
+    const char* metadata;
+    int64_t flags;
+    int64_t n_children;
+    struct ArrowSchema** children;
+    struct ArrowSchema* dictionary;
+    void (*release)(struct ArrowSchema*);
+    void* private_data;
+};
+
+struct ArrowArray {
+    int64_t length;
+    int64_t null_count;
+    int64_t offset;
+    int64_t n_buffers;
+    int64_t n_children;
+    const void** buffers;
+    struct ArrowArray** children;
+    struct ArrowArray* dictionary;
+    void (*release)(struct ArrowArray*);
+    void* private_data;
+};
+#endif
+
+typedef struct warpdb_session warpdb_session_t;
+typedef struct warpdb_result warpdb_result_t;
+
+warpdb_session_t* warpdb_open(
+    const char* db_dir,
+    const char* backend,
+    const char* cache_dir,
+    int32_t threads,
+    int32_t persistent_workers);
+
+void warpdb_close(warpdb_session_t* sess);
+
+// Cooperatively cancel any in-flight query on this session (safe to call from another thread or signal handler)
+int32_t warpdb_cancel(warpdb_session_t* sess);
+
+// Configure inline C++23 UDF/UDAF policy ("off", "checked", or "unrestricted")
+int32_t warpdb_set_udf_policy(warpdb_session_t* sess, const char* policy);
+
+// Configure local filesystem I/O access (non-zero = allow, 0 = deny)
+int32_t warpdb_set_allow_local_io(warpdb_session_t* sess, int32_t allow);
+int32_t warpdb_get_allow_local_io(warpdb_session_t* sess);
+
+const char* warpdb_default_backend(warpdb_session_t* sess);
+
+int32_t warpdb_register_table(warpdb_session_t* sess, const char* name, const char* dir_path);
+
+int32_t warpdb_register_arrow(
+    warpdb_session_t* sess,
+    const char* name,
+    struct ArrowSchema* schema,
+    struct ArrowArray* array);
+
+int32_t warpdb_register_udf(
+    warpdb_session_t* sess,
+    const char* name,
+    const char* args_json,
+    const char* ret_type,
+    const char* body,
+    const char* helpers);
+
+int32_t warpdb_register_udaf(
+    warpdb_session_t* sess,
+    const char* name,
+    const char* args_json,
+    const char* ret_type,
+    const char* body,
+    const char* helpers);
+
+warpdb_result_t* warpdb_execute(
+    warpdb_session_t* sess,
+    const char* sql,
+    const char* options_json);
+
+int32_t warpdb_result_export_arrow(
+    warpdb_result_t* res,
+    struct ArrowSchema* out_schema,
+    struct ArrowArray* out_array);
+
+const char* warpdb_result_stats_json(warpdb_result_t* res);
+int64_t warpdb_result_num_rows(warpdb_result_t* res);
+void warpdb_result_free(warpdb_result_t* res);
+
+int64_t warpdb_compile_standalone(
+    warpdb_session_t* sess,
+    const char* sql,
+    const char* out_bin_path,
+    const char* backend,
+    int32_t bake_table_paths);
+
+char* warpdb_generate_cpp(
+    warpdb_session_t* sess,
+    const char* sql,
+    int32_t bake_table_paths);
+
+int32_t warpdb_diff_opt(
+    warpdb_session_t* sess,
+    const char* source_path,
+    const char* run_args_json,
+    char** out_msg);
+
+// High-speed native Umbra 16-byte German String encoder directly from Arrow UTF-8 buffers
+int32_t warpdb_write_german_col(
+    int64_t n_rows,
+    const int32_t* offsets,
+    const char* bytes,
+    const uint8_t* valid,
+    const char* data_path,
+    const char* blob_path,
+    int64_t row_group_size,
+    char** out_zones_json);
+
+// High-speed native Umbra 16-byte German String encoder from 64-bit offsets (Arrow large_string)
+int32_t warpdb_write_german_col64(
+    int64_t n_rows,
+    const int64_t* offsets,
+    const char* bytes,
+    const uint8_t* valid,
+    const char* data_path,
+    const char* blob_path,
+    int64_t row_group_size,
+    char** out_zones_json);
+
+// Parallel pure-C++23 LZ4 block string encoders/decoder for .warpdb v3 STR_LZ4
+int32_t warpdb_write_str_lz4_col(
+    int64_t n_rows,
+    const int32_t* offsets,
+    const char* bytes,
+    const uint8_t* valid,
+    const char* data_path,
+    int64_t row_group_size,
+    char** out_zones_json);
+
+int32_t warpdb_write_str_lz4_col64(
+    int64_t n_rows,
+    const int64_t* offsets,
+    const char* bytes,
+    const uint8_t* valid,
+    const char* data_path,
+    int64_t row_group_size,
+    char** out_zones_json);
+
+int32_t warpdb_read_str_lz4_col(
+    const char* data_path,
+    int64_t n_rows,
+    int64_t row_group_size,
+    int64_t** out_offsets,
+    char** out_bytes,
+    int64_t* out_nbytes);
+
+void warpdb_free_buf(void* p);
+
+const char* warpdb_last_error(void);
+const char* warpdb_last_diagnostics_json(void);
+void warpdb_free_string(char* s);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

@@ -1,0 +1,937 @@
+/*
+ * Copyright (c) 2026 Charles Scott Bradley
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
+ *
+ * Table-driven PostgreSQL built-in operator and aggregate transition inliner
+ * with exact PostgreSQL semantics (signed overflow checks, div-by-zero,
+ * INT_MIN/-1, float overflow/underflow, PG NaN == NaN & NaN > +Infinity,
+ * deterministic-collation short-varlena text equality).
+ */
+
+#include "warpjit_abi.h"
+
+#include "catalog/pg_collation_d.h"
+#include "utils/fmgroids.h"
+#include "utils/lsyscache.h"
+
+static bool
+warpjit_collation_is_deterministic(Oid collid)
+{
+    if (collid == InvalidOid || collid == C_COLLATION_OID)
+        return true;
+
+    return get_collation_isdeterministic(collid);
+}
+
+bool
+warpjit_op_can_inline_func(Oid fn_oid, int nargs, Oid collation)
+{
+    if (!warpjit_guc_inline_ops)
+        return false;
+
+    if (nargs == 1)
+    {
+        switch (fn_oid)
+        {
+            case F_INT2UM:
+            case F_INT4UM:
+            case F_INT8UM:
+            case F_INT2UP:
+            case F_INT4UP:
+            case F_INT8UP:
+            case F_INT2ABS:
+            case F_INT4ABS:
+            case F_INT8ABS:
+            case F_FLOAT4UM:
+            case F_FLOAT8UM:
+            case F_FLOAT4ABS:
+            case F_FLOAT8ABS:
+            case F_INT4_INT2:
+            case F_INT8_INT2:
+            case F_INT8_INT4:
+            case F_INT2_INT4:
+            case F_INT2_INT8:
+            case F_INT4_INT8:
+            case F_FLOAT4_INT2:
+            case F_FLOAT4_INT4:
+            case F_FLOAT4_INT8:
+            case F_FLOAT8_INT2:
+            case F_FLOAT8_INT4:
+            case F_FLOAT8_INT8:
+            case F_FLOAT8_FLOAT4:
+            case F_FLOAT4_FLOAT8:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    if (nargs == 2)
+    {
+        switch (fn_oid)
+        {
+            /* int2 */
+            case F_INT2PL:
+            case F_INT2MI:
+            case F_INT2MUL:
+            case F_INT2DIV:
+            case F_INT2MOD:
+            case F_INT2EQ:
+            case F_INT2NE:
+            case F_INT2LT:
+            case F_INT2LE:
+            case F_INT2GT:
+            case F_INT2GE:
+            case F_INT2LARGER:
+            case F_INT2SMALLER:
+            /* int4 */
+            case F_INT4PL:
+            case F_INT4MI:
+            case F_INT4MUL:
+            case F_INT4DIV:
+            case F_INT4MOD:
+            case F_INT4EQ:
+            case F_INT4NE:
+            case F_INT4LT:
+            case F_INT4LE:
+            case F_INT4GT:
+            case F_INT4GE:
+            case F_INT4LARGER:
+            case F_INT4SMALLER:
+            /* int8 */
+            case F_INT8PL:
+            case F_INT8MI:
+            case F_INT8MUL:
+            case F_INT8DIV:
+            case F_INT8MOD:
+            case F_INT8EQ:
+            case F_INT8NE:
+            case F_INT8LT:
+            case F_INT8LE:
+            case F_INT8GT:
+            case F_INT8GE:
+            case F_INT8LARGER:
+            case F_INT8SMALLER:
+            /* cross-width int2/int4/int8 */
+            case F_INT24PL:
+            case F_INT42PL:
+            case F_INT24MI:
+            case F_INT42MI:
+            case F_INT24MUL:
+            case F_INT42MUL:
+            case F_INT24DIV:
+            case F_INT42DIV:
+            case F_INT24EQ:
+            case F_INT42EQ:
+            case F_INT24NE:
+            case F_INT42NE:
+            case F_INT24LT:
+            case F_INT42LT:
+            case F_INT24LE:
+            case F_INT42LE:
+            case F_INT24GT:
+            case F_INT42GT:
+            case F_INT24GE:
+            case F_INT42GE:
+            case F_INT48PL:
+            case F_INT84PL:
+            case F_INT48MI:
+            case F_INT84MI:
+            case F_INT48MUL:
+            case F_INT84MUL:
+            case F_INT48DIV:
+            case F_INT84DIV:
+            case F_INT48EQ:
+            case F_INT84EQ:
+            case F_INT48NE:
+            case F_INT84NE:
+            case F_INT48LT:
+            case F_INT84LT:
+            case F_INT48LE:
+            case F_INT84LE:
+            case F_INT48GT:
+            case F_INT84GT:
+            case F_INT48GE:
+            case F_INT84GE:
+            case F_INT28PL:
+            case F_INT82PL:
+            case F_INT28MI:
+            case F_INT82MI:
+            case F_INT28MUL:
+            case F_INT82MUL:
+            case F_INT28DIV:
+            case F_INT82DIV:
+            case F_INT28EQ:
+            case F_INT82EQ:
+            case F_INT28NE:
+            case F_INT82NE:
+            case F_INT28LT:
+            case F_INT82LT:
+            case F_INT28LE:
+            case F_INT82LE:
+            case F_INT28GT:
+            case F_INT82GT:
+            case F_INT28GE:
+            case F_INT82GE:
+            /* float4 / float8 / cross */
+            case F_FLOAT4PL:
+            case F_FLOAT4MI:
+            case F_FLOAT4MUL:
+            case F_FLOAT4DIV:
+            case F_FLOAT4EQ:
+            case F_FLOAT4NE:
+            case F_FLOAT4LT:
+            case F_FLOAT4LE:
+            case F_FLOAT4GT:
+            case F_FLOAT4GE:
+            case F_FLOAT4LARGER:
+            case F_FLOAT4SMALLER:
+            case F_FLOAT8PL:
+            case F_FLOAT8MI:
+            case F_FLOAT8MUL:
+            case F_FLOAT8DIV:
+            case F_FLOAT8EQ:
+            case F_FLOAT8NE:
+            case F_FLOAT8LT:
+            case F_FLOAT8LE:
+            case F_FLOAT8GT:
+            case F_FLOAT8GE:
+            case F_FLOAT8LARGER:
+            case F_FLOAT8SMALLER:
+            case F_FLOAT48PL:
+            case F_FLOAT84PL:
+            case F_FLOAT48MI:
+            case F_FLOAT84MI:
+            case F_FLOAT48MUL:
+            case F_FLOAT84MUL:
+            case F_FLOAT48DIV:
+            case F_FLOAT84DIV:
+            case F_FLOAT48EQ:
+            case F_FLOAT84EQ:
+            case F_FLOAT48NE:
+            case F_FLOAT84NE:
+            case F_FLOAT48LT:
+            case F_FLOAT84LT:
+            case F_FLOAT48LE:
+            case F_FLOAT84LE:
+            case F_FLOAT48GT:
+            case F_FLOAT84GT:
+            case F_FLOAT48GE:
+            case F_FLOAT84GE:
+            /* bool / oid / date / timestamp */
+            case F_BOOLEQ:
+            case F_BOOLNE:
+            case F_BOOLLT:
+            case F_BOOLLE:
+            case F_BOOLGT:
+            case F_BOOLGE:
+            case F_OIDEQ:
+            case F_OIDNE:
+            case F_OIDLT:
+            case F_OIDLE:
+            case F_OIDGT:
+            case F_OIDGE:
+            case F_DATE_EQ:
+            case F_DATE_NE:
+            case F_DATE_LT:
+            case F_DATE_LE:
+            case F_DATE_GT:
+            case F_DATE_GE:
+            case F_DATE_LARGER:
+            case F_DATE_SMALLER:
+            case F_TIMESTAMP_EQ:
+            case F_TIMESTAMP_NE:
+            case F_TIMESTAMP_LT:
+            case F_TIMESTAMP_LE:
+            case F_TIMESTAMP_GT:
+            case F_TIMESTAMP_GE:
+                return true;
+            case F_TEXTEQ:
+            case F_TEXTNE:
+                return warpjit_collation_is_deterministic(collation);
+            default:
+                return false;
+        }
+    }
+
+    return false;
+}
+
+static void
+emit_int_binop(
+    WarpJitBuf *b,
+    const char *t_out,
+    const char *t_a,
+    const char *t_b,
+    const char *err_fn,
+    const char *min_lit,
+    const char *kind,
+    const char *a0,
+    const char *a1,
+    const char *res_val,
+    const char *res_null)
+{
+    warpjit_buf_printf(b, "  { %s a = (%s)(%s)(%s); %s b = (%s)(%s)(%s); %s r;\n",
+                       t_out, t_out, t_a, a0, t_out, t_out, t_b, a1, t_out);
+    if (strcmp(kind, "add") == 0)
+    {
+        warpjit_buf_printf(b,
+            "    if (__builtin_expect(__builtin_add_overflow(a, b, &r), 0)) %s();\n"
+            "    %s = (Datum)(i64)r; %s = 0;\n  }\n",
+            err_fn, res_val, res_null);
+    }
+    else if (strcmp(kind, "sub") == 0)
+    {
+        warpjit_buf_printf(b,
+            "    if (__builtin_expect(__builtin_sub_overflow(a, b, &r), 0)) %s();\n"
+            "    %s = (Datum)(i64)r; %s = 0;\n  }\n",
+            err_fn, res_val, res_null);
+    }
+    else if (strcmp(kind, "mul") == 0)
+    {
+        warpjit_buf_printf(b,
+            "    if (__builtin_expect(__builtin_mul_overflow(a, b, &r), 0)) %s();\n"
+            "    %s = (Datum)(i64)r; %s = 0;\n  }\n",
+            err_fn, res_val, res_null);
+    }
+    else if (strcmp(kind, "div") == 0)
+    {
+        warpjit_buf_printf(b,
+            "    if (__builtin_expect(b == 0, 0)) warpjit_err_div_zero();\n"
+            "    if (__builtin_expect(a == (%s)(%s) && b == -1, 0)) %s();\n"
+            "    r = (%s)(a / b); %s = (Datum)(i64)r; %s = 0;\n  }\n",
+            t_out, min_lit, err_fn, t_out, res_val, res_null);
+    }
+    else if (strcmp(kind, "mod") == 0)
+    {
+        warpjit_buf_printf(b,
+            "    if (__builtin_expect(b == 0, 0)) warpjit_err_div_zero();\n"
+            "    r = (a == (%s)(%s) && b == -1) ? (%s)0 : (%s)(a %% b);\n"
+            "    %s = (Datum)(i64)r; %s = 0;\n  }\n",
+            t_out, min_lit, t_out, t_out, res_val, res_null);
+    }
+    else if (strcmp(kind, "max") == 0)
+    {
+        warpjit_buf_printf(b,
+            "    r = (a > b) ? a : b; %s = (Datum)(i64)r; %s = 0;\n  }\n",
+            res_val, res_null);
+    }
+    else if (strcmp(kind, "min") == 0)
+    {
+        warpjit_buf_printf(b,
+            "    r = (a < b) ? a : b; %s = (Datum)(i64)r; %s = 0;\n  }\n",
+            res_val, res_null);
+    }
+    else
+    {
+        /* Comparison operator: kind is "==", "!=", "<", "<=", ">", ">=" */
+        warpjit_buf_printf(b,
+            "    %s = (Datum)(a %s b ? 1u : 0u); %s = 0;\n  }\n",
+            res_val, kind, res_null);
+    }
+}
+
+static void
+emit_float_binop(
+    WarpJitBuf *b,
+    bool        is_f8,
+    bool        a_is_f8,
+    bool        b_is_f8,
+    const char *kind,
+    const char *a0,
+    const char *a1,
+    const char *res_val,
+    const char *res_null)
+{
+    const char *ft = is_f8 ? "double" : "float";
+    const char *zero = is_f8 ? "0.0" : "0.0f";
+    const char *a_conv = a_is_f8 ? "d2f8" : "d2f4";
+    const char *b_conv = b_is_f8 ? "d2f8" : "d2f4";
+    const char *r_conv = is_f8 ? "f82d" : "f42d";
+
+    warpjit_buf_printf(b, "  { %s a = (%s)%s(%s); %s b = (%s)%s(%s);\n",
+                       ft, ft, a_conv, a0, ft, ft, b_conv, a1);
+
+    if (strcmp(kind, "add") == 0)
+    {
+        warpjit_buf_printf(b,
+            "    %s r = a + b;\n"
+            "    if (__builtin_expect(__builtin_isinf(r) && !__builtin_isinf(a) && !__builtin_isinf(b), 0))\n"
+            "      warpjit_err_float_overflow();\n"
+            "    %s = %s(r); %s = 0;\n  }\n",
+            ft, res_val, r_conv, res_null);
+    }
+    else if (strcmp(kind, "sub") == 0)
+    {
+        warpjit_buf_printf(b,
+            "    %s r = a - b;\n"
+            "    if (__builtin_expect(__builtin_isinf(r) && !__builtin_isinf(a) && !__builtin_isinf(b), 0))\n"
+            "      warpjit_err_float_overflow();\n"
+            "    %s = %s(r); %s = 0;\n  }\n",
+            ft, res_val, r_conv, res_null);
+    }
+    else if (strcmp(kind, "mul") == 0)
+    {
+        warpjit_buf_printf(b,
+            "    %s r = a * b;\n"
+            "    if (__builtin_expect(__builtin_isinf(r) && !__builtin_isinf(a) && !__builtin_isinf(b), 0))\n"
+            "      warpjit_err_float_overflow();\n"
+            "    if (__builtin_expect(r == %s && a != %s && b != %s, 0))\n"
+            "      warpjit_err_float_underflow();\n"
+            "    %s = %s(r); %s = 0;\n  }\n",
+            ft, zero, zero, zero, res_val, r_conv, res_null);
+    }
+    else if (strcmp(kind, "div") == 0)
+    {
+        warpjit_buf_printf(b,
+            "    if (__builtin_expect(b == %s, 0)) warpjit_err_div_zero();\n"
+            "    %s r = a / b;\n"
+            "    if (__builtin_expect(__builtin_isinf(r) && !__builtin_isinf(a) && !__builtin_isinf(b), 0))\n"
+            "      warpjit_err_float_overflow();\n"
+            "    if (__builtin_expect(r == %s && a != %s && !__builtin_isinf(b), 0))\n"
+            "      warpjit_err_float_underflow();\n"
+            "    %s = %s(r); %s = 0;\n  }\n",
+            zero, ft, zero, zero, res_val, r_conv, res_null);
+    }
+    else if (strcmp(kind, "==") == 0)
+    {
+        warpjit_buf_printf(b,
+            "    int c = __builtin_isnan(a) ? (__builtin_isnan(b) ? 1 : 0) : (!__builtin_isnan(b) && a == b);\n"
+            "    %s = (Datum)(c ? 1u : 0u); %s = 0;\n  }\n",
+            res_val, res_null);
+    }
+    else if (strcmp(kind, "!=") == 0)
+    {
+        warpjit_buf_printf(b,
+            "    int c = __builtin_isnan(a) ? (!__builtin_isnan(b)) : (__builtin_isnan(b) || a != b);\n"
+            "    %s = (Datum)(c ? 1u : 0u); %s = 0;\n  }\n",
+            res_val, res_null);
+    }
+    else if (strcmp(kind, "<") == 0)
+    {
+        warpjit_buf_printf(b,
+            "    int c = !__builtin_isnan(a) && (__builtin_isnan(b) || a < b);\n"
+            "    %s = (Datum)(c ? 1u : 0u); %s = 0;\n  }\n",
+            res_val, res_null);
+    }
+    else if (strcmp(kind, "<=") == 0)
+    {
+        warpjit_buf_printf(b,
+            "    int c = __builtin_isnan(b) || (!__builtin_isnan(a) && a <= b);\n"
+            "    %s = (Datum)(c ? 1u : 0u); %s = 0;\n  }\n",
+            res_val, res_null);
+    }
+    else if (strcmp(kind, ">") == 0)
+    {
+        warpjit_buf_printf(b,
+            "    int c = !__builtin_isnan(b) && (__builtin_isnan(a) || a > b);\n"
+            "    %s = (Datum)(c ? 1u : 0u); %s = 0;\n  }\n",
+            res_val, res_null);
+    }
+    else if (strcmp(kind, ">=") == 0)
+    {
+        warpjit_buf_printf(b,
+            "    int c = __builtin_isnan(a) || (!__builtin_isnan(b) && a >= b);\n"
+            "    %s = (Datum)(c ? 1u : 0u); %s = 0;\n  }\n",
+            res_val, res_null);
+    }
+    else if (strcmp(kind, "max") == 0)
+    {
+        warpjit_buf_printf(b,
+            "    %s r = __builtin_isnan(a) ? a : (__builtin_isnan(b) ? b : (a > b ? a : b));\n"
+            "    %s = %s(r); %s = 0;\n  }\n",
+            ft, res_val, r_conv, res_null);
+    }
+    else if (strcmp(kind, "min") == 0)
+    {
+        warpjit_buf_printf(b,
+            "    %s r = __builtin_isnan(a) ? b : (__builtin_isnan(b) ? a : (a < b ? a : b));\n"
+            "    %s = %s(r); %s = 0;\n  }\n",
+            ft, res_val, r_conv, res_null);
+    }
+}
+
+bool
+warpjit_op_emit_func(
+    WarpJitBuf *b,
+    Oid         fn_oid,
+    int         nargs,
+    const char *a0_val,
+    const char *a1_val,
+    const char *res_val,
+    const char *res_null,
+    int         stepno,
+    bool        allow_fallback_fcinfo)
+{
+    if (nargs == 1)
+    {
+        switch (fn_oid)
+        {
+            case F_INT2UM:
+                warpjit_buf_printf(b,
+                    "  { i16 a = (i16)%s; if (__builtin_expect(a == (i16)-32768, 0)) warpjit_err_int2_overflow();\n"
+                    "    %s = (Datum)(i64)(i16)(-a); %s = 0; }\n", a0_val, res_val, res_null);
+                return true;
+            case F_INT4UM:
+                warpjit_buf_printf(b,
+                    "  { i32 a = (i32)%s; if (__builtin_expect(a == (-2147483647 - 1), 0)) warpjit_err_int4_overflow();\n"
+                    "    %s = (Datum)(i64)(i32)(-a); %s = 0; }\n", a0_val, res_val, res_null);
+                return true;
+            case F_INT8UM:
+                warpjit_buf_printf(b,
+                    "  { i64 a = (i64)%s; if (__builtin_expect(a == (-9223372036854775807LL - 1LL), 0)) warpjit_err_int8_overflow();\n"
+                    "    %s = (Datum)(-a); %s = 0; }\n", a0_val, res_val, res_null);
+                return true;
+            case F_INT2UP:
+                warpjit_buf_printf(b, "  %s = (Datum)(i64)(i16)%s; %s = 0;\n", res_val, a0_val, res_null);
+                return true;
+            case F_INT4UP:
+                warpjit_buf_printf(b, "  %s = (Datum)(i64)(i32)%s; %s = 0;\n", res_val, a0_val, res_null);
+                return true;
+            case F_INT8UP:
+                warpjit_buf_printf(b, "  %s = (Datum)(i64)%s; %s = 0;\n", res_val, a0_val, res_null);
+                return true;
+            case F_INT2ABS:
+                warpjit_buf_printf(b,
+                    "  { i16 a = (i16)%s; if (__builtin_expect(a == (i16)-32768, 0)) warpjit_err_int2_overflow();\n"
+                    "    %s = (Datum)(i64)(i16)(a < 0 ? -a : a); %s = 0; }\n", a0_val, res_val, res_null);
+                return true;
+            case F_INT4ABS:
+                warpjit_buf_printf(b,
+                    "  { i32 a = (i32)%s; if (__builtin_expect(a == (-2147483647 - 1), 0)) warpjit_err_int4_overflow();\n"
+                    "    %s = (Datum)(i64)(i32)(a < 0 ? -a : a); %s = 0; }\n", a0_val, res_val, res_null);
+                return true;
+            case F_INT8ABS:
+                warpjit_buf_printf(b,
+                    "  { i64 a = (i64)%s; if (__builtin_expect(a == (-9223372036854775807LL - 1LL), 0)) warpjit_err_int8_overflow();\n"
+                    "    %s = (Datum)(a < 0 ? -a : a); %s = 0; }\n", a0_val, res_val, res_null);
+                return true;
+            case F_FLOAT4UM:
+                warpjit_buf_printf(b,
+                    "  { float a = d2f4(%s); %s = f42d(a != 0.0f ? -a : 0.0f); %s = 0; }\n",
+                    a0_val, res_val, res_null);
+                return true;
+            case F_FLOAT8UM:
+                warpjit_buf_printf(b,
+                    "  { double a = d2f8(%s); %s = f82d(a != 0.0 ? -a : 0.0); %s = 0; }\n",
+                    a0_val, res_val, res_null);
+                return true;
+            case F_FLOAT4ABS:
+                warpjit_buf_printf(b,
+                    "  { u32 u = ((u32)%s) & 0x7fffffffu; %s = (Datum)u; %s = 0; }\n",
+                    a0_val, res_val, res_null);
+                return true;
+            case F_FLOAT8ABS:
+                warpjit_buf_printf(b,
+                    "  { u64 u = ((u64)%s) & 0x7fffffffffffffffULL; %s = (Datum)u; %s = 0; }\n",
+                    a0_val, res_val, res_null);
+                return true;
+            case F_INT4_INT2:
+                warpjit_buf_printf(b, "  %s = (Datum)(i64)(i32)(i16)%s; %s = 0;\n", res_val, a0_val, res_null);
+                return true;
+            case F_INT8_INT2:
+                warpjit_buf_printf(b, "  %s = (Datum)(i64)(i16)%s; %s = 0;\n", res_val, a0_val, res_null);
+                return true;
+            case F_INT8_INT4:
+                warpjit_buf_printf(b, "  %s = (Datum)(i64)(i32)%s; %s = 0;\n", res_val, a0_val, res_null);
+                return true;
+            case F_INT2_INT4:
+                warpjit_buf_printf(b,
+                    "  { i32 a = (i32)%s; if (__builtin_expect(a < -32768 || a > 32767, 0)) warpjit_err_int2_overflow();\n"
+                    "    %s = (Datum)(i64)(i16)a; %s = 0; }\n", a0_val, res_val, res_null);
+                return true;
+            case F_INT2_INT8:
+                warpjit_buf_printf(b,
+                    "  { i64 a = (i64)%s; if (__builtin_expect(a < -32768LL || a > 32767LL, 0)) warpjit_err_int2_overflow();\n"
+                    "    %s = (Datum)(i64)(i16)a; %s = 0; }\n", a0_val, res_val, res_null);
+                return true;
+            case F_INT4_INT8:
+                warpjit_buf_printf(b,
+                    "  { i64 a = (i64)%s; if (__builtin_expect(a < -2147483648LL || a > 2147483647LL, 0)) warpjit_err_int4_overflow();\n"
+                    "    %s = (Datum)(i64)(i32)a; %s = 0; }\n", a0_val, res_val, res_null);
+                return true;
+            case F_FLOAT4_INT2:
+                warpjit_buf_printf(b, "  %s = f42d((float)(i16)%s); %s = 0;\n", res_val, a0_val, res_null);
+                return true;
+            case F_FLOAT4_INT4:
+                warpjit_buf_printf(b, "  %s = f42d((float)(i32)%s); %s = 0;\n", res_val, a0_val, res_null);
+                return true;
+            case F_FLOAT4_INT8:
+                warpjit_buf_printf(b, "  %s = f42d((float)(i64)%s); %s = 0;\n", res_val, a0_val, res_null);
+                return true;
+            case F_FLOAT8_INT2:
+                warpjit_buf_printf(b, "  %s = f82d((double)(i16)%s); %s = 0;\n", res_val, a0_val, res_null);
+                return true;
+            case F_FLOAT8_INT4:
+                warpjit_buf_printf(b, "  %s = f82d((double)(i32)%s); %s = 0;\n", res_val, a0_val, res_null);
+                return true;
+            case F_FLOAT8_INT8:
+                warpjit_buf_printf(b, "  %s = f82d((double)(i64)%s); %s = 0;\n", res_val, a0_val, res_null);
+                return true;
+            case F_FLOAT8_FLOAT4:
+                warpjit_buf_printf(b, "  %s = f82d((double)d2f4(%s)); %s = 0;\n", res_val, a0_val, res_null);
+                return true;
+            case F_FLOAT4_FLOAT8:
+                warpjit_buf_printf(b,
+                    "  { double a = d2f8(%s); float r = (float)a;\n"
+                    "    if (__builtin_expect(__builtin_isinf(r) && !__builtin_isinf(a), 0)) warpjit_err_float_overflow();\n"
+                    "    if (__builtin_expect(r == 0.0f && a != 0.0, 0)) warpjit_err_float_underflow();\n"
+                    "    %s = f42d(r); %s = 0; }\n", a0_val, res_val, res_null);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    if (nargs != 2)
+        return false;
+
+    switch (fn_oid)
+    {
+        /* int2 */
+        case F_INT2PL:      emit_int_binop(b, "i16", "i16", "i16", "warpjit_err_int2_overflow", "-32768", "add", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT2MI:      emit_int_binop(b, "i16", "i16", "i16", "warpjit_err_int2_overflow", "-32768", "sub", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT2MUL:     emit_int_binop(b, "i16", "i16", "i16", "warpjit_err_int2_overflow", "-32768", "mul", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT2DIV:     emit_int_binop(b, "i16", "i16", "i16", "warpjit_err_int2_overflow", "-32768", "div", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT2MOD:     emit_int_binop(b, "i16", "i16", "i16", "warpjit_err_int2_overflow", "-32768", "mod", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT2EQ:      emit_int_binop(b, "i16", "i16", "i16", "warpjit_err_int2_overflow", "-32768", "==",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT2NE:      emit_int_binop(b, "i16", "i16", "i16", "warpjit_err_int2_overflow", "-32768", "!=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT2LT:      emit_int_binop(b, "i16", "i16", "i16", "warpjit_err_int2_overflow", "-32768", "<",   a0_val, a1_val, res_val, res_null); return true;
+        case F_INT2LE:      emit_int_binop(b, "i16", "i16", "i16", "warpjit_err_int2_overflow", "-32768", "<=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT2GT:      emit_int_binop(b, "i16", "i16", "i16", "warpjit_err_int2_overflow", "-32768", ">",   a0_val, a1_val, res_val, res_null); return true;
+        case F_INT2GE:      emit_int_binop(b, "i16", "i16", "i16", "warpjit_err_int2_overflow", "-32768", ">=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT2LARGER:  emit_int_binop(b, "i16", "i16", "i16", "warpjit_err_int2_overflow", "-32768", "max", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT2SMALLER: emit_int_binop(b, "i16", "i16", "i16", "warpjit_err_int2_overflow", "-32768", "min", a0_val, a1_val, res_val, res_null); return true;
+
+        /* int4 & date (both 32-bit signed) */
+        case F_INT4PL:      emit_int_binop(b, "i32", "i32", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "add", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT4MI:      emit_int_binop(b, "i32", "i32", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "sub", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT4MUL:     emit_int_binop(b, "i32", "i32", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "mul", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT4DIV:     emit_int_binop(b, "i32", "i32", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "div", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT4MOD:     emit_int_binop(b, "i32", "i32", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "mod", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT4EQ:
+        case F_DATE_EQ:     emit_int_binop(b, "i32", "i32", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "==",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT4NE:
+        case F_DATE_NE:     emit_int_binop(b, "i32", "i32", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "!=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT4LT:
+        case F_DATE_LT:     emit_int_binop(b, "i32", "i32", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "<",   a0_val, a1_val, res_val, res_null); return true;
+        case F_INT4LE:
+        case F_DATE_LE:     emit_int_binop(b, "i32", "i32", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "<=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT4GT:
+        case F_DATE_GT:     emit_int_binop(b, "i32", "i32", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", ">",   a0_val, a1_val, res_val, res_null); return true;
+        case F_INT4GE:
+        case F_DATE_GE:     emit_int_binop(b, "i32", "i32", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", ">=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT4LARGER:
+        case F_DATE_LARGER: emit_int_binop(b, "i32", "i32", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "max", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT4SMALLER:
+        case F_DATE_SMALLER:emit_int_binop(b, "i32", "i32", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "min", a0_val, a1_val, res_val, res_null); return true;
+
+        /* int8 & timestamp (both 64-bit signed) */
+        case F_INT8PL:      emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "add", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT8MI:      emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "sub", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT8MUL:     emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "mul", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT8DIV:     emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "div", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT8MOD:     emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "mod", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT8EQ:
+        case F_TIMESTAMP_EQ:emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "==",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT8NE:
+        case F_TIMESTAMP_NE:emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "!=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT8LT:
+        case F_TIMESTAMP_LT:emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "<",   a0_val, a1_val, res_val, res_null); return true;
+        case F_INT8LE:
+        case F_TIMESTAMP_LE:emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "<=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT8GT:
+        case F_TIMESTAMP_GT:emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", ">",   a0_val, a1_val, res_val, res_null); return true;
+        case F_INT8GE:
+        case F_TIMESTAMP_GE:emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", ">=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT8LARGER:  emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "max", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT8SMALLER: emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "min", a0_val, a1_val, res_val, res_null); return true;
+
+        /* cross-width int2/int4 */
+        case F_INT24PL:  emit_int_binop(b, "i32", "i16", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "add", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT42PL:  emit_int_binop(b, "i32", "i32", "i16", "warpjit_err_int4_overflow", "-2147483647 - 1", "add", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT24MI:  emit_int_binop(b, "i32", "i16", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "sub", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT42MI:  emit_int_binop(b, "i32", "i32", "i16", "warpjit_err_int4_overflow", "-2147483647 - 1", "sub", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT24MUL: emit_int_binop(b, "i32", "i16", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "mul", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT42MUL: emit_int_binop(b, "i32", "i32", "i16", "warpjit_err_int4_overflow", "-2147483647 - 1", "mul", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT24DIV: emit_int_binop(b, "i32", "i16", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "div", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT42DIV: emit_int_binop(b, "i32", "i32", "i16", "warpjit_err_int4_overflow", "-2147483647 - 1", "div", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT24EQ:  emit_int_binop(b, "i32", "i16", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "==",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT42EQ:  emit_int_binop(b, "i32", "i32", "i16", "warpjit_err_int4_overflow", "-2147483647 - 1", "==",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT24NE:  emit_int_binop(b, "i32", "i16", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "!=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT42NE:  emit_int_binop(b, "i32", "i32", "i16", "warpjit_err_int4_overflow", "-2147483647 - 1", "!=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT24LT:  emit_int_binop(b, "i32", "i16", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "<",   a0_val, a1_val, res_val, res_null); return true;
+        case F_INT42LT:  emit_int_binop(b, "i32", "i32", "i16", "warpjit_err_int4_overflow", "-2147483647 - 1", "<",   a0_val, a1_val, res_val, res_null); return true;
+        case F_INT24LE:  emit_int_binop(b, "i32", "i16", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "<=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT42LE:  emit_int_binop(b, "i32", "i32", "i16", "warpjit_err_int4_overflow", "-2147483647 - 1", "<=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT24GT:  emit_int_binop(b, "i32", "i16", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", ">",   a0_val, a1_val, res_val, res_null); return true;
+        case F_INT42GT:  emit_int_binop(b, "i32", "i32", "i16", "warpjit_err_int4_overflow", "-2147483647 - 1", ">",   a0_val, a1_val, res_val, res_null); return true;
+        case F_INT24GE:  emit_int_binop(b, "i32", "i16", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", ">=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT42GE:  emit_int_binop(b, "i32", "i32", "i16", "warpjit_err_int4_overflow", "-2147483647 - 1", ">=",  a0_val, a1_val, res_val, res_null); return true;
+
+        /* cross-width int4/int8 */
+        case F_INT48PL:  emit_int_binop(b, "i64", "i32", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "add", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT84PL:  emit_int_binop(b, "i64", "i64", "i32", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "add", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT48MI:  emit_int_binop(b, "i64", "i32", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "sub", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT84MI:  emit_int_binop(b, "i64", "i64", "i32", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "sub", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT48MUL: emit_int_binop(b, "i64", "i32", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "mul", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT84MUL: emit_int_binop(b, "i64", "i64", "i32", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "mul", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT48DIV: emit_int_binop(b, "i64", "i32", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "div", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT84DIV: emit_int_binop(b, "i64", "i64", "i32", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "div", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT48EQ:  emit_int_binop(b, "i64", "i32", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "==",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT84EQ:  emit_int_binop(b, "i64", "i64", "i32", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "==",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT48NE:  emit_int_binop(b, "i64", "i32", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "!=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT84NE:  emit_int_binop(b, "i64", "i64", "i32", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "!=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT48LT:  emit_int_binop(b, "i64", "i32", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "<",   a0_val, a1_val, res_val, res_null); return true;
+        case F_INT84LT:  emit_int_binop(b, "i64", "i64", "i32", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "<",   a0_val, a1_val, res_val, res_null); return true;
+        case F_INT48LE:  emit_int_binop(b, "i64", "i32", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "<=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT84LE:  emit_int_binop(b, "i64", "i64", "i32", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "<=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT48GT:  emit_int_binop(b, "i64", "i32", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", ">",   a0_val, a1_val, res_val, res_null); return true;
+        case F_INT84GT:  emit_int_binop(b, "i64", "i64", "i32", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", ">",   a0_val, a1_val, res_val, res_null); return true;
+        case F_INT48GE:  emit_int_binop(b, "i64", "i32", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", ">=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT84GE:  emit_int_binop(b, "i64", "i64", "i32", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", ">=",  a0_val, a1_val, res_val, res_null); return true;
+
+        /* cross-width int2/int8 */
+        case F_INT28PL:  emit_int_binop(b, "i64", "i16", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "add", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT82PL:  emit_int_binop(b, "i64", "i64", "i16", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "add", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT28MI:  emit_int_binop(b, "i64", "i16", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "sub", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT82MI:  emit_int_binop(b, "i64", "i64", "i16", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "sub", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT28MUL: emit_int_binop(b, "i64", "i16", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "mul", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT82MUL: emit_int_binop(b, "i64", "i64", "i16", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "mul", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT28DIV: emit_int_binop(b, "i64", "i16", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "div", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT82DIV: emit_int_binop(b, "i64", "i64", "i16", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "div", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT28EQ:  emit_int_binop(b, "i64", "i16", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "==",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT82EQ:  emit_int_binop(b, "i64", "i64", "i16", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "==",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT28NE:  emit_int_binop(b, "i64", "i16", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "!=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT82NE:  emit_int_binop(b, "i64", "i64", "i16", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "!=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT28LT:  emit_int_binop(b, "i64", "i16", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "<",   a0_val, a1_val, res_val, res_null); return true;
+        case F_INT82LT:  emit_int_binop(b, "i64", "i64", "i16", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "<",   a0_val, a1_val, res_val, res_null); return true;
+        case F_INT28LE:  emit_int_binop(b, "i64", "i16", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "<=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT82LE:  emit_int_binop(b, "i64", "i64", "i16", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "<=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT28GT:  emit_int_binop(b, "i64", "i16", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", ">",   a0_val, a1_val, res_val, res_null); return true;
+        case F_INT82GT:  emit_int_binop(b, "i64", "i64", "i16", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", ">",   a0_val, a1_val, res_val, res_null); return true;
+        case F_INT28GE:  emit_int_binop(b, "i64", "i16", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", ">=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT82GE:  emit_int_binop(b, "i64", "i64", "i16", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", ">=",  a0_val, a1_val, res_val, res_null); return true;
+
+        /* float4 */
+        case F_FLOAT4PL:      emit_float_binop(b, false, false, false, "add", a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT4MI:      emit_float_binop(b, false, false, false, "sub", a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT4MUL:     emit_float_binop(b, false, false, false, "mul", a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT4DIV:     emit_float_binop(b, false, false, false, "div", a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT4EQ:      emit_float_binop(b, false, false, false, "==",  a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT4NE:      emit_float_binop(b, false, false, false, "!=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT4LT:      emit_float_binop(b, false, false, false, "<",   a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT4LE:      emit_float_binop(b, false, false, false, "<=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT4GT:      emit_float_binop(b, false, false, false, ">",   a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT4GE:      emit_float_binop(b, false, false, false, ">=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT4LARGER:  emit_float_binop(b, false, false, false, "max", a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT4SMALLER: emit_float_binop(b, false, false, false, "min", a0_val, a1_val, res_val, res_null); return true;
+
+        /* float8 */
+        case F_FLOAT8PL:      emit_float_binop(b, true, true, true, "add", a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT8MI:      emit_float_binop(b, true, true, true, "sub", a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT8MUL:     emit_float_binop(b, true, true, true, "mul", a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT8DIV:     emit_float_binop(b, true, true, true, "div", a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT8EQ:      emit_float_binop(b, true, true, true, "==",  a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT8NE:      emit_float_binop(b, true, true, true, "!=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT8LT:      emit_float_binop(b, true, true, true, "<",   a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT8LE:      emit_float_binop(b, true, true, true, "<=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT8GT:      emit_float_binop(b, true, true, true, ">",   a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT8GE:      emit_float_binop(b, true, true, true, ">=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT8LARGER:  emit_float_binop(b, true, true, true, "max", a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT8SMALLER: emit_float_binop(b, true, true, true, "min", a0_val, a1_val, res_val, res_null); return true;
+
+        /* float48 / float84 */
+        case F_FLOAT48PL:     emit_float_binop(b, true, false, true, "add", a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT84PL:     emit_float_binop(b, true, true, false, "add", a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT48MI:     emit_float_binop(b, true, false, true, "sub", a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT84MI:     emit_float_binop(b, true, true, false, "sub", a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT48MUL:    emit_float_binop(b, true, false, true, "mul", a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT84MUL:    emit_float_binop(b, true, true, false, "mul", a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT48DIV:    emit_float_binop(b, true, false, true, "div", a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT84DIV:    emit_float_binop(b, true, true, false, "div", a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT48EQ:     emit_float_binop(b, true, false, true, "==",  a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT84EQ:     emit_float_binop(b, true, true, false, "==",  a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT48NE:     emit_float_binop(b, true, false, true, "!=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT84NE:     emit_float_binop(b, true, true, false, "!=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT48LT:     emit_float_binop(b, true, false, true, "<",   a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT84LT:     emit_float_binop(b, true, true, false, "<",   a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT48LE:     emit_float_binop(b, true, false, true, "<=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT84LE:     emit_float_binop(b, true, true, false, "<=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT48GT:     emit_float_binop(b, true, false, true, ">",   a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT84GT:     emit_float_binop(b, true, true, false, ">",   a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT48GE:     emit_float_binop(b, true, false, true, ">=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_FLOAT84GE:     emit_float_binop(b, true, true, false, ">=",  a0_val, a1_val, res_val, res_null); return true;
+
+        /* bool */
+        case F_BOOLEQ: warpjit_buf_printf(b, "  %s = (Datum)(((u8)(%s != 0) == (u8)(%s != 0)) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null); return true;
+        case F_BOOLNE: warpjit_buf_printf(b, "  %s = (Datum)(((u8)(%s != 0) != (u8)(%s != 0)) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null); return true;
+        case F_BOOLLT: warpjit_buf_printf(b, "  %s = (Datum)(((u8)(%s != 0) <  (u8)(%s != 0)) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null); return true;
+        case F_BOOLLE: warpjit_buf_printf(b, "  %s = (Datum)(((u8)(%s != 0) <= (u8)(%s != 0)) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null); return true;
+        case F_BOOLGT: warpjit_buf_printf(b, "  %s = (Datum)(((u8)(%s != 0) >  (u8)(%s != 0)) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null); return true;
+        case F_BOOLGE: warpjit_buf_printf(b, "  %s = (Datum)(((u8)(%s != 0) >= (u8)(%s != 0)) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null); return true;
+
+        /* oid (32-bit unsigned) */
+        case F_OIDEQ: warpjit_buf_printf(b, "  %s = (Datum)(((u32)%s == (u32)%s) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null); return true;
+        case F_OIDNE: warpjit_buf_printf(b, "  %s = (Datum)(((u32)%s != (u32)%s) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null); return true;
+        case F_OIDLT: warpjit_buf_printf(b, "  %s = (Datum)(((u32)%s <  (u32)%s) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null); return true;
+        case F_OIDLE: warpjit_buf_printf(b, "  %s = (Datum)(((u32)%s <= (u32)%s) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null); return true;
+        case F_OIDGT: warpjit_buf_printf(b, "  %s = (Datum)(((u32)%s >  (u32)%s) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null); return true;
+        case F_OIDGE: warpjit_buf_printf(b, "  %s = (Datum)(((u32)%s >= (u32)%s) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null); return true;
+
+        /* deterministic-collation short/4B-uncompressed text equality with TOAST fallback */
+        case F_TEXTEQ:
+        case F_TEXTNE:
+        {
+            const char *invert = (fn_oid == F_TEXTNE) ? "1u - " : "";
+            if (!allow_fallback_fcinfo)
+                return false;
+            warpjit_buf_printf(b,
+                "  { u8 eq_%d = 0;\n"
+                "    if (__builtin_expect(wj_text_eq_fast(%s, %s, &eq_%d), 1)) {\n"
+                "      %s = (Datum)(%s(u32)eq_%d); %s = 0;\n"
+                "    } else {\n"
+                "      u8* fc_%d = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
+                "      RD(Datum, fc_%d, OFF_FC_ARGS + 0 * SZ_NLDATUM + OFF_NL_VAL) = %s;\n"
+                "      RD(u8,    fc_%d, OFF_FC_ARGS + 0 * SZ_NLDATUM + OFF_NL_NULL) = 0;\n"
+                "      RD(Datum, fc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL) = %s;\n"
+                "      RD(u8,    fc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_NULL) = 0;\n"
+                "      RD(u8, fc_%d, OFF_FC_ISNULL) = 0;\n"
+                "      void* fn_%d = RD(void*, STEP(%d), OFF_ST_FUNC_FNADDR);\n"
+                "      %s = warpjit_call_pgfn(fn_%d, fc_%d); %s = RD(u8, fc_%d, OFF_FC_ISNULL);\n"
+                "    }\n"
+                "  }\n",
+                stepno, a0_val, a1_val, stepno,
+                res_val, invert, stepno, res_null,
+                stepno, stepno,
+                stepno, a0_val,
+                stepno,
+                stepno, a1_val,
+                stepno,
+                stepno,
+                stepno, stepno,
+                res_val, stepno, stepno, res_null, stepno);
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Hot by-value aggregate transition inliner
+ * ------------------------------------------------------------------------- */
+bool
+warpjit_op_can_inline_agg_trans(Oid transfn_oid, bool is_strict_byval, bool is_non_strict_byval)
+{
+    if (!warpjit_guc_inline_ops)
+        return false;
+
+    if (is_non_strict_byval)
+    {
+        return (transfn_oid == F_INT4_SUM || transfn_oid == F_INT2_SUM);
+    }
+
+    if (is_strict_byval)
+    {
+        switch (transfn_oid)
+        {
+            case F_INT8INC:
+            case F_INT8INC_ANY:
+            case F_INT4PL:
+            case F_INT8PL:
+            case F_FLOAT4PL:
+            case F_FLOAT8PL:
+            case F_INT2LARGER:
+            case F_INT2SMALLER:
+            case F_INT4LARGER:
+            case F_INT4SMALLER:
+            case F_INT8LARGER:
+            case F_INT8SMALLER:
+            case F_FLOAT4LARGER:
+            case F_FLOAT4SMALLER:
+            case F_FLOAT8LARGER:
+            case F_FLOAT8SMALLER:
+                return true;
+            default:
+                return false;
+        }
+    }
+    return false;
+}
+
+bool
+warpjit_op_emit_agg_trans(
+    WarpJitBuf *b,
+    Oid         transfn_oid,
+    int         stepno,
+    bool        is_non_strict)
+{
+    /* Assumes surrounding block defines:
+     *   u8* pg_<stepno> (AggStatePerGroupData*)
+     *   u8* fc_<stepno> (FunctionCallInfoBaseData*)
+     */
+    if (is_non_strict)
+    {
+        if (transfn_oid == F_INT4_SUM || transfn_oid == F_INT2_SUM)
+        {
+            const char *in_cast = (transfn_oid == F_INT4_SUM) ? "i32" : "i16";
+            warpjit_buf_printf(b,
+                "      u8 an_%d = RD(u8, fc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_NULL);\n"
+                "      if (!an_%d) {\n"
+                "        i64 v_%d = (i64)(%s)RD(Datum, fc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL);\n"
+                "        if (RD(u8, pg_%d, OFF_PG_TNULL)) {\n"
+                "          RD(Datum, pg_%d, OFF_PG_TVAL) = (Datum)v_%d;\n"
+                "          RD(u8, pg_%d, OFF_PG_TNULL) = 0;\n"
+                "        } else {\n"
+                "          i64 cur_%d = (i64)RD(Datum, pg_%d, OFF_PG_TVAL);\n"
+                "          RD(Datum, pg_%d, OFF_PG_TVAL) = (Datum)(cur_%d + v_%d);\n"
+                "        }\n"
+                "      }\n",
+                stepno, stepno, stepno,
+                stepno, in_cast, stepno,
+                stepno, stepno, stepno, stepno,
+                stepno, stepno, stepno, stepno, stepno);
+            return true;
+        }
+        return false;
+    }
+
+    switch (transfn_oid)
+    {
+        case F_INT8INC:
+        case F_INT8INC_ANY:
+            warpjit_buf_printf(b,
+                "      { i64 cur = (i64)RD(Datum, pg_%d, OFF_PG_TVAL); i64 nxt;\n"
+                "        if (__builtin_expect(__builtin_add_overflow(cur, 1LL, &nxt), 0)) warpjit_err_int8_overflow();\n"
+                "        RD(Datum, pg_%d, OFF_PG_TVAL) = (Datum)nxt;\n"
+                "      }\n",
+                stepno, stepno);
+            return true;
+
+        case F_INT4PL:
+        case F_INT8PL:
+        case F_FLOAT4PL:
+        case F_FLOAT8PL:
+        case F_INT2LARGER:
+        case F_INT2SMALLER:
+        case F_INT4LARGER:
+        case F_INT4SMALLER:
+        case F_INT8LARGER:
+        case F_INT8SMALLER:
+        case F_FLOAT4LARGER:
+        case F_FLOAT4SMALLER:
+        case F_FLOAT8LARGER:
+        case F_FLOAT8SMALLER:
+        {
+            char a0[64], a1[64], rv[64], rn[64];
+            snprintf(a0, sizeof(a0), "RD(Datum, pg_%d, OFF_PG_TVAL)", stepno);
+            snprintf(a1, sizeof(a1), "RD(Datum, fc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL)", stepno);
+            snprintf(rv, sizeof(rv), "RD(Datum, pg_%d, OFF_PG_TVAL)", stepno);
+            snprintf(rn, sizeof(rn), "RD(u8, pg_%d, OFF_PG_TNULL)", stepno);
+            return warpjit_op_emit_func(b, transfn_oid, 2, a0, a1, rv, rn, stepno, false);
+        }
+        default:
+            return false;
+    }
+}

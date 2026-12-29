@@ -1,0 +1,1448 @@
+/*
+ * Copyright (c) 2026 Charles Scott Bradley
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
+ *
+ * Bidirectional PostgreSQL <-> Apache Arrow C Data Interface bridge.
+ *
+ * Handles exact epoch conversion between PostgreSQL (2000-01-01) and
+ * Arrow/Unix (1970-01-01):
+ *   DATE:      +/- 10,957 days
+ *   TIMESTAMP: +/- 946,684,800,000,000 microseconds
+ *
+ * Supports BOOL, INT2, INT4, INT8, FLOAT4, FLOAT8, TEXT/VARCHAR/BPCHAR/NAME,
+ * DATE, TIMESTAMP, TIMESTAMPTZ, NUMERIC (DECIMAL128 & FLOAT8), REAL[], and
+ * DOUBLE PRECISION[] (LIST<FLOAT32/64> for WarpDB VEC_TOPK).
+ */
+
+#include "pg_warp_internal.h"
+
+#include "access/table.h"
+#include "access/tableam.h"
+#include "catalog/pg_type_d.h"
+#include "miscadmin.h"
+#include "utils/array.h"
+#include "utils/builtins.h"
+#include "utils/date.h"
+#include "utils/lsyscache.h"
+#include "utils/numeric.h"
+#include "utils/snapmgr.h"
+#include "utils/timestamp.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* -------------------------------------------------------------------------
+ * Growable raw byte buffer (C heap, safe across PG memory context resets)
+ * ------------------------------------------------------------------------- */
+typedef struct ByteVec
+{
+    uint8_t *data;
+    size_t   len;
+    size_t   cap;
+} ByteVec;
+
+static void
+bv_init(ByteVec *v, size_t cap)
+{
+    v->len = 0;
+    v->cap = cap;
+    v->data = cap > 0 ? (uint8_t *) malloc(cap) : NULL;
+}
+
+static bool
+bv_reserve(ByteVec *v, size_t need)
+{
+    if (need <= v->cap)
+        return true;
+    size_t ncap = v->cap < 256 ? 256 : v->cap;
+    while (ncap < need)
+        ncap *= 2;
+    uint8_t *p = (uint8_t *) realloc(v->data, ncap);
+    if (!p)
+        return false;
+    v->data = p;
+    v->cap = ncap;
+    return true;
+}
+
+static bool
+bv_push(ByteVec *v, const void *src, size_t n)
+{
+    if (n == 0)
+        return true;
+    if (!bv_reserve(v, v->len + n))
+        return false;
+    memcpy(v->data + v->len, src, n);
+    v->len += n;
+    return true;
+}
+
+static bool
+bv_set_bit(ByteVec *v, int64_t idx, bool val)
+{
+    size_t byte_i = (size_t) (idx >> 3);
+    if (byte_i >= v->len)
+    {
+        size_t old_len = v->len;
+        size_t new_len = byte_i + 1;
+        if (!bv_reserve(v, new_len))
+            return false;
+        memset(v->data + old_len, 0, new_len - old_len);
+        v->len = new_len;
+    }
+    if (val)
+        v->data[byte_i] |= (uint8_t) (1U << (idx & 7));
+    return true;
+}
+
+static void
+bv_free(ByteVec *v)
+{
+    free(v->data);
+    v->data = NULL;
+    v->len = v->cap = 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Arrow C Data Interface ownership wrappers
+ * ------------------------------------------------------------------------- */
+typedef struct OwnedSchemaPriv
+{
+    char                *format;
+    char                *name;
+    struct ArrowSchema **children;
+    int64_t              n_children;
+} OwnedSchemaPriv;
+
+typedef struct OwnedArrayPriv
+{
+    const void        **buffers;
+    int64_t             n_buffers;
+    void              **owned_bufs;
+    int                 n_owned_bufs;
+    struct ArrowArray **children;
+    int64_t             n_children;
+} OwnedArrayPriv;
+
+static void
+release_owned_schema(struct ArrowSchema *s)
+{
+    if (!s || !s->release)
+        return;
+    OwnedSchemaPriv *p = (OwnedSchemaPriv *) s->private_data;
+    if (p)
+    {
+        for (int64_t i = 0; i < p->n_children; i++)
+        {
+            if (p->children[i])
+            {
+                if (p->children[i]->release)
+                    p->children[i]->release(p->children[i]);
+                free(p->children[i]);
+            }
+        }
+        free(p->children);
+        free(p->format);
+        free(p->name);
+        free(p);
+    }
+    s->private_data = NULL;
+    s->release = NULL;
+}
+
+static void
+release_owned_array(struct ArrowArray *a)
+{
+    if (!a || !a->release)
+        return;
+    OwnedArrayPriv *p = (OwnedArrayPriv *) a->private_data;
+    if (p)
+    {
+        for (int64_t i = 0; i < p->n_children; i++)
+        {
+            if (p->children[i])
+            {
+                if (p->children[i]->release)
+                    p->children[i]->release(p->children[i]);
+                free(p->children[i]);
+            }
+        }
+        free(p->children);
+        for (int i = 0; i < p->n_owned_bufs; i++)
+            free(p->owned_bufs[i]);
+        free(p->owned_bufs);
+        free(p->buffers);
+        free(p);
+    }
+    a->private_data = NULL;
+    a->release = NULL;
+}
+
+void
+pg_warp_arrow_release(struct ArrowSchema *schema, struct ArrowArray *array)
+{
+    if (array && array->release)
+        array->release(array);
+    if (schema && schema->release)
+        schema->release(schema);
+}
+
+/* -------------------------------------------------------------------------
+ * Parse decimal string into scaled signed 128-bit integer
+ * ------------------------------------------------------------------------- */
+static bool
+parse_decimal_to_i128(const char *s, int scale, __int128 *out)
+{
+    bool             neg = false;
+    const char      *p = s;
+    unsigned __int128 acc = 0;
+    int              frac_digits = 0;
+    bool             in_frac = false;
+
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p == '-')
+    {
+        neg = true;
+        p++;
+    }
+    else if (*p == '+')
+    {
+        p++;
+    }
+
+    for (; *p; p++)
+    {
+        if (*p == '.')
+        {
+            in_frac = true;
+            continue;
+        }
+        if (*p < '0' || *p > '9')
+            return false;
+        if (in_frac)
+        {
+            if (frac_digits < scale)
+            {
+                acc = acc * 10 + (unsigned) (*p - '0');
+                frac_digits++;
+            }
+        }
+        else
+        {
+            acc = acc * 10 + (unsigned) (*p - '0');
+        }
+    }
+    while (frac_digits < scale)
+    {
+        acc *= 10;
+        frac_digits++;
+    }
+    *out = neg ? -(__int128) acc : (__int128) acc;
+    return true;
+}
+
+static void
+format_i128_decimal(__int128 v, int scale, char *buf, size_t sz)
+{
+    bool              neg = (v < 0);
+    unsigned __int128 uv = neg ? (unsigned __int128) (-(v + 1)) + 1U : (unsigned __int128) v;
+    char              digits[64];
+    int               nd = 0;
+
+    if (uv == 0)
+    {
+        digits[nd++] = '0';
+    }
+    else
+    {
+        while (uv > 0 && nd < 60)
+        {
+            digits[nd++] = (char) ('0' + (int) (uv % 10));
+            uv /= 10;
+        }
+    }
+
+    char *w = buf;
+    char *end = buf + sz - 1;
+    if (neg && w < end)
+        *w++ = '-';
+
+    if (scale <= 0)
+    {
+        for (int i = nd - 1; i >= 0 && w < end; i--)
+            *w++ = digits[i];
+    }
+    else if (nd <= scale)
+    {
+        if (w < end)
+            *w++ = '0';
+        if (w < end)
+            *w++ = '.';
+        for (int z = 0; z < scale - nd && w < end; z++)
+            *w++ = '0';
+        for (int i = nd - 1; i >= 0 && w < end; i--)
+            *w++ = digits[i];
+    }
+    else
+    {
+        for (int i = nd - 1; i >= scale && w < end; i--)
+            *w++ = digits[i];
+        if (w < end)
+            *w++ = '.';
+        for (int i = scale - 1; i >= 0 && w < end; i--)
+            *w++ = digits[i];
+    }
+    *w = '\0';
+}
+
+/* -------------------------------------------------------------------------
+ * PG Relation -> Arrow C Data Interface (under active MVCC snapshot)
+ * ------------------------------------------------------------------------- */
+typedef enum ColKind
+{
+    CK_BOOL,
+    CK_INT32,
+    CK_INT64,
+    CK_FLOAT32,
+    CK_FLOAT64,
+    CK_UTF8,
+    CK_DATE32,
+    CK_TIMESTAMP,
+    CK_TIMESTAMPTZ,
+    CK_DECIMAL128,
+    CK_LIST_F32,
+    CK_LIST_F64
+} ColKind;
+
+typedef struct ColBuilder
+{
+    ColKind  kind;
+    Oid      pg_typid;
+    int32    pg_typmod;
+    int      dec_prec;
+    int      dec_scale;
+    char    *name;
+    FmgrInfo out_fn;
+    bool     has_out_fn;
+
+    ByteVec  valid;
+    ByteVec  data;
+    ByteVec  offsets;      /* int32 offsets for UTF8 and LIST */
+    ByteVec  child_valid;  /* for LIST child */
+    ByteVec  child_data;   /* for LIST child */
+    int64_t  child_len;
+    int64_t  child_nulls;
+    int64_t  null_count;
+} ColBuilder;
+
+static void
+col_builder_free(ColBuilder *c)
+{
+    free(c->name);
+    bv_free(&c->valid);
+    bv_free(&c->data);
+    bv_free(&c->offsets);
+    bv_free(&c->child_valid);
+    bv_free(&c->child_data);
+}
+
+static bool
+col_builder_init(ColBuilder *c, Form_pg_attribute att)
+{
+    memset(c, 0, sizeof(*c));
+    c->pg_typid = att->atttypid;
+    c->pg_typmod = att->atttypmod;
+    c->name = strdup(NameStr(att->attname));
+    if (!c->name)
+        return false;
+
+    bv_init(&c->valid, 64);
+
+    switch (att->atttypid)
+    {
+        case BOOLOID:
+            c->kind = CK_BOOL;
+            bv_init(&c->data, 64);
+            break;
+        case INT2OID:
+        case INT4OID:
+            c->kind = CK_INT32;
+            bv_init(&c->data, 256);
+            break;
+        case INT8OID:
+            c->kind = CK_INT64;
+            bv_init(&c->data, 512);
+            break;
+        case FLOAT4OID:
+            c->kind = CK_FLOAT32;
+            bv_init(&c->data, 256);
+            break;
+        case FLOAT8OID:
+            c->kind = CK_FLOAT64;
+            bv_init(&c->data, 512);
+            break;
+        case DATEOID:
+            c->kind = CK_DATE32;
+            bv_init(&c->data, 256);
+            break;
+        case TIMESTAMPOID:
+            c->kind = CK_TIMESTAMP;
+            bv_init(&c->data, 512);
+            break;
+        case TIMESTAMPTZOID:
+            c->kind = CK_TIMESTAMPTZ;
+            bv_init(&c->data, 512);
+            break;
+        case NUMERICOID:
+            if (att->atttypmod >= (int32) VARHDRSZ)
+            {
+                int32 tm = att->atttypmod - VARHDRSZ;
+                int   prec = (tm >> 16) & 0xffff;
+                int   scale = (int16) (tm & 0xffff);
+                if (prec >= 1 && prec <= 38 && scale >= 0 && scale <= prec)
+                {
+                    c->kind = CK_DECIMAL128;
+                    c->dec_prec = prec;
+                    c->dec_scale = scale;
+                    bv_init(&c->data, 1024);
+                    break;
+                }
+            }
+            c->kind = CK_FLOAT64;
+            bv_init(&c->data, 512);
+            break;
+        case FLOAT4ARRAYOID:
+        {
+            int32_t z = 0;
+            c->kind = CK_LIST_F32;
+            bv_init(&c->offsets, 256);
+            bv_push(&c->offsets, &z, sizeof(z));
+            bv_init(&c->child_valid, 64);
+            bv_init(&c->child_data, 512);
+            break;
+        }
+        case FLOAT8ARRAYOID:
+        {
+            int32_t z = 0;
+            c->kind = CK_LIST_F64;
+            bv_init(&c->offsets, 256);
+            bv_push(&c->offsets, &z, sizeof(z));
+            bv_init(&c->child_valid, 64);
+            bv_init(&c->child_data, 1024);
+            break;
+        }
+        default:
+        {
+            int32_t z = 0;
+            c->kind = CK_UTF8;
+            bv_init(&c->offsets, 256);
+            bv_push(&c->offsets, &z, sizeof(z));
+            bv_init(&c->data, 512);
+            if (att->atttypid != TEXTOID && att->atttypid != VARCHAROID &&
+                att->atttypid != BPCHAROID && att->atttypid != NAMEOID)
+            {
+                Oid  outoid;
+                bool isvarlena;
+                getTypeOutputInfo(att->atttypid, &outoid, &isvarlena);
+                fmgr_info(outoid, &c->out_fn);
+                c->has_out_fn = true;
+            }
+            break;
+        }
+    }
+    return true;
+}
+
+static bool
+col_builder_append(ColBuilder *c, int64_t row_idx, Datum val, bool isnull)
+{
+    if (!bv_set_bit(&c->valid, row_idx, !isnull))
+        return false;
+    if (isnull)
+        c->null_count++;
+
+    switch (c->kind)
+    {
+        case CK_BOOL:
+            return bv_set_bit(&c->data, row_idx, isnull ? false : DatumGetBool(val));
+
+        case CK_INT32:
+        {
+            int32_t v = 0;
+            if (!isnull)
+                v = (c->pg_typid == INT2OID) ? (int32_t) DatumGetInt16(val)
+                                             : (int32_t) DatumGetInt32(val);
+            return bv_push(&c->data, &v, sizeof(v));
+        }
+        case CK_INT64:
+        {
+            int64_t v = isnull ? 0 : (int64_t) DatumGetInt64(val);
+            return bv_push(&c->data, &v, sizeof(v));
+        }
+        case CK_FLOAT32:
+        {
+            float v = isnull ? 0.0f : DatumGetFloat4(val);
+            return bv_push(&c->data, &v, sizeof(v));
+        }
+        case CK_FLOAT64:
+        {
+            double v = 0.0;
+            if (!isnull)
+            {
+                if (c->pg_typid == NUMERICOID)
+                    v = DatumGetFloat8(DirectFunctionCall1(numeric_float8, val));
+                else
+                    v = DatumGetFloat8(val);
+            }
+            return bv_push(&c->data, &v, sizeof(v));
+        }
+        case CK_DATE32:
+        {
+            int32_t d = 0;
+            if (!isnull)
+                d = (int32_t) DatumGetDateADT(val) + PG_WARP_EPOCH_DAYS_OFFSET;
+            return bv_push(&c->data, &d, sizeof(d));
+        }
+        case CK_TIMESTAMP:
+        case CK_TIMESTAMPTZ:
+        {
+            int64_t ts = 0;
+            if (!isnull)
+                ts = (int64_t) DatumGetTimestamp(val) + PG_WARP_EPOCH_USECS_OFFSET;
+            return bv_push(&c->data, &ts, sizeof(ts));
+        }
+        case CK_DECIMAL128:
+        {
+            __int128 v = 0;
+            if (!isnull)
+            {
+                char *s = DatumGetCString(DirectFunctionCall1(numeric_out, val));
+                bool  ok = parse_decimal_to_i128(s, c->dec_scale, &v);
+                pfree(s);
+                if (!ok)
+                    v = 0;
+            }
+            return bv_push(&c->data, &v, sizeof(v));
+        }
+        case CK_UTF8:
+        {
+            if (!isnull)
+            {
+                if (c->pg_typid == TEXTOID || c->pg_typid == VARCHAROID || c->pg_typid == BPCHAROID)
+                {
+                    text   *t = DatumGetTextPP(val);
+                    size_t  len = (size_t) VARSIZE_ANY_EXHDR(t);
+                    char   *ptr = VARDATA_ANY(t);
+                    /* Strip trailing spaces on BPCHAR to match standard SQL CHAR semantics */
+                    if (c->pg_typid == BPCHAROID)
+                    {
+                        while (len > 0 && ptr[len - 1] == ' ')
+                            len--;
+                    }
+                    if (!bv_push(&c->data, ptr, len))
+                        return false;
+                    if ((Pointer) t != DatumGetPointer(val))
+                        pfree(t);
+                }
+                else if (c->pg_typid == NAMEOID)
+                {
+                    const char *s = NameStr(*DatumGetName(val));
+                    if (!bv_push(&c->data, s, strlen(s)))
+                        return false;
+                }
+                else if (c->has_out_fn)
+                {
+                    char *s = OutputFunctionCall(&c->out_fn, val);
+                    bool  ok = bv_push(&c->data, s, strlen(s));
+                    pfree(s);
+                    if (!ok)
+                        return false;
+                }
+            }
+            int32_t off = (int32_t) c->data.len;
+            return bv_push(&c->offsets, &off, sizeof(off));
+        }
+        case CK_LIST_F32:
+        case CK_LIST_F64:
+        {
+            if (!isnull)
+            {
+                ArrayType *arr = DatumGetArrayTypeP(val);
+                Oid        elem_type = (c->kind == CK_LIST_F32) ? FLOAT4OID : FLOAT8OID;
+                int        elem_len = (c->kind == CK_LIST_F32) ? 4 : 8;
+                char       elem_align = (c->kind == CK_LIST_F32) ? TYPALIGN_INT : TYPALIGN_DOUBLE;
+                Datum     *elems = NULL;
+                bool      *nulls = NULL;
+                int        nelems = 0;
+
+                deconstruct_array(arr, elem_type, elem_len, true, elem_align,
+                                  &elems, &nulls, &nelems);
+                for (int k = 0; k < nelems; k++)
+                {
+                    if (!bv_set_bit(&c->child_valid, c->child_len, !nulls[k]))
+                    {
+                        pfree(elems);
+                        pfree(nulls);
+                        return false;
+                    }
+                    if (nulls[k])
+                        c->child_nulls++;
+                    if (c->kind == CK_LIST_F32)
+                    {
+                        float fv = nulls[k] ? 0.0f : DatumGetFloat4(elems[k]);
+                        if (!bv_push(&c->child_data, &fv, sizeof(fv)))
+                        {
+                            pfree(elems);
+                            pfree(nulls);
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        double dv = nulls[k] ? 0.0 : DatumGetFloat8(elems[k]);
+                        if (!bv_push(&c->child_data, &dv, sizeof(dv)))
+                        {
+                            pfree(elems);
+                            pfree(nulls);
+                            return false;
+                        }
+                    }
+                    c->child_len++;
+                }
+                pfree(elems);
+                pfree(nulls);
+                if ((Pointer) arr != DatumGetPointer(val))
+                    pfree(arr);
+            }
+            int32_t off = (int32_t) c->child_len;
+            return bv_push(&c->offsets, &off, sizeof(off));
+        }
+    }
+    return true;
+}
+
+static bool
+col_builder_finalize(
+    ColBuilder         *c,
+    int64_t             n_rows,
+    struct ArrowSchema *out_s,
+    struct ArrowArray  *out_a)
+{
+    memset(out_s, 0, sizeof(*out_s));
+    memset(out_a, 0, sizeof(*out_a));
+
+    OwnedSchemaPriv *sp = (OwnedSchemaPriv *) calloc(1, sizeof(OwnedSchemaPriv));
+    OwnedArrayPriv  *ap = (OwnedArrayPriv *) calloc(1, sizeof(OwnedArrayPriv));
+    if (!sp || !ap)
+    {
+        free(sp);
+        free(ap);
+        return false;
+    }
+
+    char fmt_buf[64];
+    switch (c->kind)
+    {
+        case CK_BOOL:        strcpy(fmt_buf, "b"); break;
+        case CK_INT32:       strcpy(fmt_buf, "i"); break;
+        case CK_INT64:       strcpy(fmt_buf, "l"); break;
+        case CK_FLOAT32:     strcpy(fmt_buf, "f"); break;
+        case CK_FLOAT64:     strcpy(fmt_buf, "g"); break;
+        case CK_UTF8:        strcpy(fmt_buf, "u"); break;
+        case CK_DATE32:      strcpy(fmt_buf, "tdD"); break;
+        case CK_TIMESTAMP:   strcpy(fmt_buf, "tsu:"); break;
+        case CK_TIMESTAMPTZ: strcpy(fmt_buf, "tsu:UTC"); break;
+        case CK_DECIMAL128:  snprintf(fmt_buf, sizeof(fmt_buf), "d:%d,%d", c->dec_prec, c->dec_scale); break;
+        case CK_LIST_F32:
+        case CK_LIST_F64:    strcpy(fmt_buf, "+l"); break;
+    }
+
+    sp->format = strdup(fmt_buf);
+    sp->name = strdup(c->name);
+
+    void *valid_ptr = NULL;
+    if (c->null_count > 0)
+    {
+        valid_ptr = c->valid.data;
+        c->valid.data = NULL;
+    }
+
+    if (c->kind == CK_UTF8)
+    {
+        void *off_ptr = c->offsets.data;
+        void *dat_ptr = c->data.data ? c->data.data : calloc(1, 1);
+        c->offsets.data = NULL;
+        c->data.data = NULL;
+
+        ap->n_buffers = 3;
+        ap->buffers = (const void **) calloc(3, sizeof(void *));
+        ap->buffers[0] = valid_ptr;
+        ap->buffers[1] = off_ptr;
+        ap->buffers[2] = dat_ptr;
+        ap->owned_bufs = (void **) calloc(3, sizeof(void *));
+        ap->owned_bufs[0] = valid_ptr;
+        ap->owned_bufs[1] = off_ptr;
+        ap->owned_bufs[2] = dat_ptr;
+        ap->n_owned_bufs = 3;
+    }
+    else if (c->kind == CK_LIST_F32 || c->kind == CK_LIST_F64)
+    {
+        void *off_ptr = c->offsets.data;
+        c->offsets.data = NULL;
+
+        ap->n_buffers = 2;
+        ap->buffers = (const void **) calloc(2, sizeof(void *));
+        ap->buffers[0] = valid_ptr;
+        ap->buffers[1] = off_ptr;
+        ap->owned_bufs = (void **) calloc(2, sizeof(void *));
+        ap->owned_bufs[0] = valid_ptr;
+        ap->owned_bufs[1] = off_ptr;
+        ap->n_owned_bufs = 2;
+
+        /* Build child item schema & array */
+        struct ArrowSchema *cs = (struct ArrowSchema *) calloc(1, sizeof(struct ArrowSchema));
+        struct ArrowArray  *ca = (struct ArrowArray *) calloc(1, sizeof(struct ArrowArray));
+        OwnedSchemaPriv    *csp = (OwnedSchemaPriv *) calloc(1, sizeof(OwnedSchemaPriv));
+        OwnedArrayPriv     *cap = (OwnedArrayPriv *) calloc(1, sizeof(OwnedArrayPriv));
+
+        csp->format = strdup(c->kind == CK_LIST_F32 ? "f" : "g");
+        csp->name = strdup("item");
+        cs->format = csp->format;
+        cs->name = csp->name;
+        cs->flags = ARROW_FLAG_NULLABLE;
+        cs->release = release_owned_schema;
+        cs->private_data = csp;
+
+        void *cv_ptr = NULL;
+        if (c->child_nulls > 0)
+        {
+            cv_ptr = c->child_valid.data;
+            c->child_valid.data = NULL;
+        }
+        void *cd_ptr = c->child_data.data ? c->child_data.data : calloc(1, 8);
+        c->child_data.data = NULL;
+
+        cap->n_buffers = 2;
+        cap->buffers = (const void **) calloc(2, sizeof(void *));
+        cap->buffers[0] = cv_ptr;
+        cap->buffers[1] = cd_ptr;
+        cap->owned_bufs = (void **) calloc(2, sizeof(void *));
+        cap->owned_bufs[0] = cv_ptr;
+        cap->owned_bufs[1] = cd_ptr;
+        cap->n_owned_bufs = 2;
+
+        ca->length = c->child_len;
+        ca->null_count = c->child_nulls;
+        ca->offset = 0;
+        ca->n_buffers = 2;
+        ca->buffers = cap->buffers;
+        ca->release = release_owned_array;
+        ca->private_data = cap;
+
+        sp->n_children = 1;
+        sp->children = (struct ArrowSchema **) calloc(1, sizeof(struct ArrowSchema *));
+        sp->children[0] = cs;
+
+        ap->n_children = 1;
+        ap->children = (struct ArrowArray **) calloc(1, sizeof(struct ArrowArray *));
+        ap->children[0] = ca;
+    }
+    else
+    {
+        void *dat_ptr = c->data.data ? c->data.data : calloc(1, 16);
+        c->data.data = NULL;
+
+        ap->n_buffers = 2;
+        ap->buffers = (const void **) calloc(2, sizeof(void *));
+        ap->buffers[0] = valid_ptr;
+        ap->buffers[1] = dat_ptr;
+        ap->owned_bufs = (void **) calloc(2, sizeof(void *));
+        ap->owned_bufs[0] = valid_ptr;
+        ap->owned_bufs[1] = dat_ptr;
+        ap->n_owned_bufs = 2;
+    }
+
+    out_s->format = sp->format;
+    out_s->name = sp->name;
+    out_s->flags = ARROW_FLAG_NULLABLE;
+    out_s->n_children = sp->n_children;
+    out_s->children = sp->children;
+    out_s->release = release_owned_schema;
+    out_s->private_data = sp;
+
+    out_a->length = n_rows;
+    out_a->null_count = c->null_count;
+    out_a->offset = 0;
+    out_a->n_buffers = ap->n_buffers;
+    out_a->buffers = ap->buffers;
+    out_a->n_children = ap->n_children;
+    out_a->children = ap->children;
+    out_a->release = release_owned_array;
+    out_a->private_data = ap;
+    return true;
+}
+
+bool
+pg_warp_arrow_scan_relation(
+    Relation            rel,
+    struct ArrowSchema *out_schema,
+    struct ArrowArray  *out_array,
+    int64              *out_rows,
+    char               *err_buf,
+    size_t              err_sz)
+{
+    TupleDesc      tupdesc = RelationGetDescr(rel);
+    int            natts = tupdesc->natts;
+    int            n_live = 0;
+    int           *att_map = NULL;
+    ColBuilder    *cols = NULL;
+    TableScanDesc  scan = NULL;
+    TupleTableSlot *slot = NULL;
+    int64_t        n_rows = 0;
+
+    memset(out_schema, 0, sizeof(*out_schema));
+    memset(out_array, 0, sizeof(*out_array));
+
+    att_map = (int *) malloc((size_t) (natts > 0 ? natts : 1) * sizeof(int));
+    cols = (ColBuilder *) calloc((size_t) (natts > 0 ? natts : 1), sizeof(ColBuilder));
+    if (!att_map || !cols)
+    {
+        free(att_map);
+        free(cols);
+        snprintf(err_buf, err_sz, "out of memory initializing Arrow column builders");
+        return false;
+    }
+
+    for (int i = 0; i < natts; i++)
+    {
+        Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+        if (att->attisdropped)
+            continue;
+        if (!col_builder_init(&cols[n_live], att))
+        {
+            for (int k = 0; k < n_live; k++)
+                col_builder_free(&cols[k]);
+            free(att_map);
+            free(cols);
+            snprintf(err_buf, err_sz, "failed to initialize Arrow column builder");
+            return false;
+        }
+        att_map[n_live++] = i;
+    }
+
+    /* Scan under ActiveSnapshot so MVCC visibility is exact */
+    slot = table_slot_create(rel, NULL);
+    scan = table_beginscan(rel, GetActiveSnapshot(), 0, NULL);
+
+    while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+    {
+        CHECK_FOR_INTERRUPTS();
+        slot_getallattrs(slot);
+        for (int c = 0; c < n_live; c++)
+        {
+            int ai = att_map[c];
+            if (!col_builder_append(&cols[c], n_rows, slot->tts_values[ai], slot->tts_isnull[ai]))
+            {
+                table_endscan(scan);
+                ExecDropSingleTupleTableSlot(slot);
+                for (int k = 0; k < n_live; k++)
+                    col_builder_free(&cols[k]);
+                free(att_map);
+                free(cols);
+                snprintf(err_buf, err_sz, "out of memory appending Arrow row");
+                return false;
+            }
+        }
+        n_rows++;
+    }
+
+    table_endscan(scan);
+    ExecDropSingleTupleTableSlot(slot);
+    free(att_map);
+
+    /* Assemble root "+s" Arrow struct */
+    OwnedSchemaPriv *rsp = (OwnedSchemaPriv *) calloc(1, sizeof(OwnedSchemaPriv));
+    OwnedArrayPriv  *rap = (OwnedArrayPriv *) calloc(1, sizeof(OwnedArrayPriv));
+    rsp->format = strdup("+s");
+    rsp->name = strdup("");
+    rsp->n_children = n_live;
+    rsp->children = (struct ArrowSchema **) calloc((size_t) (n_live > 0 ? n_live : 1),
+                                                   sizeof(struct ArrowSchema *));
+
+    rap->n_buffers = 1;
+    rap->buffers = (const void **) calloc(1, sizeof(void *));
+    rap->buffers[0] = NULL;
+    rap->n_children = n_live;
+    rap->children = (struct ArrowArray **) calloc((size_t) (n_live > 0 ? n_live : 1),
+                                                  sizeof(struct ArrowArray *));
+
+    for (int c = 0; c < n_live; c++)
+    {
+        rsp->children[c] = (struct ArrowSchema *) calloc(1, sizeof(struct ArrowSchema));
+        rap->children[c] = (struct ArrowArray *) calloc(1, sizeof(struct ArrowArray));
+        col_builder_finalize(&cols[c], n_rows, rsp->children[c], rap->children[c]);
+        col_builder_free(&cols[c]);
+    }
+    free(cols);
+
+    out_schema->format = rsp->format;
+    out_schema->name = rsp->name;
+    out_schema->n_children = n_live;
+    out_schema->children = n_live > 0 ? rsp->children : NULL;
+    out_schema->release = release_owned_schema;
+    out_schema->private_data = rsp;
+
+    out_array->length = n_rows;
+    out_array->null_count = 0;
+    out_array->offset = 0;
+    out_array->n_buffers = 1;
+    out_array->buffers = rap->buffers;
+    out_array->n_children = n_live;
+    out_array->children = n_live > 0 ? rap->children : NULL;
+    out_array->release = release_owned_array;
+    out_array->private_data = rap;
+
+    if (out_rows)
+        *out_rows = (int64) n_rows;
+    return true;
+}
+
+/* -------------------------------------------------------------------------
+ * Arrow -> PostgreSQL TupleTableSlot conversion
+ * ------------------------------------------------------------------------- */
+static bool
+arrow_is_null(const struct ArrowArray *a, int64_t idx)
+{
+    if (!a || a->n_buffers < 1 || !a->buffers || !a->buffers[0] || a->null_count == 0)
+        return false;
+    int64_t        bi = a->offset + idx;
+    const uint8_t *bm = (const uint8_t *) a->buffers[0];
+    return ((bm[bi >> 3] >> (bi & 7)) & 1U) == 0;
+}
+
+static bool
+arrow_parse_decimal_scale(const char *fmt, int *scale_out)
+{
+    if (!fmt || fmt[0] != 'd' || fmt[1] != ':')
+        return false;
+    const char *comma = strchr(fmt + 2, ',');
+    if (!comma)
+        return false;
+    *scale_out = atoi(comma + 1);
+    return true;
+}
+
+static bool
+arrow_extract_numeric(
+    const struct ArrowSchema *cs,
+    const struct ArrowArray  *ca,
+    int64_t                   idx,
+    int64_t                  *out_i64,
+    double                   *out_f64,
+    bool                     *is_int)
+{
+    int64_t     pos = ca->offset + idx;
+    const char *fmt = cs->format;
+
+    if (strcmp(fmt, "b") == 0)
+    {
+        const uint8_t *bm = (const uint8_t *) ca->buffers[1];
+        int64_t        v = ((bm[pos >> 3] >> (pos & 7)) & 1U) ? 1 : 0;
+        *out_i64 = v;
+        *out_f64 = (double) v;
+        *is_int = true;
+        return true;
+    }
+    if (strcmp(fmt, "s") == 0)
+    {
+        int64_t v = ((const int16_t *) ca->buffers[1])[pos];
+        *out_i64 = v;
+        *out_f64 = (double) v;
+        *is_int = true;
+        return true;
+    }
+    if (strcmp(fmt, "i") == 0)
+    {
+        int64_t v = ((const int32_t *) ca->buffers[1])[pos];
+        *out_i64 = v;
+        *out_f64 = (double) v;
+        *is_int = true;
+        return true;
+    }
+    if (strcmp(fmt, "l") == 0)
+    {
+        int64_t v = ((const int64_t *) ca->buffers[1])[pos];
+        *out_i64 = v;
+        *out_f64 = (double) v;
+        *is_int = true;
+        return true;
+    }
+    if (strcmp(fmt, "f") == 0)
+    {
+        double v = (double) ((const float *) ca->buffers[1])[pos];
+        *out_f64 = v;
+        *out_i64 = (int64_t) v;
+        *is_int = false;
+        return true;
+    }
+    if (strcmp(fmt, "g") == 0)
+    {
+        double v = ((const double *) ca->buffers[1])[pos];
+        *out_f64 = v;
+        *out_i64 = (int64_t) v;
+        *is_int = false;
+        return true;
+    }
+    if (fmt[0] == 'd' && fmt[1] == ':')
+    {
+        int      scale = 0;
+        __int128 raw;
+        arrow_parse_decimal_scale(fmt, &scale);
+        memcpy(&raw, (const uint8_t *) ca->buffers[1] + (size_t) pos * 16, 16);
+        double denom = pow(10.0, (double) scale);
+        *out_f64 = (double) raw / denom;
+        *out_i64 = (scale == 0) ? (int64_t) raw : (int64_t) (*out_f64);
+        *is_int = (scale == 0);
+        return true;
+    }
+    return false;
+}
+
+static bool
+arrow_extract_string(
+    const struct ArrowSchema *cs,
+    const struct ArrowArray  *ca,
+    int64_t                   idx,
+    const char              **ptr_out,
+    size_t                   *len_out)
+{
+    int64_t     pos = ca->offset + idx;
+    const char *fmt = cs->format;
+
+    if (strcmp(fmt, "u") == 0 || strcmp(fmt, "z") == 0)
+    {
+        const int32_t *offs = (const int32_t *) ca->buffers[1];
+        const char    *bytes = (const char *) ca->buffers[2];
+        *ptr_out = bytes + offs[pos];
+        *len_out = (size_t) (offs[pos + 1] - offs[pos]);
+        return true;
+    }
+    if (strcmp(fmt, "U") == 0 || strcmp(fmt, "Z") == 0)
+    {
+        const int64_t *offs = (const int64_t *) ca->buffers[1];
+        const char    *bytes = (const char *) ca->buffers[2];
+        *ptr_out = bytes + offs[pos];
+        *len_out = (size_t) (offs[pos + 1] - offs[pos]);
+        return true;
+    }
+    return false;
+}
+
+static Datum
+arrow_cell_to_pg_datum(
+    const struct ArrowSchema *cs,
+    const struct ArrowArray  *ca,
+    int64_t                   idx,
+    Oid                       target_typid,
+    int32                     target_typmod)
+{
+    int64_t     pos = ca->offset + idx;
+    const char *fmt = cs->format;
+
+    /* Fast exact matches */
+    if (target_typid == BOOLOID)
+    {
+        int64_t iv; double fv; bool ii;
+        if (arrow_extract_numeric(cs, ca, idx, &iv, &fv, &ii))
+            return BoolGetDatum(ii ? (iv != 0) : (fv != 0.0));
+    }
+    if (target_typid == INT2OID)
+    {
+        int64_t iv; double fv; bool ii;
+        if (arrow_extract_numeric(cs, ca, idx, &iv, &fv, &ii))
+            return Int16GetDatum((int16) (ii ? iv : (int64_t) llround(fv)));
+    }
+    if (target_typid == INT4OID)
+    {
+        int64_t iv; double fv; bool ii;
+        if (arrow_extract_numeric(cs, ca, idx, &iv, &fv, &ii))
+            return Int32GetDatum((int32) (ii ? iv : (int64_t) llround(fv)));
+    }
+    if (target_typid == INT8OID)
+    {
+        int64_t iv; double fv; bool ii;
+        if (arrow_extract_numeric(cs, ca, idx, &iv, &fv, &ii))
+            return Int64GetDatum(ii ? iv : (int64_t) llround(fv));
+    }
+    if (target_typid == FLOAT4OID)
+    {
+        int64_t iv; double fv; bool ii;
+        if (arrow_extract_numeric(cs, ca, idx, &iv, &fv, &ii))
+            return Float4GetDatum((float) fv);
+    }
+    if (target_typid == FLOAT8OID)
+    {
+        int64_t iv; double fv; bool ii;
+        if (arrow_extract_numeric(cs, ca, idx, &iv, &fv, &ii))
+            return Float8GetDatum(fv);
+    }
+    if (target_typid == DATEOID && strcmp(fmt, "tdD") == 0)
+    {
+        int32_t d = ((const int32_t *) ca->buffers[1])[pos];
+        return DateADTGetDatum((DateADT) (d - PG_WARP_EPOCH_DAYS_OFFSET));
+    }
+    if ((target_typid == TIMESTAMPOID || target_typid == TIMESTAMPTZOID) &&
+        strncmp(fmt, "tsu:", 4) == 0)
+    {
+        int64_t ts = ((const int64_t *) ca->buffers[1])[pos];
+        return TimestampGetDatum((Timestamp) (ts - PG_WARP_EPOCH_USECS_OFFSET));
+    }
+    if (target_typid == NUMERICOID)
+    {
+        if (fmt[0] == 'd' && fmt[1] == ':')
+        {
+            int      scale = 0;
+            __int128 raw;
+            char     nbuf[96];
+            arrow_parse_decimal_scale(fmt, &scale);
+            memcpy(&raw, (const uint8_t *) ca->buffers[1] + (size_t) pos * 16, 16);
+            format_i128_decimal(raw, scale, nbuf, sizeof(nbuf));
+            return DirectFunctionCall3(numeric_in, CStringGetDatum(nbuf),
+                                       ObjectIdGetDatum(InvalidOid),
+                                       Int32GetDatum(target_typmod));
+        }
+        int64_t iv; double fv; bool ii;
+        if (arrow_extract_numeric(cs, ca, idx, &iv, &fv, &ii))
+        {
+            if (target_typmod != -1)
+            {
+                char nbuf[64];
+                if (ii)
+                    snprintf(nbuf, sizeof(nbuf), "%lld", (long long) iv);
+                else
+                    snprintf(nbuf, sizeof(nbuf), "%.17g", fv);
+                return DirectFunctionCall3(numeric_in, CStringGetDatum(nbuf),
+                                           ObjectIdGetDatum(InvalidOid),
+                                           Int32GetDatum(target_typmod));
+            }
+            if (ii)
+                return DirectFunctionCall1(int8_numeric, Int64GetDatum(iv));
+            return DirectFunctionCall1(float8_numeric, Float8GetDatum(fv));
+        }
+    }
+    if (target_typid == TEXTOID || target_typid == VARCHAROID || target_typid == BPCHAROID)
+    {
+        const char *sptr;
+        size_t      slen;
+        if (arrow_extract_string(cs, ca, idx, &sptr, &slen))
+            return PointerGetDatum(cstring_to_text_with_len(sptr, (int) slen));
+    }
+    if ((target_typid == FLOAT4ARRAYOID || target_typid == FLOAT8ARRAYOID) &&
+        strcmp(fmt, "+l") == 0 && cs->n_children == 1 && ca->n_children == 1)
+    {
+        const int32_t            *offs = (const int32_t *) ca->buffers[1];
+        int32_t                   lo = offs[pos];
+        int32_t                   hi = offs[pos + 1];
+        int                       nelems = hi - lo;
+        const struct ArrowSchema *ecs = cs->children[0];
+        const struct ArrowArray  *eca = ca->children[0];
+        bool                      is_f4 = (target_typid == FLOAT4ARRAYOID);
+        Oid                       etyp = is_f4 ? FLOAT4OID : FLOAT8OID;
+        int                       elen = is_f4 ? 4 : 8;
+        char                      ealn = is_f4 ? TYPALIGN_INT : TYPALIGN_DOUBLE;
+        Datum                    *vals = (Datum *) palloc((size_t) (nelems > 0 ? nelems : 1) * sizeof(Datum));
+        bool                     *nulls = (bool *) palloc((size_t) (nelems > 0 ? nelems : 1) * sizeof(bool));
+        int                       dims[1] = {nelems};
+        int                       lbs[1] = {1};
+
+        for (int k = 0; k < nelems; k++)
+        {
+            if (arrow_is_null(eca, lo + k))
+            {
+                vals[k] = (Datum) 0;
+                nulls[k] = true;
+            }
+            else
+            {
+                int64_t iv; double fv; bool ii;
+                arrow_extract_numeric(ecs, eca, lo + k, &iv, &fv, &ii);
+                vals[k] = is_f4 ? Float4GetDatum((float) fv) : Float8GetDatum(fv);
+                nulls[k] = false;
+            }
+        }
+        ArrayType *arr = construct_md_array(vals, nulls, 1, dims, lbs, etyp, elen, true, ealn);
+        pfree(vals);
+        pfree(nulls);
+        return PointerGetDatum(arr);
+    }
+
+    /* Generic text-representation fallback via PostgreSQL type input function */
+    char        tbuf[128];
+    const char *cstr = NULL;
+    char       *heap_cstr = NULL;
+    const char *sptr;
+    size_t      slen;
+
+    if (arrow_extract_string(cs, ca, idx, &sptr, &slen))
+    {
+        heap_cstr = (char *) palloc(slen + 1);
+        memcpy(heap_cstr, sptr, slen);
+        heap_cstr[slen] = '\0';
+        cstr = heap_cstr;
+    }
+    else if (fmt[0] == 'd' && fmt[1] == ':')
+    {
+        int      scale = 0;
+        __int128 raw;
+        arrow_parse_decimal_scale(fmt, &scale);
+        memcpy(&raw, (const uint8_t *) ca->buffers[1] + (size_t) pos * 16, 16);
+        format_i128_decimal(raw, scale, tbuf, sizeof(tbuf));
+        cstr = tbuf;
+    }
+    else if (strcmp(fmt, "tdD") == 0)
+    {
+        int32_t d = ((const int32_t *) ca->buffers[1])[pos] - PG_WARP_EPOCH_DAYS_OFFSET;
+        heap_cstr = DatumGetCString(DirectFunctionCall1(date_out, DateADTGetDatum((DateADT) d)));
+        cstr = heap_cstr;
+    }
+    else if (strncmp(fmt, "tsu:", 4) == 0)
+    {
+        int64_t ts = ((const int64_t *) ca->buffers[1])[pos] - PG_WARP_EPOCH_USECS_OFFSET;
+        heap_cstr = DatumGetCString(DirectFunctionCall1(timestamp_out, TimestampGetDatum((Timestamp) ts)));
+        cstr = heap_cstr;
+    }
+    else
+    {
+        int64_t iv; double fv; bool ii;
+        if (arrow_extract_numeric(cs, ca, idx, &iv, &fv, &ii))
+        {
+            if (ii)
+                snprintf(tbuf, sizeof(tbuf), "%lld", (long long) iv);
+            else
+                snprintf(tbuf, sizeof(tbuf), "%.17g", fv);
+            cstr = tbuf;
+        }
+        else
+        {
+            cstr = "";
+        }
+    }
+
+    Oid   in_oid, ioparam;
+    Datum res;
+    getTypeInputInfo(target_typid, &in_oid, &ioparam);
+    res = OidInputFunctionCall(in_oid, (char *) cstr, ioparam, target_typmod);
+    if (heap_cstr)
+        pfree(heap_cstr);
+    return res;
+}
+
+void
+pg_warp_arrow_fill_slot(
+    const struct ArrowSchema *schema,
+    const struct ArrowArray  *array,
+    int64                     row_idx,
+    TupleDesc                 tupdesc,
+    TupleTableSlot           *slot)
+{
+    int natts = tupdesc->natts;
+    ExecClearTuple(slot);
+
+    for (int i = 0; i < natts; i++)
+    {
+        Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+        if (att->attisdropped || i >= (int) schema->n_children || i >= (int) array->n_children)
+        {
+            slot->tts_values[i] = (Datum) 0;
+            slot->tts_isnull[i] = true;
+            continue;
+        }
+
+        const struct ArrowSchema *cs = schema->children[i];
+        const struct ArrowArray  *ca = array->children[i];
+
+        if (arrow_is_null(ca, (int64_t) row_idx))
+        {
+            slot->tts_values[i] = (Datum) 0;
+            slot->tts_isnull[i] = true;
+        }
+        else
+        {
+            slot->tts_values[i] = arrow_cell_to_pg_datum(
+                cs, ca, (int64_t) row_idx, att->atttypid, att->atttypmod);
+            slot->tts_isnull[i] = false;
+        }
+    }
+
+    ExecStoreVirtualTuple(slot);
+}
+
+/* -------------------------------------------------------------------------
+ * Arrow -> JSON serialization for warpdb_query_json()
+ * ------------------------------------------------------------------------- */
+static void
+append_json_escaped(StringInfo buf, const char *s, size_t len)
+{
+    appendStringInfoChar(buf, '"');
+    for (size_t i = 0; i < len; i++)
+    {
+        unsigned char c = (unsigned char) s[i];
+        switch (c)
+        {
+            case '"':  appendStringInfoString(buf, "\\\""); break;
+            case '\\': appendStringInfoString(buf, "\\\\"); break;
+            case '\b': appendStringInfoString(buf, "\\b"); break;
+            case '\f': appendStringInfoString(buf, "\\f"); break;
+            case '\n': appendStringInfoString(buf, "\\n"); break;
+            case '\r': appendStringInfoString(buf, "\\r"); break;
+            case '\t': appendStringInfoString(buf, "\\t"); break;
+            default:
+                if (c < 0x20)
+                    appendStringInfo(buf, "\\u%04x", (unsigned int) c);
+                else
+                    appendStringInfoChar(buf, (char) c);
+                break;
+        }
+    }
+    appendStringInfoChar(buf, '"');
+}
+
+static void
+append_arrow_cell_json(StringInfo buf, const struct ArrowSchema *cs, const struct ArrowArray *ca, int64_t idx)
+{
+    if (arrow_is_null(ca, idx))
+    {
+        appendStringInfoString(buf, "null");
+        return;
+    }
+
+    int64_t     pos = ca->offset + idx;
+    const char *fmt = cs->format;
+
+    if (strcmp(fmt, "b") == 0)
+    {
+        const uint8_t *bm = (const uint8_t *) ca->buffers[1];
+        bool           v = ((bm[pos >> 3] >> (pos & 7)) & 1U) != 0;
+        appendStringInfoString(buf, v ? "true" : "false");
+        return;
+    }
+    if (strcmp(fmt, "i") == 0)
+    {
+        appendStringInfo(buf, "%d", (int) ((const int32_t *) ca->buffers[1])[pos]);
+        return;
+    }
+    if (strcmp(fmt, "l") == 0)
+    {
+        appendStringInfo(buf, "%lld", (long long) ((const int64_t *) ca->buffers[1])[pos]);
+        return;
+    }
+    if (strcmp(fmt, "f") == 0 || strcmp(fmt, "g") == 0)
+    {
+        double v = (fmt[0] == 'f') ? (double) ((const float *) ca->buffers[1])[pos]
+                                   : ((const double *) ca->buffers[1])[pos];
+        if (!isfinite(v))
+            appendStringInfoString(buf, "null");
+        else
+            appendStringInfo(buf, "%.15g", v);
+        return;
+    }
+    if (fmt[0] == 'd' && fmt[1] == ':')
+    {
+        int      scale = 0;
+        __int128 raw;
+        char     nbuf[96];
+        arrow_parse_decimal_scale(fmt, &scale);
+        memcpy(&raw, (const uint8_t *) ca->buffers[1] + (size_t) pos * 16, 16);
+        format_i128_decimal(raw, scale, nbuf, sizeof(nbuf));
+        appendStringInfoString(buf, nbuf);
+        return;
+    }
+    if (strcmp(fmt, "tdD") == 0)
+    {
+        int32_t d = ((const int32_t *) ca->buffers[1])[pos] - PG_WARP_EPOCH_DAYS_OFFSET;
+        char   *s = DatumGetCString(DirectFunctionCall1(date_out, DateADTGetDatum((DateADT) d)));
+        append_json_escaped(buf, s, strlen(s));
+        pfree(s);
+        return;
+    }
+    if (strncmp(fmt, "tsu:", 4) == 0)
+    {
+        int64_t ts = ((const int64_t *) ca->buffers[1])[pos] - PG_WARP_EPOCH_USECS_OFFSET;
+        char   *s = DatumGetCString(DirectFunctionCall1(timestamp_out, TimestampGetDatum((Timestamp) ts)));
+        append_json_escaped(buf, s, strlen(s));
+        pfree(s);
+        return;
+    }
+    const char *sptr;
+    size_t      slen;
+    if (arrow_extract_string(cs, ca, idx, &sptr, &slen))
+    {
+        append_json_escaped(buf, sptr, slen);
+        return;
+    }
+    if (strcmp(fmt, "+l") == 0 && cs->n_children == 1 && ca->n_children == 1)
+    {
+        const int32_t *offs = (const int32_t *) ca->buffers[1];
+        int32_t        lo = offs[pos];
+        int32_t        hi = offs[pos + 1];
+        appendStringInfoChar(buf, '[');
+        for (int32_t k = lo; k < hi; k++)
+        {
+            if (k > lo)
+                appendStringInfoChar(buf, ',');
+            append_arrow_cell_json(buf, cs->children[0], ca->children[0], k);
+        }
+        appendStringInfoChar(buf, ']');
+        return;
+    }
+    appendStringInfoString(buf, "null");
+}
+
+char *
+pg_warp_arrow_to_json(
+    const struct ArrowSchema *schema,
+    const struct ArrowArray  *array,
+    const char               *stats_json)
+{
+    StringInfoData buf;
+    initStringInfo(&buf);
+
+    appendStringInfo(&buf, "{\"row_count\":%lld,\"columns\":[", (long long) array->length);
+    for (int64_t c = 0; c < schema->n_children; c++)
+    {
+        if (c > 0)
+            appendStringInfoChar(&buf, ',');
+        const char *nm = (schema->children[c]->name && schema->children[c]->name[0])
+                             ? schema->children[c]->name
+                             : "col";
+        append_json_escaped(&buf, nm, strlen(nm));
+    }
+    appendStringInfoString(&buf, "],\"rows\":[");
+
+    for (int64_t r = 0; r < array->length; r++)
+    {
+        if (r > 0)
+            appendStringInfoChar(&buf, ',');
+        appendStringInfoChar(&buf, '{');
+        for (int64_t c = 0; c < schema->n_children; c++)
+        {
+            if (c > 0)
+                appendStringInfoChar(&buf, ',');
+            const char *nm = (schema->children[c]->name && schema->children[c]->name[0])
+                                 ? schema->children[c]->name
+                                 : "col";
+            append_json_escaped(&buf, nm, strlen(nm));
+            appendStringInfoChar(&buf, ':');
+            append_arrow_cell_json(&buf, schema->children[c], array->children[c], r);
+        }
+        appendStringInfoChar(&buf, '}');
+    }
+
+    appendStringInfo(&buf, "],\"stats\":%s}",
+                     (stats_json && stats_json[0]) ? stats_json : "{}");
+    return buf.data;
+}

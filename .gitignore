@@ -1,0 +1,11 @@
+build/
+*.o
+*.so
+*.dylib
+*.bc
+__pycache__/
+.pytest_cache/
+.DS_Store
+data/
+/tmp/
+*.tmp
