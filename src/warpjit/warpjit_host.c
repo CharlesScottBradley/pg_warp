@@ -289,8 +289,15 @@ warpjit_exec_rowcompare_final(ExprState *state, ExprEvalStep *op)
     (void) state;
 }
 
+static void *
+warpjit_palloc(size_t sz)
+{
+    return palloc(sz);
+}
+
 /* Closed-world host symbol table exposed to JIT modules */
 static const WarpccHostSym kWarpjitHostSyms[] = {
+    {"warpjit_palloc", (void *) (uintptr_t) warpjit_palloc},
     {"warpjit_err_int2_overflow", (void *) (uintptr_t) warpjit_err_int2_overflow},
     {"warpjit_err_int4_overflow", (void *) (uintptr_t) warpjit_err_int4_overflow},
     {"warpjit_err_int8_overflow", (void *) (uintptr_t) warpjit_err_int8_overflow},
@@ -355,7 +362,7 @@ warpjit_host_symbols(size_t *out_count)
 }
 
 /* -------------------------------------------------------------------------
- * Zero-header C++23 runtime preamble with exact host offsetof() constants
+ * Zero-header C23 runtime preamble with exact host offsetof() constants
  * ------------------------------------------------------------------------- */
 void
 warpjit_emit_runtime_preamble(WarpJitBuf *b)
@@ -375,7 +382,7 @@ warpjit_emit_runtime_preamble(WarpJitBuf *b)
         "typedef void (*EvalSub)(void*, void*, void*);\n"
         "typedef u8 (*EvalBoolSub)(void*, void*, void*);\n"
         "\n"
-        "extern \"C\" {\n"
+        "void* warpjit_palloc(usize);\n"
         "void warpjit_err_int2_overflow(void);\n"
         "void warpjit_err_int4_overflow(void);\n"
         "void warpjit_err_int8_overflow(void);\n"
@@ -427,7 +434,6 @@ warpjit_emit_runtime_preamble(WarpJitBuf *b)
         "u8 ExecEvalPreOrderedDistinctMulti(void*, void*);\n"
         "void ExecEvalAggOrderedTransDatum(void*, void*, void*);\n"
         "void ExecEvalAggOrderedTransTuple(void*, void*, void*);\n"
-        "}\n"
         "\n"
         "static inline float d2f4(Datum d) {\n"
         "  u32 u = (u32)d; float f; __builtin_memcpy(&f, &u, 4); return f;\n"
@@ -467,6 +473,104 @@ warpjit_emit_runtime_preamble(WarpJitBuf *b)
         "  if (al != bl) { *out = 0; return 1; }\n"
         "  *out = (al == 0 || __builtin_memcmp(ad, bd, (usize)al) == 0) ? 1 : 0;\n"
         "  return 1;\n"
+        "}\n"
+        "static inline int wj_num_unpack(Datum d, const u8** body_out, u32* len_out) {\n"
+        "  const u8* p = (const u8*)d;\n"
+        "  u8 h = p[0];\n"
+        "  if ((h & 1u) != 0u) {\n"
+        "    if (h == 1u) [[unlikely]] return 0;\n"
+        "    u32 l = (u32)(h >> 1);\n"
+        "    if (l < 3u) [[unlikely]] return 0;\n"
+        "    *len_out = l - 1u; *body_out = p + 1; return 1;\n"
+        "  }\n"
+        "  if ((h & 3u) == 0u) {\n"
+        "    u32 w; __builtin_memcpy(&w, p, 4);\n"
+        "    u32 l = (w >> 2);\n"
+        "    if (l < 6u) [[unlikely]] return 0;\n"
+        "    *len_out = l - 4u; *body_out = p + 4; return 1;\n"
+        "  }\n"
+        "  return 0;\n"
+        "}\n"
+        "static inline int wj_num_short_cmp_fast(Datum da, Datum db, i32* out) {\n"
+        "  const u8 *ba, *bb; u32 la, lb;\n"
+        "  if (!wj_num_unpack(da, &ba, &la) || !wj_num_unpack(db, &bb, &lb)) [[unlikely]] return 0;\n"
+        "  u16 ha, hb;\n"
+        "  __builtin_memcpy(&ha, ba, 2); __builtin_memcpy(&hb, bb, 2);\n"
+        "  if ((ha & 0xC000u) != 0x8000u || (hb & 0xC000u) != 0x8000u) [[unlikely]] return 0;\n"
+        "  if (((la - 2u) & 1u) != 0u || ((lb - 2u) & 1u) != 0u) [[unlikely]] return 0;\n"
+        "  u32 na = (la - 2u) >> 1, nb = (lb - 2u) >> 1;\n"
+        "  u32 sa = (ha & 0x2000u) != 0u, sb = (hb & 0x2000u) != 0u;\n"
+        "  if (na == 0u && nb == 0u) { *out = 0; return 1; }\n"
+        "  if (na == 0u) {\n"
+        "    u16 db0; __builtin_memcpy(&db0, bb + 2, 2);\n"
+        "    if (db0 == 0u) [[unlikely]] return 0;\n"
+        "    *out = sb ? 1 : -1; return 1;\n"
+        "  }\n"
+        "  if (nb == 0u) {\n"
+        "    u16 da0; __builtin_memcpy(&da0, ba + 2, 2);\n"
+        "    if (da0 == 0u) [[unlikely]] return 0;\n"
+        "    *out = sa ? -1 : 1; return 1;\n"
+        "  }\n"
+        "  u16 da0, db0, dal, dbl;\n"
+        "  __builtin_memcpy(&da0, ba + 2, 2); __builtin_memcpy(&db0, bb + 2, 2);\n"
+        "  __builtin_memcpy(&dal, ba + 2 + (usize)(na - 1u) * 2u, 2);\n"
+        "  __builtin_memcpy(&dbl, bb + 2 + (usize)(nb - 1u) * 2u, 2);\n"
+        "  if (da0 == 0u || db0 == 0u || dal == 0u || dbl == 0u) [[unlikely]] return 0;\n"
+        "  if (sa != sb) { *out = sa ? -1 : 1; return 1; }\n"
+        "  u32 wau = (u32)(ha & 0x007Fu), wbu = (u32)(hb & 0x007Fu);\n"
+        "  i32 wa = (wau & 0x0040u) ? (i32)(wau | ~0x007Fu) : (i32)wau;\n"
+        "  i32 wb = (wbu & 0x0040u) ? (i32)(wbu | ~0x007Fu) : (i32)wbu;\n"
+        "  if (wa != wb) { i32 c = (wa < wb) ? -1 : 1; *out = sa ? -c : c; return 1; }\n"
+        "  u32 m = (na < nb) ? na : nb;\n"
+        "  for (u32 k = 0; k < m; ++k) {\n"
+        "    u16 va, vb;\n"
+        "    __builtin_memcpy(&va, ba + 2 + (usize)k * 2u, 2);\n"
+        "    __builtin_memcpy(&vb, bb + 2 + (usize)k * 2u, 2);\n"
+        "    if (va != vb) { i32 c = (va < vb) ? -1 : 1; *out = sa ? -c : c; return 1; }\n"
+        "  }\n"
+        "  if (na != nb) { i32 c = (na < nb) ? -1 : 1; *out = sa ? -c : c; return 1; }\n"
+        "  *out = 0; return 1;\n"
+        "}\n"
+        "static inline int wj_num_short_add_fast(Datum da, Datum db, Datum* out) {\n"
+        "  const u8 *ba, *bb; u32 la, lb;\n"
+        "  if (!wj_num_unpack(da, &ba, &la) || !wj_num_unpack(db, &bb, &lb)) [[unlikely]] return 0;\n"
+        "  u16 ha, hb;\n"
+        "  __builtin_memcpy(&ha, ba, 2); __builtin_memcpy(&hb, bb, 2);\n"
+        "  if ((ha & 0xC000u) != 0x8000u || (hb & 0xC000u) != 0x8000u) [[unlikely]] return 0;\n"
+        "  if ((ha & 0x207Fu) != (hb & 0x207Fu)) return 0;\n"
+        "  if (la != lb || (la != 4u && la != 6u)) return 0;\n"
+        "  u32 dsa = (ha >> 7) & 0x3Fu, dsb = (hb >> 7) & 0x3Fu;\n"
+        "  u32 dso = (dsa > dsb) ? dsa : dsb;\n"
+        "  u16 hr = (u16)((ha & 0xA07Fu) | (u16)(dso << 7));\n"
+        "  if (la == 4u) {\n"
+        "    u16 a0, b0; __builtin_memcpy(&a0, ba + 2, 2); __builtin_memcpy(&b0, bb + 2, 2);\n"
+        "    if (a0 == 0u || b0 == 0u) [[unlikely]] return 0;\n"
+        "    u32 s0 = (u32)a0 + (u32)b0;\n"
+        "    if (s0 >= 10000u) return 0;\n"
+        "    u8* r = (u8*)warpjit_palloc(8u);\n"
+        "    u32 vl = 8u << 2; u16 r0 = (u16)s0;\n"
+        "    __builtin_memcpy(r, &vl, 4);\n"
+        "    __builtin_memcpy(r + 4, &hr, 2);\n"
+        "    __builtin_memcpy(r + 6, &r0, 2);\n"
+        "    *out = (Datum)r; return 1;\n"
+        "  }\n"
+        "  u16 a0, a1, b0, b1;\n"
+        "  __builtin_memcpy(&a0, ba + 2, 2); __builtin_memcpy(&a1, ba + 4, 2);\n"
+        "  __builtin_memcpy(&b0, bb + 2, 2); __builtin_memcpy(&b1, bb + 4, 2);\n"
+        "  if (a0 == 0u || b0 == 0u || a1 == 0u || b1 == 0u) [[unlikely]] return 0;\n"
+        "  u32 s1 = (u32)a1 + (u32)b1;\n"
+        "  u32 c = (s1 >= 10000u) ? 1u : 0u;\n"
+        "  if (c) s1 -= 10000u;\n"
+        "  if (s1 == 0u) return 0;\n"
+        "  u32 s0 = (u32)a0 + (u32)b0 + c;\n"
+        "  if (s0 >= 10000u) return 0;\n"
+        "  u8* r = (u8*)warpjit_palloc(10u);\n"
+        "  u32 vl = 10u << 2; u16 r0 = (u16)s0, r1 = (u16)s1;\n"
+        "  __builtin_memcpy(r, &vl, 4);\n"
+        "  __builtin_memcpy(r + 4, &hr, 2);\n"
+        "  __builtin_memcpy(r + 6, &r0, 2);\n"
+        "  __builtin_memcpy(r + 8, &r1, 2);\n"
+        "  *out = (Datum)r; return 1;\n"
         "}\n"
         "\n");
 

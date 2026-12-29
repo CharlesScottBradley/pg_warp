@@ -367,7 +367,7 @@ def main():
         summary[sk] = entry
 
     doc = {
-        "benchmark": "pg_warp_v0_1_warpjit",
+        "benchmark": "pg_warp_v0_2_warpjit",
         "platform": platform.system().lower(),
         "arch": platform.machine(),
         "cpu": detect_cpu_label(),

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Generate matte-obsidian SVG and 2x retina PNG benchmark card for pg_warp v0.1.0
+Generate matte-obsidian SVG and 2x retina PNG benchmark card for pg_warp v0.2.0
 from the four locked JSON result artifacts in results/.
 
 Copyright (c) 2026 Charles Scott Bradley
@@ -115,10 +115,10 @@ def render_column(
 
 
 def build_svg(root: Path) -> str:
-    wj_mac = json.loads((root / "results/v0_1_warpjit_macos.json").read_text())["summary"]
-    wj_lin = json.loads((root / "results/v0_1_warpjit_linux_a64.json").read_text())["summary"]
-    tp_mac = json.loads((root / "results/v0_1_pg_warp_tpch_macos.json").read_text())
-    tp_lin = json.loads((root / "results/v0_1_pg_warp_tpch_linux_a64.json").read_text())
+    wj_mac = json.loads((root / "results/v0_2_warpjit_macos.json").read_text())["summary"]
+    wj_lin = json.loads((root / "results/v0_2_warpjit_linux_a64.json").read_text())["summary"]
+    tp_mac = json.loads((root / "results/v0_2_pg_warp_tpch_macos.json").read_text())
+    tp_lin = json.loads((root / "results/v0_2_pg_warp_tpch_linux_a64.json").read_text())
 
     l10 = wj_lin["10000"]["arith_filter_agg"]
     l100 = wj_lin["100000"]["arith_filter_agg"]
@@ -327,7 +327,7 @@ def build_svg(root: Path) -> str:
         f'FTLC-Powered Drop-In JIT Provider &amp; Columnar Accelerator for PostgreSQL 18</tspan>'
         f'</text>',
         f'<text x="1548" y="54" text-anchor="end" fill="{TEXT_MUTED}" '
-        f'font-family="{FONT_MONO}" font-size="13">v0.1.0 · MITNC-1.0 · zero hard deps</text>',
+        f'font-family="{FONT_MONO}" font-size="13">v0.2.0 · MITNC-1.0 · zero hard deps</text>',
         # Legend
         f'<rect x="52" y="88" width="11" height="11" rx="1.5" fill="{C_MINT}" />'
         f'<text x="72" y="98" fill="#CBD5E1" font-family="{FONT_MONO}" font-size="12.5">warpjit / pg_warp (warm)</text>',
@@ -379,7 +379,7 @@ def build_svg(root: Path) -> str:
             f'<line x1="52" y1="992" x2="1548" y2="992" stroke="{DIVIDER}" stroke-width="1" />',
             f'<text x="52" y="1024" font-family="{FONT_MONO}" font-size="12">'
             f'<tspan fill="#CBD5E1" font-weight="600">Longer bar = faster / better (1 / time).</tspan>'
-            f'<tspan dx="10" fill="{TEXT_MUTED}">Apple M5 Max PG 18.6 (18c) &amp; ARM64 Linux PG 18.7 (20c, LLVM 19). 245/245 + TPC-H parity verified.</tspan>'
+            f'<tspan dx="10" fill="{TEXT_MUTED}">Apple M5 Max PG 18.6 (18c) &amp; ARM64 Linux PG 18.7 (20c, LLVM 19). 256/256 + TPC-H parity verified.</tspan>'
             f'</text>',
             f'<text x="1548" y="1024" text-anchor="end" fill="{TEXT_MUTED}" '
             f'font-family="{FONT_MONO}" font-size="12">bench/run_warpjit_bench.py · bench/run_pg_warp_tpch_bench.py</text>',
@@ -393,8 +393,8 @@ def main() -> None:
     root = Path(__file__).resolve().parent.parent
     docs_dir = root / "docs"
     docs_dir.mkdir(parents=True, exist_ok=True)
-    svg_path = docs_dir / "pg_warp_v0_1_benchmarks.svg"
-    png_path = docs_dir / "pg_warp_v0_1_benchmarks.png"
+    svg_path = docs_dir / "pg_warp_v0_2_benchmarks.svg"
+    png_path = docs_dir / "pg_warp_v0_2_benchmarks.png"
 
     svg_path.write_text(build_svg(root), encoding="utf-8")
     subprocess.run(

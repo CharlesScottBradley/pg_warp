@@ -506,7 +506,7 @@ def main():
     geomean = round(statistics.geometric_mean(speedups), 1) if speedups else 0.0
 
     doc = {
-        "benchmark": "pg_warp_v0_1_tpch_sf1",
+        "benchmark": "pg_warp_v0_2_tpch_sf1",
         "platform": platform.system().lower(),
         "arch": platform.machine(),
         "cpu": detect_cpu_label(),

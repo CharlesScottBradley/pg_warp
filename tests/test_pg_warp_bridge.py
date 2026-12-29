@@ -382,6 +382,70 @@ def test_udf_security_gate(pg: EphemeralPG):
     print("  [PASS] C++23 UDF security gate (default off, non-superuser denied, checked policy blocks attacks, safe UDF runs)")
 
 
+def test_arrow_large_utf8_attnotnull_and_short_numeric_decimal(pg: EphemeralPG):
+    """Verify v0.2 Arrow large_utf8 ('U'), attnotnull fast path, reltuples pre-sizing, and short-NUMERIC DECIMAL128."""
+    pg.psql(
+        """
+        CREATE TABLE t_v02_arrow (
+            id       int4 NOT NULL,
+            k_big    int8 NOT NULL,
+            tag_nn   text NOT NULL,
+            tag_null text,
+            bp_nn    char(6) NOT NULL,
+            d_nn     date NOT NULL,
+            ts_nn    timestamp NOT NULL,
+            p2_nn    numeric(15, 2) NOT NULL,
+            p4_null  numeric(18, 4)
+        );
+        INSERT INTO t_v02_arrow VALUES
+          (1, 10000000001, '',                    NULL,          'AA    ', DATE '1970-01-01', TIMESTAMP '1970-01-01 00:00:00', 0.00,          0.0000),
+          (2, 10000000002, 'short',               'ok',          'BB12  ', DATE '1995-03-15', TIMESTAMP '2000-01-01 00:00:00', 12345.67,      -0.0001),
+          (3, 10000000003, repeat('x', 8192),     'café_utf8',   'CC9999', DATE '2026-12-29', TIMESTAMP '2026-12-29 12:34:56', -0.07,         99999999.9999),
+          (4, 10000000004, 'multi_byte_αβγ_🔥',  repeat('y', 5000), 'DD',  DATE '1998-09-02', TIMESTAMP '2025-06-15 08:09:10', 24.00,         NULL),
+          (5, 10000000005, 'tail_row',            '',            'EE',     DATE '2035-01-01', TIMESTAMP '1999-12-31 23:59:59', 9876543210.05, 123456.7890);
+        INSERT INTO t_v02_arrow
+        SELECT
+            g,
+            10000000000::int8 + g,
+            'row_' || g::text,
+            CASE WHEN g % 7 = 0 THEN NULL ELSE 'opt_' || g::text END,
+            ('C' || (g % 99)::text)::char(6),
+            DATE '1992-01-01' + (g % 2500),
+            TIMESTAMP '2020-01-01 00:00:00' + (g * interval '1 second'),
+            ((g % 50000) - 25000)::numeric(15, 2) / 100.0,
+            CASE WHEN g % 11 = 0 THEN NULL ELSE ((g % 10000) * 0.0007)::numeric(18, 4) END
+        FROM generate_series(6, 5000) g;
+        ANALYZE t_v02_arrow;
+        SELECT * FROM warp.warpdb_sync('t_v02_arrow'::regclass);
+        """
+    )
+
+    # Verify exact row-by-row parity on edge rows 1..5 through WarpDB Custom Scan
+    q_edges = (
+        "SELECT id, k_big, length(tag_nn), COALESCE(length(tag_null), -1), bp_nn::text, d_nn, ts_nn, p2_nn, p4_null "
+        "FROM t_v02_arrow WHERE id <= 5 ORDER BY id;"
+    )
+    r_pg = pg.query_rows("SET pg_warp.accelerate = off;\n" + q_edges)
+    r_wdb = pg.query_rows("SET pg_warp.accelerate = on;\n" + q_edges)
+    assert r_pg == r_wdb, f"v0.2 Arrow edge-row parity mismatch:\nPG:  {r_pg}\nWDB: {r_wdb}"
+
+    # Verify exact aggregate parity over all 5,000 rows (including DECIMAL128 sums + large_utf8 lengths)
+    q_agg = (
+        "SELECT count(*), sum(k_big), sum(length(tag_nn)), count(tag_null), "
+        "sum(p2_nn)::numeric(20,2), sum(p4_null)::numeric(20,4), min(d_nn), max(d_nn) "
+        "FROM t_v02_arrow;"
+    )
+    a_pg = pg.query_rows("SET pg_warp.accelerate = off;\n" + q_agg)
+    a_wdb = pg.query_rows("SET pg_warp.accelerate = on;\n" + q_agg)
+    assert a_pg == a_wdb, f"v0.2 Arrow aggregate parity mismatch:\nPG:  {a_pg}\nWDB: {a_wdb}"
+
+    # Verify status reports version 0.2.0
+    st = json.loads(pg.query_rows("SELECT warp.status();")[0])
+    assert st["version"] == "0.2.0", f"Expected version 0.2.0, got {st}"
+
+    print("  [PASS] v0.2 Arrow large_utf8 ('U'), attnotnull fast path, reltuples pre-sizing, short-NUMERIC DECIMAL128")
+
+
 def test_warpjit_independent_without_libwarpdb(root: Path):
     """Verify warpjit runs cleanly with ZERO libwarpdb available."""
     old_env = os.environ.get("WARPDB_LIB_PATH")
@@ -419,6 +483,7 @@ def main():
         pg.psql("CREATE EXTENSION pg_warp;")
         test_zygote_and_status(pg)
         test_arrow_types_and_epochs(pg)
+        test_arrow_large_utf8_attnotnull_and_short_numeric_decimal(pg)
         test_local_io_gate_and_external_csv_join(pg)
         test_customscan_parity_and_mvcc_freshness(pg)
         test_udf_security_gate(pg)

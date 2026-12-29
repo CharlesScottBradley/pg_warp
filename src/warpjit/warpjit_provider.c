@@ -339,6 +339,7 @@ warpjit_get_backend_ctx(bool need_compiler_worker)
     opts.allow_host_includes = 0;
     opts.compile_timeout_ms = 15000;
     opts.max_workers = need_compiler_worker ? 1 : 1;
+    opts.language = WARPCC_LANG_C23;
 
     size_t n_syms = 0;
     opts.host_syms = warpjit_host_symbols(&n_syms);

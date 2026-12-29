@@ -703,7 +703,7 @@ warpjit_expr_emit_function(
     }
 
     warpjit_buf_printf(b,
-        "extern \"C\" Datum %s(void* state, void* econtext, u8* isNull) {\n"
+        "Datum %s(void* state, void* econtext, u8* isNull) {\n"
         "  u8* es = (u8*)state;\n"
         "  u8* ec = (u8*)econtext;\n"
         "  u8* steps = RD(u8*, es, OFF_ES_STEPS);\n"

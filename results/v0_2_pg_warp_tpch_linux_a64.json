@@ -1,0 +1,142 @@
+{
+  "benchmark": "pg_warp_v0_2_tpch_sf1",
+  "platform": "linux",
+  "arch": "aarch64",
+  "cpu": "ARM64 Linux (20 cores)",
+  "postgres_version": "18.7 (Debian 18.7-1.pgdg13+5)",
+  "pg_parallel_workers": 8,
+  "trials": 5,
+  "sync_stats": {
+    "region": {
+      "rows": 5,
+      "sync_ms": 50.12
+    },
+    "nation": {
+      "rows": 25,
+      "sync_ms": 46.94
+    },
+    "supplier": {
+      "rows": 10000,
+      "sync_ms": 93.28
+    },
+    "part": {
+      "rows": 200000,
+      "sync_ms": 282.43
+    },
+    "customer": {
+      "rows": 150000,
+      "sync_ms": 224.24
+    },
+    "orders": {
+      "rows": 1500000,
+      "sync_ms": 1207.36
+    },
+    "lineitem": {
+      "rows": 6001215,
+      "sync_ms": 5577.34
+    }
+  },
+  "total_sync_ms": 7481.7,
+  "summary": {
+    "tpch_8q_pg_parallel_total_ms": 1192.05,
+    "tpch_8q_pg_warp_warm_total_ms": 77.82,
+    "tpch_8q_pg_warp_cold_total_ms": 131.96,
+    "tpch_8q_total_speedup_warm": 15.3,
+    "tpch_8q_geomean_speedup_warm": 17.4
+  },
+  "queries": {
+    "Q01": {
+      "pg_parallel_ms": 194.922,
+      "pg_warp_warm_ms": 12.997,
+      "pg_warp_cold_ms": 19.372,
+      "warpdb_inner_exec_ms": 9.889,
+      "warpdb_compile_ms": 0.0,
+      "warpdb_backend": "warpcc-jit",
+      "speedup_warm": 15.0,
+      "rows": 4
+    },
+    "Q03": {
+      "pg_parallel_ms": 154.257,
+      "pg_warp_warm_ms": 9.826,
+      "pg_warp_cold_ms": 15.982,
+      "warpdb_inner_exec_ms": 7.331,
+      "warpdb_compile_ms": 0.0,
+      "warpdb_backend": "warpcc-jit",
+      "speedup_warm": 15.7,
+      "rows": 10
+    },
+    "Q05": {
+      "pg_parallel_ms": 170.559,
+      "pg_warp_warm_ms": 8.482,
+      "pg_warp_cold_ms": 13.95,
+      "warpdb_inner_exec_ms": 6.16,
+      "warpdb_compile_ms": 0.0,
+      "warpdb_backend": "warpcc-jit",
+      "speedup_warm": 20.1,
+      "rows": 5
+    },
+    "Q06": {
+      "pg_parallel_ms": 66.351,
+      "pg_warp_warm_ms": 1.62,
+      "pg_warp_cold_ms": 7.423,
+      "warpdb_inner_exec_ms": 0.406,
+      "warpdb_compile_ms": 0.0,
+      "warpdb_backend": "warpcc-jit",
+      "speedup_warm": 41.0,
+      "rows": 1
+    },
+    "Q10": {
+      "pg_parallel_ms": 212.309,
+      "pg_warp_warm_ms": 19.995,
+      "pg_warp_cold_ms": 31.753,
+      "warpdb_inner_exec_ms": 15.66,
+      "warpdb_compile_ms": 0.0,
+      "warpdb_backend": "warpcc-jit",
+      "speedup_warm": 10.6,
+      "rows": 20
+    },
+    "Q12": {
+      "pg_parallel_ms": 173.261,
+      "pg_warp_warm_ms": 9.948,
+      "pg_warp_cold_ms": 17.618,
+      "warpdb_inner_exec_ms": 7.392,
+      "warpdb_compile_ms": 0.0,
+      "warpdb_backend": "warpcc-jit",
+      "speedup_warm": 17.4,
+      "rows": 2
+    },
+    "Q14": {
+      "pg_parallel_ms": 124.513,
+      "pg_warp_warm_ms": 9.906,
+      "pg_warp_cold_ms": 14.825,
+      "warpdb_inner_exec_ms": 7.483,
+      "warpdb_compile_ms": 0.0,
+      "warpdb_backend": "warpcc-jit",
+      "speedup_warm": 12.6,
+      "rows": 1
+    },
+    "Q19": {
+      "pg_parallel_ms": 95.883,
+      "pg_warp_warm_ms": 5.049,
+      "pg_warp_cold_ms": 11.034,
+      "warpdb_inner_exec_ms": 2.887,
+      "warpdb_compile_ms": 0.0,
+      "warpdb_backend": "warpcc-jit",
+      "speedup_warm": 19.0,
+      "rows": 1
+    }
+  },
+  "parquet": {
+    "lineitem_parquet_q01_warm_ms": 5.397,
+    "lineitem_parquet_q01_cold_ms": 829.659,
+    "vs_pg18_q01_speedup": 36.1
+  },
+  "vec_topk": {
+    "rows": 50000,
+    "dim": 128,
+    "pg_parallel_ms": 80.678,
+    "pg_warp_warm_ms": 0.432,
+    "pg_warp_cold_ms": 9.13,
+    "speedup_warm": 186.8
+  }
+}

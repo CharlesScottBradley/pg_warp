@@ -398,6 +398,7 @@ pg_warp_zygote_main(Datum main_arg)
     opts.allow_host_includes = 0;
     opts.compile_timeout_ms = 15000;
     opts.max_workers = 2;
+    opts.language = WARPCC_LANG_C23;
 
     char         *err = NULL;
     WarpccJitCtx *ctx_o3 = api.create(&opts, &err);
@@ -409,8 +410,22 @@ pg_warp_zygote_main(Datum main_arg)
         proc_exit(0);
     }
 
+    /* Pre-warm ctx_o3 so the C23 --jit-server standby child is forked and ready before query 1 */
+    {
+        static const char kWarmSrc[] = "int _wj_warm(void) { return 0; }\n";
+        uint8_t          *wblob = NULL;
+        size_t            wlen = 0;
+        char             *wdiag = NULL;
+        (void) api.compile_blob(ctx_o3, kWarmSrc, sizeof(kWarmSrc) - 1, &wblob, &wlen, &wdiag);
+        if (wblob)
+            api.free_fn(wblob);
+        if (wdiag)
+            api.free_fn(wdiag);
+    }
+
     opts.opt_level = 0;
     opts.max_workers = 1;
+    opts.language = WARPCC_LANG_C23;
     WarpccJitCtx *ctx_o0 = api.create(&opts, &err);
     if (!ctx_o0 && err)
     {

@@ -211,7 +211,7 @@ pg_warp_status(PG_FUNCTION_ARGS)
 
     initStringInfo(&buf);
     appendStringInfo(&buf,
-        "{\"version\":\"0.1.0\","
+        "{\"version\":\"0.2.0\","
         "\"libwarpdb_available\":%s,"
         "\"zygote_socket_active\":%s,"
         "\"accelerate\":%s,"

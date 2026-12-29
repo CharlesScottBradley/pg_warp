@@ -68,15 +68,122 @@ bv_reserve(ByteVec *v, size_t need)
     return true;
 }
 
+static inline bool
+bv_ensure_extra(ByteVec *v, size_t n)
+{
+    if (__builtin_expect(v->len + n > v->cap, 0))
+        return bv_reserve(v, v->len + n);
+    return true;
+}
+
 static bool
 bv_push(ByteVec *v, const void *src, size_t n)
 {
     if (n == 0)
         return true;
-    if (!bv_reserve(v, v->len + n))
+    if (!bv_ensure_extra(v, n))
         return false;
     memcpy(v->data + v->len, src, n);
     v->len += n;
+    return true;
+}
+
+/* Direct base-10000 PG 18 short-NUMERIC -> scaled __int128 fast path (0 palloc, 0 ASCII).
+ * Falls back cleanly to numeric_out + parse_decimal_to_i128 for long/special/TOAST/rounding. */
+static bool
+numeric_short_to_i128_fast(Datum val, int target_scale, __int128 *out)
+{
+    static const uint64_t kPow10[19] = {
+        1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL,
+        10000000ULL, 100000000ULL, 1000000000ULL, 10000000000ULL,
+        100000000000ULL, 1000000000000ULL, 10000000000000ULL,
+        100000000000000ULL, 1000000000000000ULL, 10000000000000000ULL,
+        100000000000000000ULL, 1000000000000000000ULL
+    };
+    const uint8_t *p = (const uint8_t *) DatumGetPointer(val);
+    const uint8_t *body;
+    uint32_t       blen;
+
+    if (target_scale < 0 || target_scale > 18)
+        return false;
+
+    uint8_t h = p[0];
+    if ((h & 1U) != 0U)
+    {
+        if (h == 1U)
+            return false; /* 1B_E external TOAST */
+        uint32_t l = (uint32_t) (h >> 1);
+        if (l < 3U)
+            return false;
+        blen = l - 1U;
+        body = p + 1;
+    }
+    else if ((h & 3U) == 0U)
+    {
+        uint32_t w;
+        memcpy(&w, p, 4);
+        uint32_t l = w >> 2;
+        if (l < 6U)
+            return false;
+        blen = l - 4U;
+        body = p + 4;
+    }
+    else
+    {
+        return false; /* compressed 4B_C */
+    }
+
+    uint16_t nh;
+    memcpy(&nh, body, 2);
+    if ((nh & 0xC000U) != 0x8000U || ((blen - 2U) & 1U) != 0U)
+        return false; /* long, NaN, +/-Inf */
+
+    uint32_t ndigits = (blen - 2U) >> 1;
+    if (ndigits == 0U)
+    {
+        *out = 0;
+        return true;
+    }
+    if (ndigits > 8U)
+        return false;
+
+    bool     neg = (nh & 0x2000U) != 0U;
+    uint32_t wu = (uint32_t) (nh & 0x007FU);
+    int      weight = (wu & 0x0040U) ? (int) (wu | ~0x007FU) : (int) wu;
+
+    int top_exp = 4 * weight + target_scale;
+    int low_exp = 4 * (weight - ((int) ndigits - 1)) + target_scale;
+    if (top_exp > 34 || low_exp < -3)
+        return false;
+
+    unsigned __int128 acc = 0;
+    for (uint32_t k = 0; k < ndigits; k++)
+    {
+        uint16_t dg;
+        memcpy(&dg, body + 2 + (size_t) k * 2, 2);
+        if (dg >= 10000U)
+            return false;
+        acc = acc * 10000U + (unsigned __int128) dg;
+    }
+
+    if (low_exp < 0)
+    {
+        uint64_t div = kPow10[-low_exp];
+        if ((uint64_t) (acc % div) != 0ULL)
+            return false;
+        acc /= div;
+    }
+    else if (low_exp > 0)
+    {
+        while (low_exp > 18)
+        {
+            acc *= kPow10[18];
+            low_exp -= 18;
+        }
+        acc *= kPow10[low_exp];
+    }
+
+    *out = neg ? -(__int128) acc : (__int128) acc;
     return true;
 }
 
@@ -328,10 +435,11 @@ typedef struct ColBuilder
     char    *name;
     FmgrInfo out_fn;
     bool     has_out_fn;
+    bool     not_null;     /* true when pg_attribute.attnotnull holds (skips validity bitmap) */
 
     ByteVec  valid;
     ByteVec  data;
-    ByteVec  offsets;      /* int32 offsets for UTF8 and LIST */
+    ByteVec  offsets;      /* int64 offsets for large_utf8 ("U"); int32 offsets for LIST ("+l") */
     ByteVec  child_valid;  /* for LIST child */
     ByteVec  child_data;   /* for LIST child */
     int64_t  child_len;
@@ -351,51 +459,55 @@ col_builder_free(ColBuilder *c)
 }
 
 static bool
-col_builder_init(ColBuilder *c, Form_pg_attribute att)
+col_builder_init(ColBuilder *c, Form_pg_attribute att, int64_t est_rows)
 {
+    size_t est = (est_rows > 256) ? (size_t) est_rows : 256U;
+
     memset(c, 0, sizeof(*c));
     c->pg_typid = att->atttypid;
     c->pg_typmod = att->atttypmod;
+    c->not_null = att->attnotnull;
     c->name = strdup(NameStr(att->attname));
     if (!c->name)
         return false;
 
-    bv_init(&c->valid, 64);
+    if (!c->not_null)
+        bv_init(&c->valid, (est + 7U) >> 3);
 
     switch (att->atttypid)
     {
         case BOOLOID:
             c->kind = CK_BOOL;
-            bv_init(&c->data, 64);
+            bv_init(&c->data, (est + 7U) >> 3);
             break;
         case INT2OID:
         case INT4OID:
             c->kind = CK_INT32;
-            bv_init(&c->data, 256);
+            bv_init(&c->data, est * sizeof(int32_t));
             break;
         case INT8OID:
             c->kind = CK_INT64;
-            bv_init(&c->data, 512);
+            bv_init(&c->data, est * sizeof(int64_t));
             break;
         case FLOAT4OID:
             c->kind = CK_FLOAT32;
-            bv_init(&c->data, 256);
+            bv_init(&c->data, est * sizeof(float));
             break;
         case FLOAT8OID:
             c->kind = CK_FLOAT64;
-            bv_init(&c->data, 512);
+            bv_init(&c->data, est * sizeof(double));
             break;
         case DATEOID:
             c->kind = CK_DATE32;
-            bv_init(&c->data, 256);
+            bv_init(&c->data, est * sizeof(int32_t));
             break;
         case TIMESTAMPOID:
             c->kind = CK_TIMESTAMP;
-            bv_init(&c->data, 512);
+            bv_init(&c->data, est * sizeof(int64_t));
             break;
         case TIMESTAMPTZOID:
             c->kind = CK_TIMESTAMPTZ;
-            bv_init(&c->data, 512);
+            bv_init(&c->data, est * sizeof(int64_t));
             break;
         case NUMERICOID:
             if (att->atttypmod >= (int32) VARHDRSZ)
@@ -408,18 +520,18 @@ col_builder_init(ColBuilder *c, Form_pg_attribute att)
                     c->kind = CK_DECIMAL128;
                     c->dec_prec = prec;
                     c->dec_scale = scale;
-                    bv_init(&c->data, 1024);
+                    bv_init(&c->data, est * sizeof(__int128));
                     break;
                 }
             }
             c->kind = CK_FLOAT64;
-            bv_init(&c->data, 512);
+            bv_init(&c->data, est * sizeof(double));
             break;
         case FLOAT4ARRAYOID:
         {
             int32_t z = 0;
             c->kind = CK_LIST_F32;
-            bv_init(&c->offsets, 256);
+            bv_init(&c->offsets, (est + 1U) * sizeof(int32_t));
             bv_push(&c->offsets, &z, sizeof(z));
             bv_init(&c->child_valid, 64);
             bv_init(&c->child_data, 512);
@@ -429,7 +541,7 @@ col_builder_init(ColBuilder *c, Form_pg_attribute att)
         {
             int32_t z = 0;
             c->kind = CK_LIST_F64;
-            bv_init(&c->offsets, 256);
+            bv_init(&c->offsets, (est + 1U) * sizeof(int32_t));
             bv_push(&c->offsets, &z, sizeof(z));
             bv_init(&c->child_valid, 64);
             bv_init(&c->child_data, 1024);
@@ -437,11 +549,14 @@ col_builder_init(ColBuilder *c, Form_pg_attribute att)
         }
         default:
         {
-            int32_t z = 0;
+            int64_t z = 0;
+            size_t  str_est = est * 16U;
+            if (str_est > (64U << 20))
+                str_est = (64U << 20);
             c->kind = CK_UTF8;
-            bv_init(&c->offsets, 256);
+            bv_init(&c->offsets, (est + 1U) * sizeof(int64_t));
             bv_push(&c->offsets, &z, sizeof(z));
-            bv_init(&c->data, 512);
+            bv_init(&c->data, str_est);
             if (att->atttypid != TEXTOID && att->atttypid != VARCHAROID &&
                 att->atttypid != BPCHAROID && att->atttypid != NAMEOID)
             {
@@ -460,10 +575,26 @@ col_builder_init(ColBuilder *c, Form_pg_attribute att)
 static bool
 col_builder_append(ColBuilder *c, int64_t row_idx, Datum val, bool isnull)
 {
-    if (!bv_set_bit(&c->valid, row_idx, !isnull))
-        return false;
-    if (isnull)
+    if (__builtin_expect(!c->not_null, 0))
+    {
+        if (!bv_set_bit(&c->valid, row_idx, !isnull))
+            return false;
+        if (isnull)
+            c->null_count++;
+    }
+    else if (__builtin_expect(isnull, 0))
+    {
+        /* Defensive fallback if an attnotnull column ever delivers a NULL */
+        c->not_null = false;
+        for (int64_t r = 0; r < row_idx; r++)
+        {
+            if (!bv_set_bit(&c->valid, r, true))
+                return false;
+        }
+        if (!bv_set_bit(&c->valid, row_idx, false))
+            return false;
         c->null_count++;
+    }
 
     switch (c->kind)
     {
@@ -472,24 +603,38 @@ col_builder_append(ColBuilder *c, int64_t row_idx, Datum val, bool isnull)
 
         case CK_INT32:
         {
+            if (!bv_ensure_extra(&c->data, sizeof(int32_t)))
+                return false;
             int32_t v = 0;
             if (!isnull)
                 v = (c->pg_typid == INT2OID) ? (int32_t) DatumGetInt16(val)
                                              : (int32_t) DatumGetInt32(val);
-            return bv_push(&c->data, &v, sizeof(v));
+            *(int32_t *) (c->data.data + c->data.len) = v;
+            c->data.len += sizeof(int32_t);
+            return true;
         }
         case CK_INT64:
         {
+            if (!bv_ensure_extra(&c->data, sizeof(int64_t)))
+                return false;
             int64_t v = isnull ? 0 : (int64_t) DatumGetInt64(val);
-            return bv_push(&c->data, &v, sizeof(v));
+            *(int64_t *) (c->data.data + c->data.len) = v;
+            c->data.len += sizeof(int64_t);
+            return true;
         }
         case CK_FLOAT32:
         {
+            if (!bv_ensure_extra(&c->data, sizeof(float)))
+                return false;
             float v = isnull ? 0.0f : DatumGetFloat4(val);
-            return bv_push(&c->data, &v, sizeof(v));
+            *(float *) (c->data.data + c->data.len) = v;
+            c->data.len += sizeof(float);
+            return true;
         }
         case CK_FLOAT64:
         {
+            if (!bv_ensure_extra(&c->data, sizeof(double)))
+                return false;
             double v = 0.0;
             if (!isnull)
             {
@@ -498,27 +643,39 @@ col_builder_append(ColBuilder *c, int64_t row_idx, Datum val, bool isnull)
                 else
                     v = DatumGetFloat8(val);
             }
-            return bv_push(&c->data, &v, sizeof(v));
+            *(double *) (c->data.data + c->data.len) = v;
+            c->data.len += sizeof(double);
+            return true;
         }
         case CK_DATE32:
         {
+            if (!bv_ensure_extra(&c->data, sizeof(int32_t)))
+                return false;
             int32_t d = 0;
             if (!isnull)
                 d = (int32_t) DatumGetDateADT(val) + PG_WARP_EPOCH_DAYS_OFFSET;
-            return bv_push(&c->data, &d, sizeof(d));
+            *(int32_t *) (c->data.data + c->data.len) = d;
+            c->data.len += sizeof(int32_t);
+            return true;
         }
         case CK_TIMESTAMP:
         case CK_TIMESTAMPTZ:
         {
+            if (!bv_ensure_extra(&c->data, sizeof(int64_t)))
+                return false;
             int64_t ts = 0;
             if (!isnull)
                 ts = (int64_t) DatumGetTimestamp(val) + PG_WARP_EPOCH_USECS_OFFSET;
-            return bv_push(&c->data, &ts, sizeof(ts));
+            *(int64_t *) (c->data.data + c->data.len) = ts;
+            c->data.len += sizeof(int64_t);
+            return true;
         }
         case CK_DECIMAL128:
         {
+            if (!bv_ensure_extra(&c->data, sizeof(__int128)))
+                return false;
             __int128 v = 0;
-            if (!isnull)
+            if (!isnull && !numeric_short_to_i128_fast(val, c->dec_scale, &v))
             {
                 char *s = DatumGetCString(DirectFunctionCall1(numeric_out, val));
                 bool  ok = parse_decimal_to_i128(s, c->dec_scale, &v);
@@ -526,7 +683,9 @@ col_builder_append(ColBuilder *c, int64_t row_idx, Datum val, bool isnull)
                 if (!ok)
                     v = 0;
             }
-            return bv_push(&c->data, &v, sizeof(v));
+            memcpy(c->data.data + c->data.len, &v, sizeof(__int128));
+            c->data.len += sizeof(__int128);
+            return true;
         }
         case CK_UTF8:
         {
@@ -563,8 +722,11 @@ col_builder_append(ColBuilder *c, int64_t row_idx, Datum val, bool isnull)
                         return false;
                 }
             }
-            int32_t off = (int32_t) c->data.len;
-            return bv_push(&c->offsets, &off, sizeof(off));
+            if (!bv_ensure_extra(&c->offsets, sizeof(int64_t)))
+                return false;
+            *(int64_t *) (c->offsets.data + c->offsets.len) = (int64_t) c->data.len;
+            c->offsets.len += sizeof(int64_t);
+            return true;
         }
         case CK_LIST_F32:
         case CK_LIST_F64:
@@ -652,7 +814,7 @@ col_builder_finalize(
         case CK_INT64:       strcpy(fmt_buf, "l"); break;
         case CK_FLOAT32:     strcpy(fmt_buf, "f"); break;
         case CK_FLOAT64:     strcpy(fmt_buf, "g"); break;
-        case CK_UTF8:        strcpy(fmt_buf, "u"); break;
+        case CK_UTF8:        strcpy(fmt_buf, "U"); break;
         case CK_DATE32:      strcpy(fmt_buf, "tdD"); break;
         case CK_TIMESTAMP:   strcpy(fmt_buf, "tsu:"); break;
         case CK_TIMESTAMPTZ: strcpy(fmt_buf, "tsu:UTC"); break;
@@ -768,7 +930,7 @@ col_builder_finalize(
 
     out_s->format = sp->format;
     out_s->name = sp->name;
-    out_s->flags = ARROW_FLAG_NULLABLE;
+    out_s->flags = (c->not_null && c->null_count == 0) ? 0 : ARROW_FLAG_NULLABLE;
     out_s->n_children = sp->n_children;
     out_s->children = sp->children;
     out_s->release = release_owned_schema;
@@ -817,12 +979,22 @@ pg_warp_arrow_scan_relation(
         return false;
     }
 
+    int64_t est_rows = 256;
+    if (rel->rd_rel && rel->rd_rel->reltuples > 0.0f)
+    {
+        double rt = (double) rel->rd_rel->reltuples * 1.05;
+        if (rt > 16000000.0)
+            rt = 16000000.0;
+        if (rt > 256.0)
+            est_rows = (int64_t) rt;
+    }
+
     for (int i = 0; i < natts; i++)
     {
         Form_pg_attribute att = TupleDescAttr(tupdesc, i);
         if (att->attisdropped)
             continue;
-        if (!col_builder_init(&cols[n_live], att))
+        if (!col_builder_init(&cols[n_live], att, est_rows))
         {
             for (int k = 0; k < n_live; k++)
                 col_builder_free(&cols[k]);

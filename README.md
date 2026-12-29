@@ -4,30 +4,30 @@ PostgreSQL 18 ships with an LLVM JIT compiler (`llvmjit.so`) that frequently slo
 
 `pg_warp` pairs two cleanly separated PostgreSQL 18 shared libraries that solve both expression JIT latency and analytical scan speed without modifying PostgreSQL core or adding hard link dependencies:
 
-1. **`warpjit` (`warpjit.dylib` / `warpjit.so`)**: a standalone drop-in PostgreSQL `jit_provider` powered by `libwarpcc` (the W^X in-process C++23 JIT library from `warpcc v0.2.0`, an independent MIT fork of Rysana's FTLC 0.5.0 compiler). It compiles PostgreSQL `ExprState` programs and tuple deformers in 4 to 10 ms cold and reloads them in 0.00 ms from a backend LRU cache, with zero dependency on `libwarpdb`.
-2. **`pg_warp` (`pg_warp.dylib` / `pg_warp.so`)**: a PostgreSQL 18 extension (SQL schema `warp`, since PostgreSQL reserves the `pg_` schema prefix for system catalogs) that hosts a shared postmaster compiler zygote (`pg_warp_zygote` BackgroundWorker) and a bidirectional Apache Arrow C Data Interface bridge into `libwarpdb` (`WarpDB v2.0`). It provides MVCC snapshot columnar mirrors (`warp.warpdb_sync`), ad-hoc SQL and Parquet/vector table functions (`warp.warpdb_sql`, `warp.warpdb_query_json`, `warp.warpdb_explain`), gated superuser C++23 UDF registration, and an opt-in `CustomScan (WarpDB)` planner hook (`pg_warp.accelerate = on`).
+1. **`warpjit` (`warpjit.dylib` / `warpjit.so`)**: a standalone drop-in PostgreSQL `jit_provider` powered by `libwarpcc` (the W^X in-process C23/C++23 JIT library from `warpcc v0.3.0`, an independent MIT fork of Rysana's FTLC 0.5.5 compiler). It compiles PostgreSQL `ExprState` programs, fixed-offset tuple deformers, and PG 18 short-header `NUMERIC` fast paths as zero-header C23 in 3.0 to 9.2 ms cold and reloads them in 0.00 ms from a backend LRU cache, with zero dependency on `libwarpdb`.
+2. **`pg_warp` (`pg_warp.dylib` / `pg_warp.so`)**: a PostgreSQL 18 extension (SQL schema `warp`, since PostgreSQL reserves the `pg_` schema prefix for system catalogs) that hosts a pre-warmed shared postmaster C23 compiler zygote (`pg_warp_zygote` BackgroundWorker) and a bidirectional Apache Arrow C Data Interface bridge (`large_utf8`, `attnotnull` bitmap elision, `reltuples` pre-sizing, direct short-`NUMERIC` `DECIMAL128`) into `libwarpdb` (`WarpDB v2.1`). It provides MVCC snapshot columnar mirrors (`warp.warpdb_sync`), ad-hoc SQL and Parquet/vector table functions (`warp.warpdb_sql`, `warp.warpdb_query_json`, `warp.warpdb_explain`), gated superuser C++23 UDF registration, and an opt-in `CustomScan (WarpDB)` planner hook (`pg_warp.accelerate = on`).
 
-![pg_warp v0.1.0 benchmark summary](docs/pg_warp_v0_1_benchmarks.png)
+![pg_warp v0.2.0 benchmark summary](docs/pg_warp_v0_2_benchmarks.png)
 
-## Measured Performance (v0.1.0)
+## Measured Performance (v0.2.0)
 
 All measurements ran inside live ephemeral PostgreSQL 18 clusters with exact result parity verified against native PostgreSQL execution. Raw locked artifacts live in `results/`.
 
-### Stage 1: `warpjit` vs. `llvmjit` (LLVM 19) and `jit = off`
+### Stage 1: `warpjit` C23 vs. `llvmjit` (LLVM 19) and `jit = off`
 
-On ARM64 Linux (20 cores, official PostgreSQL 18.7 with `llvmjit.so`), `llvmjit` spends 28 to 39 ms compiling expressions on warm backends (61 to 74 ms on fresh backends), leaving queries slower than `jit = off` at 10k, 100k, and 1M rows. `warpjit` compiles in 4.9 to 10.0 ms cold (0.00 ms warm cache hit) and also generates tighter ARM64 code on steady-state 5M-row scans:
+On ARM64 Linux (20 cores, official PostgreSQL 18.7 with `llvmjit.so`), `llvmjit` spends 30 to 38 ms compiling expressions on warm backends (61 to 74 ms on fresh backends), leaving queries slower than `jit = off` at 10k, 100k, and 1M rows. `warpjit` compiles zero-header C23 in 3.6 to 9.2 ms cold (0.00 ms warm cache hit) and generates tighter ARM64 code on steady-state 5M-row scans:
 
 | Workload | Rows | `jit = off` | `llvmjit` (warm) | `warpjit` (nocache) | `warpjit` (warm) | `warpjit` warm vs. `llvmjit` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `arith_filter_agg` | 10,000 | 1.23 ms | 39.04 ms | 10.71 ms | 1.35 ms | 29.0x |
-| `arith_filter_agg` | 100,000 | 12.42 ms | 49.41 ms | 14.46 ms | 12.08 ms | 4.09x |
-| `arith_filter_agg` | 1,000,000 | 128.30 ms | 156.36 ms | 92.89 ms | 87.24 ms | 1.79x |
-| `arith_filter_agg` | 5,000,000 | 624.80 ms | 613.60 ms | 445.54 ms | 444.33 ms | 1.38x |
-| `wide_deform_agg` | 5,000,000 | 568.03 ms | 564.97 ms | 425.97 ms | 418.46 ms | 1.35x |
-| `hash_group_agg` | 5,000,000 | 812.48 ms | 765.31 ms | 611.06 ms | 613.13 ms | 1.25x |
-| `case_branch_eval` | 5,000,000 | 568.25 ms | 539.24 ms | 442.72 ms | 440.36 ms | 1.22x |
+| `arith_filter_agg` | 10,000 | 1.23 ms | 39.09 ms | 7.28 ms | 1.36 ms | 28.8x |
+| `arith_filter_agg` | 100,000 | 12.57 ms | 49.32 ms | 20.00 ms | 8.38 ms | 5.89x |
+| `arith_filter_agg` | 1,000,000 | 128.41 ms | 153.11 ms | 94.08 ms | 90.02 ms | 1.70x |
+| `arith_filter_agg` | 5,000,000 | 642.64 ms | 614.47 ms | 438.74 ms | 430.91 ms | 1.43x |
+| `wide_deform_agg` | 5,000,000 | 564.38 ms | 565.79 ms | 420.83 ms | 422.95 ms | 1.34x |
+| `hash_group_agg` | 5,000,000 | 832.25 ms | 778.18 ms | 605.67 ms | 598.08 ms | 1.30x |
+| `case_branch_eval` | 5,000,000 | 579.72 ms | 528.84 ms | 456.05 ms | 445.35 ms | 1.19x |
 
-On Apple Silicon macOS (Apple M5 Max, 18 cores, Homebrew PostgreSQL 18.6 where `llvmjit` is absent), `warpjit` compiles in 3.7 to 5.6 ms cold (0.00 ms warm) and runs `arith_filter_agg` at 222.59 ms vs. 367.87 ms `jit = off` at 5M rows (1.65x faster), `case_branch_eval` at 212.84 ms vs. 305.23 ms (1.43x), and 45.20 ms vs. 73.31 ms at 1M rows (1.62x).
+On Apple Silicon macOS (Apple M5 Max, 18 cores, Homebrew PostgreSQL 18.6 where `llvmjit` is absent), `warpjit` compiles C23 in 3.0 to 3.8 ms cold (0.00 ms warm) and runs `arith_filter_agg` at 226.08 ms vs. 362.52 ms `jit = off` at 5M rows (1.60x faster), `wide_deform_agg` at 220.03 ms vs. 300.99 ms (1.37x), `hash_group_agg` at 340.44 ms vs. 491.87 ms (1.44x), and `case_branch_eval` at 211.67 ms vs. 305.01 ms (1.44x).
 
 ### Stage 2: Live `psql` Analytics (`CustomScan (WarpDB)`, Parquet, `VEC_TOPK`)
 
@@ -35,14 +35,14 @@ Eight TPC-H SF1 analytical queries (`Q01`, `Q03`, `Q05`, `Q06`, `Q10`, `Q12`, `Q
 
 | Benchmark | Apple M5 Max PG 18.6 (8w) | `pg_warp` warm (macOS) | Speedup (macOS) | ARM64 Linux PG 18.7 (8w) | `pg_warp` warm (Linux) | Speedup (Linux) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| TPC-H SF1 8-query total | 815.70 ms | 32.63 ms | 25.0x (27.6x geo) | 1,166.32 ms | 80.00 ms | 14.6x (17.5x geo) |
-| TPC-H Q01 (6M rows, 8 aggs) | 146.73 ms | 4.67 ms | 31.4x | 192.56 ms | 13.34 ms | 14.4x |
-| TPC-H Q06 (6M rows, filter agg) | 52.84 ms | 0.82 ms | 64.3x | 64.15 ms | 1.51 ms | 42.5x |
-| TPC-H Q12 (6M join, CASE agg) | 130.87 ms | 5.11 ms | 25.6x | 171.64 ms | 9.57 ms | 17.9x |
-| External `lineitem.parquet` Q01 | 146.73 ms (PG Q01) | 3.96 ms | 37.0x | 192.56 ms (PG Q01) | 6.10 ms | 31.6x |
-| Filtered `VEC_TOPK` (50k x 128D) | 47.28 ms | 0.35 ms | 134.7x | 79.95 ms | 0.78 ms | 102.6x |
+| TPC-H SF1 8-query total | 829.15 ms | 33.02 ms | 25.1x (27.0x geo) | 1,192.05 ms | 77.82 ms | 15.3x (17.4x geo) |
+| TPC-H Q01 (6M rows, 8 aggs) | 154.16 ms | 4.45 ms | 34.7x | 194.92 ms | 13.00 ms | 15.0x |
+| TPC-H Q06 (6M rows, filter agg) | 50.49 ms | 1.01 ms | 50.2x | 66.35 ms | 1.62 ms | 41.0x |
+| TPC-H Q12 (6M join, CASE agg) | 133.15 ms | 4.75 ms | 28.0x | 173.26 ms | 9.95 ms | 17.4x |
+| External `lineitem.parquet` Q01 | 154.16 ms (PG Q01) | 3.70 ms | 41.7x | 194.92 ms (PG Q01) | 5.40 ms | 36.1x |
+| Filtered `VEC_TOPK` (50k x 128D) | 48.46 ms | 0.37 ms | 132.1x | 80.68 ms | 0.43 ms | 186.8x |
 
-Initial one-time MVCC snapshot sync of all 7 TPC-H SF1 tables via `warp.warpdb_sync()` took 2.56 s on Apple M5 Max and 6.82 s on ARM64 Linux.
+Initial one-time MVCC snapshot sync of all 7 TPC-H SF1 tables via `warp.warpdb_sync()` took 2.50 s on Apple M5 Max and 7.48 s on ARM64 Linux. Full metrics and kill-gate audit live in [docs/V0_2_VERDICT.md](docs/V0_2_VERDICT.md).
 
 ## Architecture
 
@@ -77,8 +77,8 @@ PostgreSQL 18 Backend
 ### Prerequisites
 
 - PostgreSQL 18 with server development headers (`pg_config` in `PATH` or passed via `PG_CONFIG=...`)
-- `warpcc v0.2.0` (`libwarpcc.dylib` / `libwarpcc.so` + `warpcc` binary, searched via `WARPCC_JIT_LIB`, `WARPCC_BIN`, `~/.ftlc/lib/`, and system library paths)
-- Optional for Stage 2 analytics (`pg_warp`): `WarpDB v2.0` (`libwarpdb.dylib` / `libwarpdb.so`, searched via `WARPDB_LIB_PATH`, `pg_warp.warpdb_lib_path`, or system library paths)
+- `warpcc v0.3.0` (`libwarpcc.dylib` / `libwarpcc.so` + `warpcc` binary, searched via `WARPCC_JIT_LIB`, `WARPCC_BIN`, `~/.ftlc/lib/`, and system library paths)
+- Optional for Stage 2 analytics (`pg_warp`): `WarpDB v2.1` (`libwarpdb.dylib` / `libwarpdb.so`, searched via `WARPDB_LIB_PATH`, `pg_warp.warpdb_lib_path`, or system library paths)
 
 ### Compile
 
@@ -152,7 +152,7 @@ SELECT * FROM warp.status();
 All tests run against isolated ephemeral `initdb` clusters without touching system PostgreSQL directories:
 
 ```bash
-# Stage 1: 245 warpjit parity, error/overflow, deform, parallel, and stress tests
+# Stage 1: 256 warpjit parity, error/overflow, short-NUMERIC, deform, parallel, and stress tests
 python3 tests/test_warpjit_correctness.py
 
 # Stage 2: zygote, Arrow types/epochs, Parquet/CSV IO gate, CustomScan MVCC/RLS, UDF security

@@ -551,6 +551,71 @@ def run_parallel_explain_and_stress_tests(pg: EphemeralPG) -> int:
     return 5
 
 
+def run_short_numeric_parity_tests(pg: EphemeralPG) -> int:
+    """Comprehensive bit-exact parity tests for PG 18 short-header NUMERIC fast paths."""
+    pg.psql("""
+    CREATE TABLE t_num_edge (id int PRIMARY KEY, a numeric, b numeric);
+    INSERT INTO t_num_edge VALUES
+      (1,  0,                  0),
+      (2,  0.00,               -0.00),
+      (3,  0.00,               0.0001),
+      (4,  0.0001,             0.00),
+      (5,  0.00,               -0.0001),
+      (6,  -0.0001,            0.00),
+      (7,  12.34,              56.78),
+      (8,  -12.34,             -56.78),
+      (9,  12.34,              -56.78),
+      (10, -12.34,             56.78),
+      (11, 1.2,                1.2345),
+      (12, 1.2000,             1.2),
+      (13, 9999,               1),
+      (14, 9999.9999,          0.0001),
+      (15, 9999.5000,          0.5000),
+      (16, 1.2345,             1.7655),
+      (17, 12.5000,            12.5000),
+      (18, -9999.9999,         -0.0001),
+      (19, 10000.5,            1.25),
+      (20, 12345678.9012,      11111111.0101),
+      (21, 0.0000000123,       0.0000000456),
+      (22, 0.0000000999,       0.0000000001),
+      (23, 'NaN'::numeric,     'NaN'::numeric),
+      (24, 'NaN'::numeric,     'Infinity'::numeric),
+      (25, 'Infinity'::numeric,'NaN'::numeric),
+      (26, 'Infinity'::numeric,'Infinity'::numeric),
+      (27, '-Infinity'::numeric,'Infinity'::numeric),
+      (28, 'Infinity'::numeric, 1.0),
+      (29, '-Infinity'::numeric,-1.0),
+      (30, 1234567890123456789012345678901234567890.12345, 9876543210987654321098765432109876543210.87655),
+      (31, (repeat('9', 2000))::numeric, (repeat('1', 2000))::numeric),
+      (32, NULL,               1.25),
+      (33, 1.25,               NULL),
+      (34, 42,                 42.000000),
+      (35, -42.0001,           -42.0002),
+      (36, 42.0001,            42.0002);
+    """)
+    num_queries = [
+        ("num_eq", "SELECT id, (a = b) FROM t_num_edge ORDER BY id;"),
+        ("num_ne", "SELECT id, (a <> b) FROM t_num_edge ORDER BY id;"),
+        ("num_lt", "SELECT id, (a < b) FROM t_num_edge ORDER BY id;"),
+        ("num_le", "SELECT id, (a <= b) FROM t_num_edge ORDER BY id;"),
+        ("num_gt", "SELECT id, (a > b) FROM t_num_edge ORDER BY id;"),
+        ("num_ge", "SELECT id, (a >= b) FROM t_num_edge ORDER BY id;"),
+        ("num_cmp_order", "SELECT id, a FROM t_num_edge ORDER BY a ASC NULLS LAST, id ASC;"),
+        ("num_add_val_and_scale", "SELECT id, (a + b)::text, scale(a + b) FROM t_num_edge WHERE NOT (a = 'Infinity' AND b = '-Infinity') AND NOT (a = '-Infinity' AND b = 'Infinity') ORDER BY id;"),
+        ("num_add_chain", "SELECT id, ((a + b) + 1.25)::text, scale((a + b) + 1.25) FROM t_num_edge WHERE id <= 22 OR id >= 34 ORDER BY id;"),
+        ("num_cross_pair_cmp", "SELECT x.id, y.id, (x.a = y.a), (x.a < y.a), (x.a <= y.a), (x.a > y.a), (x.a >= y.a) FROM t_num_edge x CROSS JOIN t_num_edge y WHERE x.id <= 29 AND y.id <= 29 ORDER BY x.id, y.id;"),
+        ("num_cross_pair_add", "SELECT x.id, y.id, (x.a + y.a)::text, scale(x.a + y.a) FROM t_num_edge x CROSS JOIN t_num_edge y WHERE x.id <= 22 AND y.id <= 22 ORDER BY x.id, y.id;"),
+    ]
+    for name, sql in num_queries:
+        r_off = pg.query_rows(sql, setup_sql=JIT_OFF_SETUP)
+        r_on = pg.query_rows(sql, setup_sql=JIT_ON_SETUP)
+        assert r_off == r_on, (
+            f"SHORT-NUMERIC PARITY FAILURE in [{name}]:\n"
+            f"off={r_off[:8]}\non={r_on[:8]}"
+        )
+    return len(num_queries)
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     build_dir = root / "build"
@@ -579,7 +644,8 @@ def main():
 
         err_passed = run_error_parity_tests(pg)
         extra_passed = run_parallel_explain_and_stress_tests(pg)
-        total = passed + err_passed + extra_passed
+        num_passed = run_short_numeric_parity_tests(pg)
+        total = passed + err_passed + extra_passed + num_passed
 
         log_txt = pg.read_log()
         assert "TRAP:" not in log_txt and "segmentation fault" not in log_txt.lower(), (
@@ -588,7 +654,8 @@ def main():
 
         print(
             f"PASS: {total}/{total} warpjit parity tests passed "
-            f"({passed} expression/deform/agg/join + {err_passed} error/overflow/PG_TRY + {extra_passed} parallel/EXPLAIN/100q-stress)"
+            f"({passed} expression/deform/agg/join + {err_passed} error/overflow/PG_TRY + "
+            f"{extra_passed} parallel/EXPLAIN/100q-stress + {num_passed} short-NUMERIC)"
         )
 
 

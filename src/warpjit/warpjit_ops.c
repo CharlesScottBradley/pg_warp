@@ -249,6 +249,15 @@ warpjit_op_can_inline_func(Oid fn_oid, int nargs, Oid collation)
             case F_TEXTEQ:
             case F_TEXTNE:
                 return warpjit_collation_is_deterministic(collation);
+            case F_NUMERIC_EQ:
+            case F_NUMERIC_NE:
+            case F_NUMERIC_LT:
+            case F_NUMERIC_LE:
+            case F_NUMERIC_GT:
+            case F_NUMERIC_GE:
+            case F_NUMERIC_CMP:
+            case F_NUMERIC_ADD:
+                return true;
             default:
                 return false;
         }
@@ -807,6 +816,89 @@ warpjit_op_emit_func(
                 stepno, a0_val,
                 stepno,
                 stepno, a1_val,
+                stepno,
+                stepno,
+                stepno, stepno,
+                res_val, stepno, stepno, res_null, stepno);
+            return true;
+        }
+        /* PG 18 short-header NUMERIC comparisons & 1-2 digit addition with exact host fallback */
+        case F_NUMERIC_EQ:
+        case F_NUMERIC_NE:
+        case F_NUMERIC_LT:
+        case F_NUMERIC_LE:
+        case F_NUMERIC_GT:
+        case F_NUMERIC_GE:
+        case F_NUMERIC_CMP:
+        {
+            const char *res_expr = "0u";
+            if (!allow_fallback_fcinfo)
+                return false;
+            switch (fn_oid)
+            {
+                case F_NUMERIC_EQ:  res_expr = "(Datum)(cmp == 0 ? 1u : 0u)"; break;
+                case F_NUMERIC_NE:  res_expr = "(Datum)(cmp != 0 ? 1u : 0u)"; break;
+                case F_NUMERIC_LT:  res_expr = "(Datum)(cmp < 0 ? 1u : 0u)"; break;
+                case F_NUMERIC_LE:  res_expr = "(Datum)(cmp <= 0 ? 1u : 0u)"; break;
+                case F_NUMERIC_GT:  res_expr = "(Datum)(cmp > 0 ? 1u : 0u)"; break;
+                case F_NUMERIC_GE:  res_expr = "(Datum)(cmp >= 0 ? 1u : 0u)"; break;
+                case F_NUMERIC_CMP: res_expr = "(Datum)(i64)cmp"; break;
+                default: break;
+            }
+            warpjit_buf_printf(b,
+                "  { Datum na_%d = %s; Datum nb_%d = %s; i32 cmp = 0;\n"
+                "    if (wj_num_short_cmp_fast(na_%d, nb_%d, &cmp)) [[likely]] {\n"
+                "      %s = %s; %s = 0;\n"
+                "    } else {\n"
+                "      u8* ffc_%d = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
+                "      RD(Datum, ffc_%d, OFF_FC_ARGS + 0 * SZ_NLDATUM + OFF_NL_VAL) = na_%d;\n"
+                "      RD(u8,    ffc_%d, OFF_FC_ARGS + 0 * SZ_NLDATUM + OFF_NL_NULL) = 0;\n"
+                "      RD(Datum, ffc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL) = nb_%d;\n"
+                "      RD(u8,    ffc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_NULL) = 0;\n"
+                "      RD(u8, ffc_%d, OFF_FC_ISNULL) = 0;\n"
+                "      void* ffn_%d = RD(void*, STEP(%d), OFF_ST_FUNC_FNADDR);\n"
+                "      %s = warpjit_call_pgfn(ffn_%d, ffc_%d); %s = RD(u8, ffc_%d, OFF_FC_ISNULL);\n"
+                "    }\n"
+                "  }\n",
+                stepno, a0_val, stepno, a1_val,
+                stepno, stepno,
+                res_val, res_expr, res_null,
+                stepno, stepno,
+                stepno, stepno,
+                stepno,
+                stepno, stepno,
+                stepno,
+                stepno,
+                stepno, stepno,
+                res_val, stepno, stepno, res_null, stepno);
+            return true;
+        }
+        case F_NUMERIC_ADD:
+        {
+            if (!allow_fallback_fcinfo)
+                return false;
+            warpjit_buf_printf(b,
+                "  { Datum na_%d = %s; Datum nb_%d = %s; Datum nr_%d = 0;\n"
+                "    if (wj_num_short_add_fast(na_%d, nb_%d, &nr_%d)) [[likely]] {\n"
+                "      %s = nr_%d; %s = 0;\n"
+                "    } else {\n"
+                "      u8* ffc_%d = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
+                "      RD(Datum, ffc_%d, OFF_FC_ARGS + 0 * SZ_NLDATUM + OFF_NL_VAL) = na_%d;\n"
+                "      RD(u8,    ffc_%d, OFF_FC_ARGS + 0 * SZ_NLDATUM + OFF_NL_NULL) = 0;\n"
+                "      RD(Datum, ffc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL) = nb_%d;\n"
+                "      RD(u8,    ffc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_NULL) = 0;\n"
+                "      RD(u8, ffc_%d, OFF_FC_ISNULL) = 0;\n"
+                "      void* ffn_%d = RD(void*, STEP(%d), OFF_ST_FUNC_FNADDR);\n"
+                "      %s = warpjit_call_pgfn(ffn_%d, ffc_%d); %s = RD(u8, ffc_%d, OFF_FC_ISNULL);\n"
+                "    }\n"
+                "  }\n",
+                stepno, a0_val, stepno, a1_val, stepno,
+                stepno, stepno, stepno,
+                res_val, stepno, res_null,
+                stepno, stepno,
+                stepno, stepno,
+                stepno,
+                stepno, stepno,
                 stepno,
                 stepno,
                 stepno, stepno,
