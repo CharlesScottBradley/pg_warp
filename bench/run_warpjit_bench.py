@@ -285,7 +285,9 @@ def detect_cpu_label() -> str:
         except Exception:
             return f"Apple Silicon ({os.cpu_count()} cores)"
     else:
-        return f"ARM64 Linux ({os.cpu_count()} cores)"
+        arch = platform.machine().lower()
+        arch_label = "x86_64" if arch in ("x86_64", "amd64") else "ARM64"
+        return f"{arch_label} Linux ({os.cpu_count()} cores)"
 
 
 def main():

@@ -178,7 +178,11 @@ class EphemeralPG:
                     [str(pg_cfg), "--sharedir"], text=True
                 ).strip()
                 ext_dst = Path(sharedir) / "extension"
-                if ext_dst.exists() and os.access(ext_dst, os.W_OK):
+                if (
+                    not (ext_dst / "pg_warp.control").exists()
+                    and ext_dst.exists()
+                    and os.access(ext_dst, os.W_OK)
+                ):
                     if (src_root / "pg_warp.control").exists():
                         shutil.copy2(src_root / "pg_warp.control", ext_dst / "pg_warp.control")
                     for sqlf in (src_root / "sql").glob("pg_warp--*.sql"):

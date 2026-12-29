@@ -83,7 +83,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$HOME/.ftlc/bin" "$HOME/.ftlc/lib"
 
-          git clone --depth 1 --branch v0.3.0 https://github.com/CharlesScottBradley/warpcc.git /tmp/warpcc
+          git clone --depth 1 --branch main https://github.com/CharlesScottBradley/warpcc.git /tmp/warpcc
           NPROC="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
           make -C /tmp/warpcc -j"${NPROC}" host libjit
           cp /tmp/warpcc/build/warpcc "$HOME/.ftlc/bin/warpcc"
@@ -158,7 +158,7 @@ jobs:
           ls -la "$(/usr/lib/postgresql/18/bin/pg_config --pkglibdir)/llvmjit.so" || true
 
           mkdir -p "$HOME/.ftlc/bin" "$HOME/.ftlc/lib"
-          git clone --depth 1 --branch v0.3.0 https://github.com/CharlesScottBradley/warpcc.git /tmp/warpcc
+          git clone --depth 1 --branch main https://github.com/CharlesScottBradley/warpcc.git /tmp/warpcc
           make -C /tmp/warpcc -j"$(nproc)" host libjit
           cp /tmp/warpcc/build/warpcc "$HOME/.ftlc/bin/warpcc"
           cp /tmp/warpcc/build/ftlc-bootstrap "$HOME/.ftlc/bin/ftlc"
