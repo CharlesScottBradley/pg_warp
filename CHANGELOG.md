@@ -2,6 +2,25 @@
 
 All notable changes to `pg_warp` are documented in this file.
 
+## [0.4.0] - 2026-12-29
+
+### Added and Improved
+- **PostgreSQL 16, 17, and 18 Compatibility Layer (`src/warpjit/warpjit_compat.h`, `src/pg_warp/pg_warp_compat.h`, `src/warpjit/{warpjit_abi.h,warpjit_expr.c,warpjit_host.c,warpjit_provider.c}`, `src/pg_warp/{pg_warp_internal.h,pg_warp_shmem.c,pg_warp_decode.c,pg_warp_sync.c}`):**
+  - Isolated all PG 16, 17, and 18 server API differences into two header-only shims (`EEOP_DONE` vs. `EEOP_DONE_RETURN`/`NO_RETURN`, `OLD`/`NEW` returning slots, `RowCompareType` vs. `CompareType`, `EEOP_IOCOERCE_SAFE`/`MERGE_SUPPORT`/`PARAM_SET`/`HASHDATUM`, PG 16 `ResourceOwnerRememberJIT` vs. PG 17+ `ResourceOwnerDesc`, `JitInstrumentation.deform_counter`, `MyProc->pgprocno` vs. `MyProcNumber`, `ReplicationSlotCreate`/`Acquire` argument counts, `ReorderBufferTupleBuf` vs. `HeapTuple`, and `RTE_GROUP`).
+  - Fixed `pg_warp_sync_worker_exit` registration (`before_shmem_exit` instead of `on_proc_exit`) so shared memory stays attached while unregistering background workers on PG 16/17/18 exit.
+  - Enabled native `GROUP BY CASE` acceleration in `src/pg_warp/pg_warp_deparse.c` by removing the temporary v0.3 decline guard now that `WarpDB v2.1.2` resolves `Case`/`Unary`/`Between`/`InList`/`Like` post-aggregate group keys cleanly.
+- **Cost-Based HTAP Routing (`src/pg_warp/pg_warp_init.c`, `src/pg_warp/pg_warp_planner.c`):**
+  - Added `pg_warp.min_cost` GUC (default `100.0`, `PGC_USERSET`, surfaced in `warp.status()`). When `pg_warp.accelerate = on` and `pg_warp.min_cost > 0`, `pg_warp_planner_hook` consults PostgreSQL's own `standard_planner` total_cost estimate (reusing the native plan on decline without double-planning) so indexed OLTP point lookups stay on native B-tree scans while analytical scans, joins, and aggregations route to `CustomScan (WarpDB)`.
+- **Declarative Partitioned Table Mirrors (`src/pg_warp/{pg_warp_shmem.c,pg_warp_arrow.c,pg_warp_catalog.c,pg_warp_decode.c,pg_warp_sync.c}`):**
+  - Added a 4,096-entry shared-memory leaf-to-parent partition map (`pg_warp_shmem_set_partition_leaves`, `pg_warp_shmem_resolve_mirror_relid`) and unified multi-leaf snapshot scanning (`pg_warp_arrow_scan_partitioned_snapshot`) using `build_attrmap_by_name_if_req` and `execute_attr_map_slot` / `convert_tuples_by_name` to map `ATTACH PARTITION` leaves with reordered or dropped columns into a single `.warpdb` v4 mirror.
+  - Installed statement triggers on both partitioned parents and leaf partitions so parent-targeted DML, direct leaf DML, cross-partition row movement, leaf `TRUNCATE`, and `ATTACH`/`DETACH PARTITION` DDL all keep mirrors accurate across both `replica` and `logical` modes.
+- **Non-Signal Backend Query Cancellation (`src/pg_warp/{pg_warp_catalog.c,pg_warp_planner.c,pg_warp_srf.c}`):**
+  - Added a lazily started, signal-masked per-backend cancel watcher (`pg_warp_execute_cancellable()`) that polls `QueryCancelPending || ProcDiePending` every 5 ms while a WarpDB call is executing and invokes `warpdb_cancel()` safely outside signal-handler context, honoring `statement_timeout` and `pg_cancel_backend()` across `CustomScan (WarpDB)`, `warp.warpdb_sql()`, `warp.warpdb_query_json()`, and `warp.warpdb_explain()`.
+- **Stable Staging Names, x86_64 Default Backend, Multi-Version CI, & 3-Platform Benchmarks (`src/pg_warp/{pg_warp_sync.c,pg_warp_catalog.c}`, `sql/pg_warp--0.3--0.4.sql`, `sql/pg_warp--0.4.sql`, `tests/test_v0_4_htap_partition_cancel.py`, `.github/workflows/ci.yml`, `results/v0_4_*.json`, `docs/pg_warp_v0_4_benchmarks.{svg,png}`, `docs/V0_4_VERDICT.md`):**
+  - Replaced PID-suffixed staging table names (`__pg_del_%d`, `__pg_ins_%d`) with constant `__pg_del` and `__pg_ins`, cutting 1M-row Linux ARM64 100-row incremental inserts from `59.30 ms` to `4.72 ms` (`128.5x` vs. full resync, `12.5x` faster than v0.3.0) and macOS inserts to `1.37 ms` (`135.6x`) paired with `WarpDB v2.1.2`.
+  - Defaulted unset `pg_warp.backend` on `x86_64` to plugin-enabled `warpcc` AOT (with `ftlc` fallback) while keeping `warpjit` natively on `libwarpcc` WJIT0002.
+  - Added 5-target GitHub Actions CI (`linux-x86_64` PG 16/17/18, `linux-arm64` PG 18, `macos-arm64` PG 18) and locked native `x86_64` Linux `warpjit` vs. `llvmjit`, 22/22 TPC-H SF1 (`17.07x` total, `12.39x` geomean), and 1M-row incremental sync (`2.53 ms` / `340.8x` 100-row insert) benchmarks alongside Apple Silicon macOS and ARM64 Linux.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added and Improved
