@@ -12,7 +12,7 @@ import argparse
 import math
 from pathlib import Path
 
-TABLES = ["region", "nation", "supplier", "part", "customer", "orders", "lineitem"]
+TABLES = ["region", "nation", "supplier", "part", "partsupp", "customer", "orders", "lineitem"]
 
 
 def write_vec_bench_csv(path: Path, n_rows: int = 50000, dim: int = 128) -> None:

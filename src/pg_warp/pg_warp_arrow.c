@@ -16,6 +16,7 @@
 
 #include "pg_warp_internal.h"
 
+#include "access/htup_details.h"
 #include "access/table.h"
 #include "access/tableam.h"
 #include "catalog/pg_type_d.h"
@@ -948,95 +949,161 @@ col_builder_finalize(
     return true;
 }
 
-bool
-pg_warp_arrow_scan_relation(
-    Relation            rel,
-    struct ArrowSchema *out_schema,
-    struct ArrowArray  *out_array,
-    int64              *out_rows,
-    char               *err_buf,
-    size_t              err_sz)
+struct PgWarpArrowBatchBuilder
 {
-    TupleDesc      tupdesc = RelationGetDescr(rel);
-    int            natts = tupdesc->natts;
-    int            n_live = 0;
-    int           *att_map = NULL;
-    ColBuilder    *cols = NULL;
-    TableScanDesc  scan = NULL;
-    TupleTableSlot *slot = NULL;
-    int64_t        n_rows = 0;
+    int         n_cols;
+    int        *att_map;
+    ColBuilder *cols;
+    int64_t     n_rows;
+    bool        finalized;
+};
+
+PgWarpArrowBatchBuilder *
+pg_warp_arrow_batch_create(
+    TupleDesc    tupdesc,
+    const int   *att_indices,
+    int          n_cols_req,
+    const char **col_name_overrides,
+    int64        est_rows,
+    char        *err_buf,
+    size_t       err_sz)
+{
+    int natts = tupdesc->natts;
+    int cap = (att_indices != NULL && n_cols_req > 0) ? n_cols_req : (natts > 0 ? natts : 1);
+
+    PgWarpArrowBatchBuilder *b = (PgWarpArrowBatchBuilder *) calloc(1, sizeof(PgWarpArrowBatchBuilder));
+    if (!b)
+    {
+        if (err_buf && err_sz > 0)
+            snprintf(err_buf, err_sz, "out of memory allocating Arrow batch builder");
+        return NULL;
+    }
+    b->att_map = (int *) malloc((size_t) cap * sizeof(int));
+    b->cols = (ColBuilder *) calloc((size_t) cap, sizeof(ColBuilder));
+    if (!b->att_map || !b->cols)
+    {
+        free(b->att_map);
+        free(b->cols);
+        free(b);
+        if (err_buf && err_sz > 0)
+            snprintf(err_buf, err_sz, "out of memory initializing Arrow column builders");
+        return NULL;
+    }
+
+    int64_t est = est_rows > 16 ? est_rows : 64;
+    if (est > 16000000)
+        est = 16000000;
+
+    if (att_indices != NULL && n_cols_req > 0)
+    {
+        for (int k = 0; k < n_cols_req; k++)
+        {
+            int ai = att_indices[k];
+            if (ai < 0 || ai >= natts)
+            {
+                pg_warp_arrow_batch_destroy(b);
+                if (err_buf && err_sz > 0)
+                    snprintf(err_buf, err_sz, "invalid attribute index %d", ai);
+                return NULL;
+            }
+            Form_pg_attribute att = TupleDescAttr(tupdesc, ai);
+            if (!col_builder_init(&b->cols[b->n_cols], att, est))
+            {
+                pg_warp_arrow_batch_destroy(b);
+                if (err_buf && err_sz > 0)
+                    snprintf(err_buf, err_sz, "failed to initialize Arrow column builder");
+                return NULL;
+            }
+            if (col_name_overrides && col_name_overrides[k])
+                snprintf(b->cols[b->n_cols].name, sizeof(b->cols[b->n_cols].name), "%s", col_name_overrides[k]);
+            b->att_map[b->n_cols++] = ai;
+        }
+    }
+    else
+    {
+        for (int i = 0; i < natts; i++)
+        {
+            Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+            if (att->attisdropped)
+                continue;
+            if (!col_builder_init(&b->cols[b->n_cols], att, est))
+            {
+                pg_warp_arrow_batch_destroy(b);
+                if (err_buf && err_sz > 0)
+                    snprintf(err_buf, err_sz, "failed to initialize Arrow column builder");
+                return NULL;
+            }
+            if (col_name_overrides && col_name_overrides[b->n_cols])
+                snprintf(b->cols[b->n_cols].name, sizeof(b->cols[b->n_cols].name), "%s", col_name_overrides[b->n_cols]);
+            b->att_map[b->n_cols++] = i;
+        }
+    }
+    return b;
+}
+
+bool
+pg_warp_arrow_batch_append_values(
+    PgWarpArrowBatchBuilder *b,
+    const Datum             *values,
+    const bool              *isnull)
+{
+    if (!b || b->finalized)
+        return false;
+    for (int c = 0; c < b->n_cols; c++)
+    {
+        int ai = b->att_map[c];
+        if (!col_builder_append(&b->cols[c], b->n_rows, values[ai], isnull[ai]))
+            return false;
+    }
+    b->n_rows++;
+    return true;
+}
+
+bool
+pg_warp_arrow_batch_append_tuple(
+    PgWarpArrowBatchBuilder *b,
+    HeapTuple                tup,
+    TupleDesc                tupdesc)
+{
+    if (!b || !tup || !tupdesc || b->finalized)
+        return false;
+    int   natts = tupdesc->natts;
+    Datum stack_vals[64];
+    bool  stack_nulls[64];
+    Datum *vals = (natts <= 64) ? stack_vals : (Datum *) palloc((size_t) natts * sizeof(Datum));
+    bool  *nulls = (natts <= 64) ? stack_nulls : (bool *) palloc((size_t) natts * sizeof(bool));
+
+    heap_deform_tuple(tup, tupdesc, vals, nulls);
+    bool ok = pg_warp_arrow_batch_append_values(b, vals, nulls);
+
+    if (natts > 64)
+    {
+        pfree(vals);
+        pfree(nulls);
+    }
+    return ok;
+}
+
+int64
+pg_warp_arrow_batch_num_rows(const PgWarpArrowBatchBuilder *b)
+{
+    return b ? (int64) b->n_rows : 0;
+}
+
+bool
+pg_warp_arrow_batch_finalize(
+    PgWarpArrowBatchBuilder *b,
+    struct ArrowSchema      *out_schema,
+    struct ArrowArray       *out_array,
+    int64                   *out_rows)
+{
+    if (!b || b->finalized)
+        return false;
 
     memset(out_schema, 0, sizeof(*out_schema));
     memset(out_array, 0, sizeof(*out_array));
 
-    att_map = (int *) malloc((size_t) (natts > 0 ? natts : 1) * sizeof(int));
-    cols = (ColBuilder *) calloc((size_t) (natts > 0 ? natts : 1), sizeof(ColBuilder));
-    if (!att_map || !cols)
-    {
-        free(att_map);
-        free(cols);
-        snprintf(err_buf, err_sz, "out of memory initializing Arrow column builders");
-        return false;
-    }
-
-    int64_t est_rows = 256;
-    if (rel->rd_rel && rel->rd_rel->reltuples > 0.0f)
-    {
-        double rt = (double) rel->rd_rel->reltuples * 1.05;
-        if (rt > 16000000.0)
-            rt = 16000000.0;
-        if (rt > 256.0)
-            est_rows = (int64_t) rt;
-    }
-
-    for (int i = 0; i < natts; i++)
-    {
-        Form_pg_attribute att = TupleDescAttr(tupdesc, i);
-        if (att->attisdropped)
-            continue;
-        if (!col_builder_init(&cols[n_live], att, est_rows))
-        {
-            for (int k = 0; k < n_live; k++)
-                col_builder_free(&cols[k]);
-            free(att_map);
-            free(cols);
-            snprintf(err_buf, err_sz, "failed to initialize Arrow column builder");
-            return false;
-        }
-        att_map[n_live++] = i;
-    }
-
-    /* Scan under ActiveSnapshot so MVCC visibility is exact */
-    slot = table_slot_create(rel, NULL);
-    scan = table_beginscan(rel, GetActiveSnapshot(), 0, NULL);
-
-    while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
-    {
-        CHECK_FOR_INTERRUPTS();
-        slot_getallattrs(slot);
-        for (int c = 0; c < n_live; c++)
-        {
-            int ai = att_map[c];
-            if (!col_builder_append(&cols[c], n_rows, slot->tts_values[ai], slot->tts_isnull[ai]))
-            {
-                table_endscan(scan);
-                ExecDropSingleTupleTableSlot(slot);
-                for (int k = 0; k < n_live; k++)
-                    col_builder_free(&cols[k]);
-                free(att_map);
-                free(cols);
-                snprintf(err_buf, err_sz, "out of memory appending Arrow row");
-                return false;
-            }
-        }
-        n_rows++;
-    }
-
-    table_endscan(scan);
-    ExecDropSingleTupleTableSlot(slot);
-    free(att_map);
-
-    /* Assemble root "+s" Arrow struct */
+    int n_live = b->n_cols;
     OwnedSchemaPriv *rsp = (OwnedSchemaPriv *) calloc(1, sizeof(OwnedSchemaPriv));
     OwnedArrayPriv  *rap = (OwnedArrayPriv *) calloc(1, sizeof(OwnedArrayPriv));
     rsp->format = strdup("+s");
@@ -1056,10 +1123,10 @@ pg_warp_arrow_scan_relation(
     {
         rsp->children[c] = (struct ArrowSchema *) calloc(1, sizeof(struct ArrowSchema));
         rap->children[c] = (struct ArrowArray *) calloc(1, sizeof(struct ArrowArray));
-        col_builder_finalize(&cols[c], n_rows, rsp->children[c], rap->children[c]);
-        col_builder_free(&cols[c]);
+        col_builder_finalize(&b->cols[c], b->n_rows, rsp->children[c], rap->children[c]);
+        col_builder_free(&b->cols[c]);
     }
-    free(cols);
+    b->finalized = true;
 
     out_schema->format = rsp->format;
     out_schema->name = rsp->name;
@@ -1068,7 +1135,7 @@ pg_warp_arrow_scan_relation(
     out_schema->release = release_owned_schema;
     out_schema->private_data = rsp;
 
-    out_array->length = n_rows;
+    out_array->length = b->n_rows;
     out_array->null_count = 0;
     out_array->offset = 0;
     out_array->n_buffers = 1;
@@ -1079,8 +1146,88 @@ pg_warp_arrow_scan_relation(
     out_array->private_data = rap;
 
     if (out_rows)
-        *out_rows = (int64) n_rows;
+        *out_rows = (int64) b->n_rows;
     return true;
+}
+
+void
+pg_warp_arrow_batch_destroy(PgWarpArrowBatchBuilder *b)
+{
+    if (!b)
+        return;
+    if (!b->finalized && b->cols)
+    {
+        for (int c = 0; c < b->n_cols; c++)
+            col_builder_free(&b->cols[c]);
+    }
+    free(b->cols);
+    free(b->att_map);
+    free(b);
+}
+
+bool
+pg_warp_arrow_scan_relation_snapshot(
+    Relation            rel,
+    Snapshot            snap,
+    struct ArrowSchema *out_schema,
+    struct ArrowArray  *out_array,
+    int64              *out_rows,
+    char               *err_buf,
+    size_t              err_sz)
+{
+    TupleDesc tupdesc = RelationGetDescr(rel);
+    int64     est_rows = 256;
+    if (rel->rd_rel && rel->rd_rel->reltuples > 0.0f)
+    {
+        double rt = (double) rel->rd_rel->reltuples * 1.05;
+        if (rt > 16000000.0)
+            rt = 16000000.0;
+        if (rt > 256.0)
+            est_rows = (int64) rt;
+    }
+
+    PgWarpArrowBatchBuilder *b = pg_warp_arrow_batch_create(
+        tupdesc, NULL, 0, NULL, est_rows, err_buf, err_sz);
+    if (!b)
+        return false;
+
+    TupleTableSlot *slot = table_slot_create(rel, NULL);
+    TableScanDesc   scan = table_beginscan(rel, snap ? snap : GetActiveSnapshot(), 0, NULL);
+
+    while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+    {
+        CHECK_FOR_INTERRUPTS();
+        slot_getallattrs(slot);
+        if (!pg_warp_arrow_batch_append_values(b, slot->tts_values, slot->tts_isnull))
+        {
+            table_endscan(scan);
+            ExecDropSingleTupleTableSlot(slot);
+            pg_warp_arrow_batch_destroy(b);
+            if (err_buf && err_sz > 0)
+                snprintf(err_buf, err_sz, "out of memory appending Arrow row");
+            return false;
+        }
+    }
+
+    table_endscan(scan);
+    ExecDropSingleTupleTableSlot(slot);
+
+    bool ok = pg_warp_arrow_batch_finalize(b, out_schema, out_array, out_rows);
+    pg_warp_arrow_batch_destroy(b);
+    return ok;
+}
+
+bool
+pg_warp_arrow_scan_relation(
+    Relation            rel,
+    struct ArrowSchema *out_schema,
+    struct ArrowArray  *out_array,
+    int64              *out_rows,
+    char               *err_buf,
+    size_t              err_sz)
+{
+    return pg_warp_arrow_scan_relation_snapshot(
+        rel, GetActiveSnapshot(), out_schema, out_array, out_rows, err_buf, err_sz);
 }
 
 /* -------------------------------------------------------------------------

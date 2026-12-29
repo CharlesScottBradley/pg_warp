@@ -2,6 +2,25 @@
 
 All notable changes to `pg_warp` are documented in this file.
 
+## [0.3.0] - 2026-12-29
+
+### Added and Improved
+- **Shared-Memory Mirror Registry & Lock-Free Transaction Freshness (`src/pg_warp/pg_warp_shmem.c`, `src/pg_warp/pg_warp_catalog.c`, `src/pg_warp/pg_warp_init.c`):**
+  - Added fixed-size `PgWarpShmemState` (1,024 mirror slots, 32 worker slots) registered via `shmem_request_hook`/`shmem_startup_hook` with lock-free `pg_atomic_uint64` counters, `ConditionVariable sync_cv`, and `Latch` wakeup, removing catalog row-lock updates from DML triggers.
+  - Added savepoint-exact `XactCallback`/`SubXactCallback` uncommitted dirty tracking, `CacheInvalidateRelcacheByRelid` PlanCache invalidation, `REPEATABLE READ`/`SERIALIZABLE` `synced_xmax <= snap->xmin` snapshot guards, and live 64-bit FNV-1a `TupleDesc` `schema_hash` verification.
+  - Added PostgreSQL `EventTrigger` handlers (`warp.on_ddl_command_end` for `ALTER TABLE` / `ALTER MATERIALIZED VIEW` and `warp.on_sql_drop`) to invalidate drifted mirrors and clean up dropped tables automatically.
+- **Incremental Mirror Sync & `pg_warp_sync` BackgroundWorker (`src/pg_warp/pg_warp_decode.c`, `src/pg_warp/pg_warp_sync.c`, `src/pg_warp/pg_warp_arrow.c`, `sql/pg_warp--0.2--0.3.sql`, `sql/pg_warp--0.3.sql`):**
+  - Added native PostgreSQL 18 logical decoding output plugin (`_PG_output_plugin_init`) with O(1) shared-memory relation filtering, in-memory PK coalescing (including PK moves and intra-batch `INSERT`+`DELETE` cancellation), `XLogFlush(GetXLogInsertRecPtr())` before slot drain, and crash-safe `confirmed_flush` advancement.
+  - Added zero-config `wal_level = replica` statement transition-table PK-delta capture (`warp.mirror_delta_pks`) with O(1) bulk-load threshold escalation and pure-`INSERT` delete-skipping.
+  - Unified both capture engines onto `pg_warp_apply_delta_batch()` (atomic `.warpdb` v4 `BEGIN -> DELETE -> INSERT -> COMMIT` paired with `WarpDB v2.1.1` projected `DELETE`, exact DML row-count tracking, and automatic `VACUUM` compaction) and added the `pg_warp_sync` BackgroundWorker plus SQL APIs `warp.warpdb_sync_status()`, `warp.warpdb_sync_catchup()`, `warp.warpdb_enable_auto_sync()`, and `warp.warpdb_disable_auto_sync()`.
+  - Added `PG_POSTMASTER` GUC gating behind `process_shared_preload_libraries_in_progress` so dynamic `CREATE EXTENSION pg_warp` without `shared_preload_libraries` works cleanly, and dynamic `output_plugin_libraries` probing for PostgreSQL 18.6+ compatibility.
+- **Recursive Lexical-Scope `CustomScan (WarpDB)` SQL Deparser (`src/pg_warp/pg_warp_deparse.c`, `src/pg_warp/pg_warp_planner.c`):**
+  - Refactored `pg_warp_deparse.c` onto a recursive `DeparseCtx`/`DeparseScope` stack (`deparse_query_node()`) with globally unique aliases, `varlevelsup`/`ctelevelsup` resolution, and flattened `all_rtable`/`all_perminfos` propagation for native PostgreSQL `GRANT` checks across every nested block.
+  - Added full support for non-recursive CTEs, PostgreSQL `VIEW`s (rejecting `security_barrier`), derived tables, `SubLink` (`EXISTS`, `ANY`/`IN`, `ALL`, `EXPR`, 3-valued `NOT IN` NULL parity), `WindowFunc`/`WindowClause` (explicit `RANGE`/`ROWS` frames and `NULLS FIRST`/`LAST`), `SetOperationStmt` (`UNION`/`INTERSECT`/`EXCEPT` `[ALL]`), `ROLLUP`/`CUBE`/`GROUPING SETS`, simple `CASE` (`T_CaseTestExpr` stack), `EXTRACT`, `DATE_TRUNC`, `STDDEV_*`/`VAR_*`, `PERCENTILE_CONT`, and immutable constant folding with midnight-`DATE` preservation.
+  - Added `expr_contains_case_walker()` (unwrapping PG 18 `RTE_GROUP`) to fail closed on `GROUP BY CASE ...` and verified 11/11 fail-closed decline guards.
+- **Verification, Benchmarks, and Card (`tests/test_incremental_sync.py`, `tests/test_deparse_coverage.py`, `bench/run_v0_3_{tpch_22,incremental}_bench.py`, `results/v0_3_*.json`, `docs/pg_warp_v0_3_benchmarks.{svg,png}`, `docs/V0_3_VERDICT.md`):**
+  - Verified 22/22 unmodified TPC-H SF1 queries on both Apple Silicon macOS (`132.65 ms` vs. `3,015.97 ms` indexed 8w PG 18.6, `22.74x` total / `19.73x` geomean, 22/22 wins) and ARM64 Linux (`277.61 ms` vs. `4,684.80 ms` indexed 8w PG 18.7, `16.88x` total / `15.67x` geomean, 22/22 wins), plus 1M-row incremental sync (`2.84` to `16.53 ms`, `11.3x` to `67.8x` on macOS; `42.47` to `131.82 ms`, `4.86x` to `14.38x` on ARM64 Linux).
+
 ## [0.2.0] - 2026-12-29
 
 ### Added and Improved

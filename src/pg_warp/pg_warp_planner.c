@@ -515,9 +515,9 @@ pg_warp_planner_hook(
                 stmt->parallelModeNeeded = false;
                 stmt->jitFlags = PGJIT_NONE;
                 stmt->planTree = (Plan *) cscan;
-                stmt->rtable = copyObject(parse->rtable);
+                stmt->rtable = dep.all_rtable ? copyObject(dep.all_rtable) : copyObject(parse->rtable);
 #if PG_VERSION_NUM >= 160000
-                stmt->permInfos = copyObject(parse->rteperminfos);
+                stmt->permInfos = dep.all_perminfos ? copyObject(dep.all_perminfos) : copyObject(parse->rteperminfos);
 #endif
                 stmt->resultRelations = NIL;
                 stmt->appendRelations = NIL;

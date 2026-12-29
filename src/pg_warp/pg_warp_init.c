@@ -2,8 +2,9 @@
  * Copyright (c) 2026 Charles Scott Bradley
  * Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
  *
- * pg_warp PostgreSQL extension entrypoint (_PG_init), GUCs, transaction
- * callbacks, planner_hook registration, and pg_warp.status().
+ * pg_warp PostgreSQL extension entrypoint (_PG_init), GUCs, shared-memory
+ * hooks, commit/abort/savepoint transaction callbacks, planner_hook
+ * registration, and warp.status().
  */
 
 #include "pg_warp_internal.h"
@@ -17,10 +18,11 @@
 #include "utils/jsonb.h"
 
 #include <stdio.h>
+#include <string.h>
 
 PG_MODULE_MAGIC;
 
-/* GUCs */
+/* Core GUCs */
 bool  pg_warp_guc_accelerate = false;
 bool  pg_warp_guc_allow_cpp_udf = false;
 bool  pg_warp_guc_allow_local_io = false;
@@ -31,18 +33,44 @@ char *pg_warp_guc_backend = NULL;
 char *pg_warp_guc_warpdb_lib_path = NULL;
 char *pg_warp_guc_warpcc_lib_path = NULL;
 
+/* Track 2 incremental/continuous sync GUCs */
+bool  pg_warp_guc_sync_worker = true;
+char *pg_warp_guc_sync_database = NULL;
+int   pg_warp_guc_sync_interval_ms = 100;
+char *pg_warp_guc_sync_mode = NULL;
+int   pg_warp_guc_max_staleness_ms = 0;
+int   pg_warp_guc_sync_wait_ms = 0;
+int   pg_warp_guc_incremental_max_rows = 50000;
+int   pg_warp_guc_compact_wal_rows = 8192;
+
 planner_hook_type pg_warp_prev_planner_hook = NULL;
+
+extern void pg_warp_install_shmem_hooks(void);
+
+static bool
+check_sync_mode_guc(char **newval, void **extra, GucSource source)
+{
+    (void) extra;
+    (void) source;
+    if (!newval || !*newval)
+        return false;
+    if (strcmp(*newval, "strict") == 0 || strcmp(*newval, "bounded") == 0)
+        return true;
+    GUC_check_errdetail("pg_warp.sync_mode must be 'strict' or 'bounded'.");
+    return false;
+}
 
 static void
 pg_warp_xact_callback(XactEvent event, void *arg)
 {
     (void) arg;
-    if (event == XACT_EVENT_COMMIT ||
-        event == XACT_EVENT_PARALLEL_COMMIT ||
-        event == XACT_EVENT_ABORT ||
-        event == XACT_EVENT_PARALLEL_ABORT)
+    if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_PARALLEL_COMMIT)
     {
-        pg_warp_tx_reset_dirty();
+        pg_warp_tx_on_commit();
+    }
+    else if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT)
+    {
+        pg_warp_tx_on_abort();
     }
 }
 
@@ -50,13 +78,14 @@ static void
 pg_warp_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
                          SubTransactionId parentSubid, void *arg)
 {
-    (void) mySubid;
-    (void) parentSubid;
     (void) arg;
-    if (event == SUBXACT_EVENT_ABORT_SUB)
+    if (event == SUBXACT_EVENT_COMMIT_SUB)
     {
-        /* Conservative: reset uncommitted dirty set only at top-level commit/abort.
-         * Keeping dirty flags across subxact abort is strictly safe (never serves stale). */
+        pg_warp_tx_on_subxact_commit(mySubid, parentSubid);
+    }
+    else if (event == SUBXACT_EVENT_ABORT_SUB)
+    {
+        pg_warp_tx_on_subxact_abort(mySubid);
     }
 }
 
@@ -107,32 +136,6 @@ _PG_init(void)
         NULL,
         NULL);
 
-    DefineCustomBoolVariable(
-        "pg_warp.zygote",
-        "Start shared pg_warp_zygote BackgroundWorker when loaded via shared_preload_libraries.",
-        NULL,
-        &pg_warp_guc_zygote,
-        true,
-        PGC_POSTMASTER,
-        0,
-        NULL,
-        NULL,
-        NULL);
-
-    DefineCustomIntVariable(
-        "pg_warp.zygote_cache_size",
-        "Maximum WJIT0002 blobs retained in shared pg_warp_zygote cache.",
-        NULL,
-        &pg_warp_guc_zygote_cache_size,
-        512,
-        16,
-        8192,
-        PGC_POSTMASTER,
-        0,
-        NULL,
-        NULL,
-        NULL);
-
     DefineCustomIntVariable(
         "pg_warp.threads",
         "Number of WarpDB execution threads (0 = hardware default).",
@@ -149,7 +152,7 @@ _PG_init(void)
 
     DefineCustomStringVariable(
         "pg_warp.backend",
-        "WarpDB compiler backend override (empty = default: warpcc/ftlc).",
+        "WarpDB compiler backend override (empty = default: warpcc-jit/ftlc).",
         NULL,
         &pg_warp_guc_backend,
         "",
@@ -171,22 +174,163 @@ _PG_init(void)
         NULL,
         NULL);
 
-    DefineCustomStringVariable(
-        "pg_warp.warpcc_lib_path",
-        "Optional explicit path to libwarpcc shared library for pg_warp_zygote.",
+    /* Track 2 runtime GUCs (valid both preloaded and dynamically loaded) */
+    DefineCustomIntVariable(
+        "pg_warp.sync_interval_ms",
+        "Background micro-batch flush interval in milliseconds for pg_warp_sync.",
         NULL,
-        &pg_warp_guc_warpcc_lib_path,
-        "",
-        PGC_POSTMASTER,
+        &pg_warp_guc_sync_interval_ms,
+        100,
+        5,
+        60000,
+        PGC_SIGHUP,
         0,
         NULL,
         NULL,
         NULL);
 
-    MarkGUCPrefixReserved("pg_warp");
+    DefineCustomStringVariable(
+        "pg_warp.sync_mode",
+        "Mirror freshness check mode: 'strict' (linearizable) or 'bounded' (HTAP lag-bounded).",
+        NULL,
+        &pg_warp_guc_sync_mode,
+        "strict",
+        PGC_USERSET,
+        0,
+        check_sync_mode_guc,
+        NULL,
+        NULL);
 
-    if (process_shared_preload_libraries_in_progress && pg_warp_guc_zygote)
-        pg_warp_register_zygote_worker();
+    DefineCustomIntVariable(
+        "pg_warp.max_staleness_ms",
+        "Maximum tolerated mirror staleness in milliseconds when pg_warp.sync_mode = 'bounded'.",
+        NULL,
+        &pg_warp_guc_max_staleness_ms,
+        0,
+        0,
+        3600000,
+        PGC_USERSET,
+        0,
+        NULL,
+        NULL,
+        NULL);
+
+    DefineCustomIntVariable(
+        "pg_warp.sync_wait_ms",
+        "Optional bounded wait in milliseconds for pg_warp_sync catch-up before falling back to PostgreSQL.",
+        NULL,
+        &pg_warp_guc_sync_wait_ms,
+        0,
+        0,
+        30000,
+        PGC_USERSET,
+        0,
+        NULL,
+        NULL,
+        NULL);
+
+    DefineCustomIntVariable(
+        "pg_warp.incremental_max_rows",
+        "Maximum changed rows per statement recorded in replica PK-delta queue before flagging full resync.",
+        NULL,
+        &pg_warp_guc_incremental_max_rows,
+        50000,
+        100,
+        5000000,
+        PGC_SUSET,
+        0,
+        NULL,
+        NULL,
+        NULL);
+
+    DefineCustomIntVariable(
+        "pg_warp.compact_wal_rows",
+        "Auto-VACUUM WAL row threshold for .warpdb v4 mirrors.",
+        NULL,
+        &pg_warp_guc_compact_wal_rows,
+        8192,
+        256,
+        1000000,
+        PGC_SUSET,
+        0,
+        NULL,
+        NULL,
+        NULL);
+
+    /* PGC_POSTMASTER variables and shmem/worker hooks may only be registered during
+     * shared_preload_libraries startup; dynamic CREATE EXTENSION skips them cleanly. */
+    if (process_shared_preload_libraries_in_progress)
+    {
+        DefineCustomBoolVariable(
+            "pg_warp.zygote",
+            "Start shared pg_warp_zygote BackgroundWorker when loaded via shared_preload_libraries.",
+            NULL,
+            &pg_warp_guc_zygote,
+            true,
+            PGC_POSTMASTER,
+            0,
+            NULL,
+            NULL,
+            NULL);
+
+        DefineCustomIntVariable(
+            "pg_warp.zygote_cache_size",
+            "Maximum WJIT0002 blobs retained in shared pg_warp_zygote cache.",
+            NULL,
+            &pg_warp_guc_zygote_cache_size,
+            512,
+            16,
+            8192,
+            PGC_POSTMASTER,
+            0,
+            NULL,
+            NULL,
+            NULL);
+
+        DefineCustomStringVariable(
+            "pg_warp.warpcc_lib_path",
+            "Optional explicit path to libwarpcc shared library for pg_warp_zygote.",
+            NULL,
+            &pg_warp_guc_warpcc_lib_path,
+            "",
+            PGC_POSTMASTER,
+            0,
+            NULL,
+            NULL,
+            NULL);
+
+        DefineCustomBoolVariable(
+            "pg_warp.sync_worker",
+            "Allow pg_warp_sync BackgroundWorker for continuous incremental mirror freshness.",
+            NULL,
+            &pg_warp_guc_sync_worker,
+            true,
+            PGC_POSTMASTER,
+            0,
+            NULL,
+            NULL,
+            NULL);
+
+        DefineCustomStringVariable(
+            "pg_warp.sync_database",
+            "Optional database name to auto-start pg_warp_sync BackgroundWorker at server boot.",
+            NULL,
+            &pg_warp_guc_sync_database,
+            "",
+            PGC_POSTMASTER,
+            0,
+            NULL,
+            NULL,
+            NULL);
+
+        pg_warp_install_shmem_hooks();
+        if (pg_warp_guc_zygote)
+            pg_warp_register_zygote_worker();
+        if (pg_warp_guc_sync_worker && pg_warp_guc_sync_database && pg_warp_guc_sync_database[0])
+            pg_warp_register_boot_sync_worker();
+    }
+
+    MarkGUCPrefixReserved("pg_warp");
 
     pg_warp_register_custom_scan();
 
@@ -206,14 +350,31 @@ pg_warp_status(PG_FUNCTION_ARGS)
     (void) fcinfo;
     const WarpdbApi *api = pg_warp_get_warpdb_api();
     bool             zygote_ok = pg_warp_zygote_socket_exists();
+    bool             shmem_ok = pg_warp_shmem_available();
+    bool             logical_ok = pg_warp_logical_available();
+    pid_t            worker_pid = 0;
+    bool             worker_logical = false;
+    uint64           worker_batches = 0;
+    uint64           worker_rows = 0;
+    bool             worker_active = pg_warp_shmem_sync_worker_active(
+        MyDatabaseId, &worker_pid, &worker_logical, &worker_batches, &worker_rows);
     StringInfoData   buf;
     Datum            res;
 
     initStringInfo(&buf);
     appendStringInfo(&buf,
-        "{\"version\":\"0.2.0\","
+        "{\"version\":\"0.3.0\","
         "\"libwarpdb_available\":%s,"
         "\"zygote_socket_active\":%s,"
+        "\"shmem_active\":%s,"
+        "\"logical_wal_available\":%s,"
+        "\"sync_worker_active\":%s,"
+        "\"sync_worker_pid\":%d,"
+        "\"sync_worker_mode\":\"%s\","
+        "\"sync_worker_batches\":%llu,"
+        "\"sync_worker_rows\":%llu,"
+        "\"sync_mode\":\"%s\","
+        "\"max_staleness_ms\":%d,"
         "\"accelerate\":%s,"
         "\"allow_cpp_udf\":%s,"
         "\"allow_local_io\":%s,"
@@ -221,6 +382,15 @@ pg_warp_status(PG_FUNCTION_ARGS)
         "\"backend\":\"%s\"}",
         (api && api->available) ? "true" : "false",
         zygote_ok ? "true" : "false",
+        shmem_ok ? "true" : "false",
+        logical_ok ? "true" : "false",
+        worker_active ? "true" : "false",
+        (int) worker_pid,
+        worker_active ? (worker_logical ? "logical" : "replica") : "inactive",
+        (unsigned long long) worker_batches,
+        (unsigned long long) worker_rows,
+        (pg_warp_guc_sync_mode && pg_warp_guc_sync_mode[0]) ? pg_warp_guc_sync_mode : "strict",
+        pg_warp_guc_max_staleness_ms,
         pg_warp_guc_accelerate ? "true" : "false",
         pg_warp_guc_allow_cpp_udf ? "true" : "false",
         pg_warp_guc_allow_local_io ? "true" : "false",

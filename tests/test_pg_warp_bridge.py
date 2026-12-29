@@ -439,9 +439,9 @@ def test_arrow_large_utf8_attnotnull_and_short_numeric_decimal(pg: EphemeralPG):
     a_wdb = pg.query_rows("SET pg_warp.accelerate = on;\n" + q_agg)
     assert a_pg == a_wdb, f"v0.2 Arrow aggregate parity mismatch:\nPG:  {a_pg}\nWDB: {a_wdb}"
 
-    # Verify status reports version 0.2.0
+    # Verify status reports version 0.3.0
     st = json.loads(pg.query_rows("SELECT warp.status();")[0])
-    assert st["version"] == "0.2.0", f"Expected version 0.2.0, got {st}"
+    assert st["version"] == "0.3.0", f"Expected version 0.3.0, got {st}"
 
     print("  [PASS] v0.2 Arrow large_utf8 ('U'), attnotnull fast path, reltuples pre-sizing, short-NUMERIC DECIMAL128")
 

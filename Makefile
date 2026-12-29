@@ -62,9 +62,12 @@ WARPJIT_SRCS := \
 
 PGWARP_SRCS := \
 	src/pg_warp/pg_warp_init.c \
+	src/pg_warp/pg_warp_shmem.c \
 	src/pg_warp/pg_warp_zygote.c \
 	src/pg_warp/pg_warp_arrow.c \
 	src/pg_warp/pg_warp_catalog.c \
+	src/pg_warp/pg_warp_decode.c \
+	src/pg_warp/pg_warp_sync.c \
 	src/pg_warp/pg_warp_srf.c \
 	src/pg_warp/pg_warp_deparse.c \
 	src/pg_warp/pg_warp_planner.c
