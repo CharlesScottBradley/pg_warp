@@ -265,36 +265,25 @@ def test_upgrade_htap_groupby_partitions_cancel_replica(root: Path, libwarpdb: s
         print("  [PASS] Declarative partitioned table mirror (replica mode: reordered ATTACH leaf, cross-partition move, TRUNCATE, DETACH/ATTACH DDL)")
 
         # 5. Query cancellation: statement_timeout (warpdb_sql + Custom Scan) & external pg_cancel_backend()
-        # Build a non-trivial join that takes > 1.5s inside WarpDB so 120ms timeout cancels mid-flight
+        # Build a deterministically slow single-threaded WarpDB join (1.25B pairs)
+        # so 120ms statement_timeout and external pg_cancel_backend() always fire
+        # mid-flight even on fast Apple Silicon cores.
         pg.psql(
             """
             CREATE TABLE cancel_a (k int4 NOT NULL, v int8 NOT NULL);
-            INSERT INTO cancel_a SELECT (g % 50), g FROM generate_series(1, 25000) g;
+            INSERT INTO cancel_a SELECT (g % 2), g FROM generate_series(1, 50000) g;
             CREATE TABLE cancel_b (k int4 NOT NULL, w int8 NOT NULL);
-            INSERT INTO cancel_b SELECT (g % 50), g FROM generate_series(1, 25000) g;
+            INSERT INTO cancel_b SELECT (g % 2), g FROM generate_series(1, 50000) g;
             SELECT * FROM warp.warpdb_sync('cancel_a'::regclass);
             SELECT * FROM warp.warpdb_sync('cancel_b'::regclass);
             """
         )
-        # Heavy equi-join (500 * 500 * 50 = 12.5M pairs, or 100M pairs with 50k x 50k / 25):
-        # Let's make it genuinely slow (~2-5s) so timeout ALWAYS fires inside WarpDB execute()!
-        pg.psql(
-            """
-            TRUNCATE cancel_a;
-            INSERT INTO cancel_a SELECT (g % 10), g FROM generate_series(1, 50000) g;
-            TRUNCATE cancel_b;
-            INSERT INTO cancel_b SELECT (g % 10), g FROM generate_series(1, 50000) g;
-            SELECT * FROM warp.warpdb_sync('cancel_a'::regclass);
-            SELECT * FROM warp.warpdb_sync('cancel_b'::regclass);
-            """
-        )
-        # 50,000 * 5,000 = 250,000,000 joined pairs!
         heavy_sql = "SELECT count(*), sum(a.v + b.w) FROM cancel_a a JOIN cancel_b b ON a.k = b.k WHERE (a.v * 3 + b.w * 7) % 13 = 0"
 
         # 5a. statement_timeout on Custom Scan (WarpDB)
         t0 = time.monotonic()
         err_cs = pg.query_expect_error(
-            f"SET pg_warp.accelerate = on; SET pg_warp.min_cost = 0; SET statement_timeout = '120ms';\n{heavy_sql};"
+            f"SET pg_warp.accelerate = on; SET pg_warp.min_cost = 0; SET pg_warp.threads = 1; SET statement_timeout = '120ms';\n{heavy_sql};"
         )
         dt_cs = time.monotonic() - t0
         assert "statement timeout" in err_cs.lower(), f"Expected statement timeout on CustomScan, got: {err_cs}"
@@ -303,7 +292,7 @@ def test_upgrade_htap_groupby_partitions_cancel_replica(root: Path, libwarpdb: s
         # 5b. statement_timeout on warp.warpdb_sql()
         t0 = time.monotonic()
         err_srf = pg.query_expect_error(
-            f"SET statement_timeout = '120ms';\n"
+            f"SET pg_warp.threads = 1; SET statement_timeout = '120ms';\n"
             f"SELECT c, s FROM warp.warpdb_sql($q${heavy_sql}$q$) AS t(c int8, s int8);"
         )
         dt_srf = time.monotonic() - t0
@@ -326,6 +315,7 @@ def test_upgrade_htap_groupby_partitions_cancel_replica(root: Path, libwarpdb: s
         proc.stdin.write(
             "SET pg_warp.accelerate = on;\n"
             "SET pg_warp.min_cost = 0;\n"
+            "SET pg_warp.threads = 1;\n"
             "SELECT pg_backend_pid();\n"
         )
         proc.stdin.flush()
@@ -336,9 +326,16 @@ def test_upgrade_htap_groupby_partitions_cancel_replica(root: Path, libwarpdb: s
         proc.stdin.write(heavy_sql + ";\n")
         proc.stdin.flush()
 
-        # Cancel it from a second connection after 150 ms
+        # Wait until backend is actively running the query, then send pg_cancel_backend()
         def do_cancel():
-            time.sleep(0.15)
+            for _ in range(40):
+                st = pg.query_rows(
+                    f"SELECT state FROM pg_stat_activity WHERE pid = {target_pid} AND query LIKE '%cancel_a%';"
+                )
+                if st == ["active"]:
+                    break
+                time.sleep(0.02)
+            time.sleep(0.08)
             pg.psql(f"SELECT pg_cancel_backend({target_pid});")
 
         th = threading.Thread(target=do_cancel)
