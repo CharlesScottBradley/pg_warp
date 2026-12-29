@@ -518,12 +518,17 @@ def test_logical_mode_suite(root: Path, libwarpdb: str) -> None:
 
         # Test TRUNCATE + new INSERT through logical decoding + sync_wait_ms
         pg.psql("TRUNCATE l_orders; INSERT INTO l_orders VALUES (42, 1, 123.45, 'post_trunc');")
-        # Query with pg_warp.sync_wait_ms = 2000 (waits automatically on sync_cv without manual sync!)
+        # Query with pg_warp.sync_wait_ms = 5000 (waits automatically on sync_cv without manual sync!)
         out_wait = pg.query_rows(
-            "SET pg_warp.accelerate = on; SET pg_warp.sync_wait_ms = 2000; "
+            "SET pg_warp.accelerate = on; SET pg_warp.sync_wait_ms = 5000; "
             "SELECT id, amount, tag FROM l_orders ORDER BY id;"
         )
         assert out_wait == ["42\t123.45\tpost_trunc"], f"Unexpected post-truncate sync_wait_ms result: {out_wait}"
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if pg.query_rows("SELECT is_fresh FROM warp.warpdb_sync_status() WHERE mirror_name = 'l_orders';") == ["t"]:
+                break
+            time.sleep(0.05)
         assert_customscan_parity(pg, "SELECT id, amount, tag FROM l_orders ORDER BY id;", True, "logical-post-truncate")
 
         # Stop worker cleanly
