@@ -82,7 +82,11 @@ else
   OPT_FLAGS      := -O3
   SAN_LDFLAGS    :=
   ifeq ($(UNAME_S),Linux)
-    FORTIFY_FLAGS := -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+    ifeq (,$(findstring _FORTIFY_SOURCE,$(PG_CPPFLAGS) $(CPPFLAGS) $(CFLAGS)))
+      FORTIFY_FLAGS := -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+    else
+      FORTIFY_FLAGS :=
+    endif
   else
     FORTIFY_FLAGS :=
   endif
