@@ -11,12 +11,37 @@ cleanly on exit.
 """
 
 import os
+import re
 import shutil
 import socket
 import subprocess
 import tempfile
 import time
 from pathlib import Path
+
+_GUC_CACHE: dict[str, set[str]] = {}
+
+
+def pg_supported_gucs(pg_bin: str) -> set[str]:
+    if pg_bin not in _GUC_CACHE:
+        out = subprocess.check_output(
+            [str(Path(pg_bin, "postgres")), "--describe-config"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        _GUC_CACHE[pg_bin] = {
+            line.split("\t", 1)[0] for line in out.splitlines() if line.strip()
+        }
+    return _GUC_CACHE[pg_bin]
+
+
+def pg_major_version(pg_bin: str) -> int:
+    out = subprocess.check_output(
+        [str(Path(pg_bin, "postgres")), "--version"],
+        text=True,
+    ).strip()
+    m = re.search(r"(\d+)", out)
+    return int(m.group(1)) if m else 18
 
 
 def find_pg_bin_dir() -> str:
@@ -59,6 +84,8 @@ class EphemeralPG:
         self.extra_conf = extra_conf or {}
         self.extension_dir = str(Path(extension_dir).resolve()) if extension_dir else None
         self.pg_bin = find_pg_bin_dir()
+        self.pg_major = pg_major_version(self.pg_bin)
+        self.supported_gucs = pg_supported_gucs(self.pg_bin)
         self.tmpdir = None
         self.pgdata = None
         self.sockdir = None
@@ -129,18 +156,36 @@ class EphemeralPG:
                 f"shared_preload_libraries = '{self.shared_preload_libraries}'"
             )
         if self.extension_dir:
-            ext_stage = os.path.join(self.tmpdir, "ext")
-            ext_sub = os.path.join(ext_stage, "extension")
-            os.makedirs(ext_sub, exist_ok=True)
             src_root = Path(self.extension_dir)
-            if (src_root / "pg_warp.control").exists():
-                shutil.copy2(src_root / "pg_warp.control", os.path.join(ext_sub, "pg_warp.control"))
-            for sqlf in (src_root / "sql").glob("pg_warp--*.sql"):
-                shutil.copy2(sqlf, os.path.join(ext_sub, sqlf.name))
-            conf_lines.append(
-                f"extension_control_path = '{ext_stage}:$system'"
-            )
+            if "extension_control_path" in self.supported_gucs:
+                ext_stage = os.path.join(self.tmpdir, "ext")
+                ext_sub = os.path.join(ext_stage, "extension")
+                os.makedirs(ext_sub, exist_ok=True)
+                if (src_root / "pg_warp.control").exists():
+                    shutil.copy2(src_root / "pg_warp.control", os.path.join(ext_sub, "pg_warp.control"))
+                for sqlf in (src_root / "sql").glob("pg_warp--*.sql"):
+                    shutil.copy2(sqlf, os.path.join(ext_sub, sqlf.name))
+                conf_lines.append(
+                    f"extension_control_path = '{ext_stage}:$system'"
+                )
+            else:
+                # PG 16/17 lack extension_control_path; install into sharedir/extension
+                # only if writable (e.g. inside ephemeral Docker/CI containers).
+                pg_cfg = Path(self.pg_bin, "pg_config")
+                if not pg_cfg.exists():
+                    pg_cfg = Path(shutil.which("pg_config") or "pg_config")
+                sharedir = subprocess.check_output(
+                    [str(pg_cfg), "--sharedir"], text=True
+                ).strip()
+                ext_dst = Path(sharedir) / "extension"
+                if ext_dst.exists() and os.access(ext_dst, os.W_OK):
+                    if (src_root / "pg_warp.control").exists():
+                        shutil.copy2(src_root / "pg_warp.control", ext_dst / "pg_warp.control")
+                    for sqlf in (src_root / "sql").glob("pg_warp--*.sql"):
+                        shutil.copy2(sqlf, ext_dst / sqlf.name)
         for k, v in self.extra_conf.items():
+            if k == "output_plugin_libraries" and k not in self.supported_gucs:
+                continue
             conf_lines.append(f"{k} = {v}")
 
         with open(os.path.join(self.pgdata, "postgresql.conf"), "a") as f:

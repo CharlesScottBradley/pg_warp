@@ -16,13 +16,16 @@
 
 #include "pg_warp_internal.h"
 
+#include "access/attmap.h"
 #include "access/htup_details.h"
 #include "access/relation.h"
 #include "access/table.h"
 #include "access/transam.h"
+#include "access/tupconvert.h"
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "access/xlogutils.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/pg_type_d.h"
 #include "executor/spi.h"
 #include "fmgr.h"
@@ -36,7 +39,6 @@
 #include "storage/ipc.h"
 #include "storage/latch.h"
 #include "storage/proc.h"
-#include "storage/procnumber.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
@@ -85,7 +87,7 @@ pg_warp_sync_sighup(SIGNAL_ARGS)
 bool
 pg_warp_logical_available(void)
 {
-    if (!XLogLogicalInfoActive() || max_replication_slots <= 0)
+    if (!PG_WARP_LOGICAL_WAL_ACTIVE() || max_replication_slots <= 0)
         return false;
 
     /* PostgreSQL 18.6+ restricts logical output plugins via output_plugin_libraries.
@@ -346,10 +348,9 @@ pg_warp_apply_delta_batch(
     if (api->register_table_fn(sess, mi->mirror_name, mi->dir_path) != 0)
         return false;
 
-    char del_tmp[96];
-    char ins_tmp[96];
-    snprintf(del_tmp, sizeof(del_tmp), "__pg_del_%d", (int) getpid());
-    snprintf(ins_tmp, sizeof(ins_tmp), "__pg_ins_%d", (int) getpid());
+    /* Stable backend-private staging names enable 100% WarpDB kernel cache hits across PIDs */
+    const char *del_tmp = "__pg_del";
+    const char *ins_tmp = "__pg_ins";
 
     bool del_registered = false;
     bool ins_registered = false;
@@ -595,7 +596,7 @@ ensure_logical_slot_exists(Oid dbid)
     {
         /* Create as RS_EPHEMERAL first (PostgreSQL logicalfuncs.c pattern) so any
          * error before DecodingContextFindStartpoint() drops the slot cleanly. */
-        ReplicationSlotCreate(slot_name, true, RS_EPHEMERAL, false, false, false);
+        PG_WARP_CREATE_EPHEMERAL_LOGICAL_SLOT(slot_name);
         LogicalDecodingContext *ctx = CreateInitDecodingContext(
             "pg_warp", NIL, false, InvalidXLogRecPtr,
             &xl_routine, nop_prepare_write, nop_do_write, NULL);
@@ -645,12 +646,13 @@ pg_warp_full_sync_mirror(
     Relation rel = table_open(relid, lockmode);
 
     if (rel->rd_rel->relkind != RELKIND_RELATION &&
-        rel->rd_rel->relkind != RELKIND_MATVIEW)
+        rel->rd_rel->relkind != RELKIND_MATVIEW &&
+        rel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE)
     {
         table_close(rel, lockmode);
         ereport(ERROR,
                 (errcode(ERRCODE_WRONG_OBJECT_TYPE),
-                 errmsg("pg_warp: warpdb_sync supports ordinary tables and materialized views only")));
+                 errmsg("pg_warp: warpdb_sync supports ordinary tables, partitioned tables, and materialized views only")));
     }
 
     char *mirror_name = mirror_name_opt
@@ -665,6 +667,26 @@ pg_warp_full_sync_mirror(
                  errmsg("pg_warp: invalid mirror_name \"%s\"", mirror_name)));
     }
 
+    bool       is_partitioned = (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE);
+    Oid       *part_leaves = NULL;
+    int        n_part_leaves = 0;
+
+    if (is_partitioned)
+    {
+        List     *inh = find_all_inheritors(relid, lockmode, NULL);
+        int       cap = list_length(inh);
+        ListCell *lc;
+        if (cap > 0)
+            part_leaves = (Oid *) palloc((size_t) cap * sizeof(Oid));
+        foreach(lc, inh)
+        {
+            Oid cid = lfirst_oid(lc);
+            if (cid != relid && get_rel_relkind(cid) == RELKIND_RELATION)
+                part_leaves[n_part_leaves++] = cid;
+        }
+        list_free(inh);
+    }
+
     int64      schema_hash = pg_warp_compute_schema_hash(RelationGetDescr(rel));
     XLogRecPtr lsn_before = GetXLogInsertRecPtr();
     Snapshot   snap = GetLatestSnapshot();
@@ -676,13 +698,16 @@ pg_warp_full_sync_mirror(
     char               err_buf[256];
 
     PushActiveSnapshot(snap);
-    bool scan_ok = pg_warp_arrow_scan_relation_snapshot(
-        rel, snap, &schema, &array, &n_rows, err_buf, sizeof(err_buf));
+    bool scan_ok = is_partitioned
+                       ? pg_warp_arrow_scan_partitioned_snapshot(
+                             rel, part_leaves, n_part_leaves, snap, &schema, &array, &n_rows, err_buf, sizeof(err_buf))
+                       : pg_warp_arrow_scan_relation_snapshot(
+                             rel, snap, &schema, &array, &n_rows, err_buf, sizeof(err_buf));
     PopActiveSnapshot();
 
     char *rel_nsp = get_namespace_name(RelationGetNamespace(rel));
     char *rel_name = pstrdup(RelationGetRelationName(rel));
-    bool  is_ordinary = (rel->rd_rel->relkind == RELKIND_RELATION);
+    bool  install_triggers = (rel->rd_rel->relkind == RELKIND_RELATION || is_partitioned);
     table_close(rel, lockmode);
 
     if (!scan_ok)
@@ -806,7 +831,7 @@ pg_warp_full_sync_mirror(
             1, dt, dv, NULL, false, 0);
     }
 
-    if (is_ordinary)
+    if (install_triggers)
     {
         if (!pg_warp_install_mirror_triggers(relid, rel_nsp, rel_name, logical_mode))
         {
@@ -821,6 +846,12 @@ pg_warp_full_sync_mirror(
         MyDatabaseId, relid, mirror_name, dir_path,
         new_epoch, new_epoch, n_rows, schema_hash,
         lsn_before, snap_xmax, 0, 0, flags, false);
+    if (is_partitioned)
+        pg_warp_shmem_set_partition_leaves(MyDatabaseId, relid, part_leaves, n_part_leaves);
+    else
+        pg_warp_shmem_remove_partition_parent(MyDatabaseId, relid);
+    if (part_leaves)
+        pfree(part_leaves);
 
     CacheInvalidateRelcacheByRelid(relid);
     pg_warp_shmem_broadcast_sync();
@@ -1209,7 +1240,7 @@ pg_warp_drain_logical_slot(Oid filter_relid)
 
     PG_TRY();
     {
-        ReplicationSlotAcquire(slot_name, true, true);
+        PG_WARP_ACQUIRE_SLOT(slot_name);
         slot_acquired = true;
 
         LogicalDecodingContext *ctx = CreateDecodingContext(
@@ -1335,13 +1366,53 @@ pg_warp_drain_logical_slot(Oid filter_relid)
                 max_lsn = dr->commit_lsn;
             if (dr->op == 'T')
             {
-                is_trunc = true;
-                last_trunc_idx = i;
+                if (dr->leaf_relid != relid)
+                    need_full = true; /* Leaf partition TRUNCATE does not empty sibling partitions */
+                else
+                {
+                    is_trunc = true;
+                    last_trunc_idx = i;
+                }
             }
             else if (!has_pk && (dr->op == 'U' || dr->op == 'D'))
             {
                 need_full = true;
             }
+        }
+
+        if (need_full)
+        {
+            relation_close(rel, AccessShareLock);
+            (void) pg_warp_full_sync_mirror(relid, mi.mirror_name, NULL, 0, NULL, 0, NULL);
+            continue;
+        }
+
+        /* Convert any leaf-partition decoded tuples whose physical column layout differs
+         * from the partitioned parent (e.g., ATTACH PARTITION with reordered/dropped cols). */
+        for (int i = last_trunc_idx + 1; i < collector.n_rows; i++)
+        {
+            PgWarpDecodedRow *dr = &collector.rows[i];
+            if (dr->relid != relid || dr->op == 'T' || dr->leaf_relid == relid || !OidIsValid(dr->leaf_relid))
+                continue;
+            if (dr->commit_lsn != InvalidXLogRecPtr && dr->commit_lsn <= mi.synced_lsn)
+                continue;
+            Relation leaf_rel = try_relation_open(dr->leaf_relid, AccessShareLock);
+            if (!leaf_rel)
+            {
+                need_full = true;
+                break;
+            }
+            TupleConversionMap *cmap = convert_tuples_by_name(RelationGetDescr(leaf_rel), tupdesc);
+            if (cmap)
+            {
+                if (dr->oldtuple)
+                    dr->oldtuple = execute_attr_map_tuple(dr->oldtuple, cmap);
+                if (dr->newtuple)
+                    dr->newtuple = execute_attr_map_tuple(dr->newtuple, cmap);
+                free_conversion_map(cmap);
+            }
+            dr->leaf_relid = relid;
+            relation_close(leaf_rel, AccessShareLock);
         }
 
         if (need_full)
@@ -1860,8 +1931,8 @@ pg_warp_sync_worker_main(Datum main_arg)
     }
 
     bool logical_mode = pg_warp_logical_available();
-    pg_warp_shmem_register_sync_worker(MyDatabaseId, MyProcPid, MyProcNumber, logical_mode);
-    on_proc_exit(pg_warp_sync_worker_exit, (Datum) 0);
+    pg_warp_shmem_register_sync_worker(MyDatabaseId, MyProcPid, PG_WARP_MY_PROCNO, logical_mode);
+    before_shmem_exit(pg_warp_sync_worker_exit, (Datum) 0);
 
     elog(LOG, "pg_warp_sync: started for database oid=%u (mode=%s, interval=%dms)",
          (unsigned) MyDatabaseId, logical_mode ? "logical" : "replica", pg_warp_guc_sync_interval_ms);

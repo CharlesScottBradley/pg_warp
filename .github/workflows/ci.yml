@@ -1,0 +1,204 @@
+name: pg_warp CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_x64_bench:
+        description: "Run native Linux x86_64 PG 18 benchmarks (warpjit, 22/22 TPC-H SF1, 1M incremental sync)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: pg_warp-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64-pg16
+            os: ubuntu-24.04
+            pg_ver: "16"
+            warpdb_tar: warpdb-v2.1.2-linux-x86_64.tar.gz
+            lib_ext: so
+          - name: linux-x86_64-pg17
+            os: ubuntu-24.04
+            pg_ver: "17"
+            warpdb_tar: warpdb-v2.1.2-linux-x86_64.tar.gz
+            lib_ext: so
+          - name: linux-x86_64-pg18
+            os: ubuntu-24.04
+            pg_ver: "18"
+            warpdb_tar: warpdb-v2.1.2-linux-x86_64.tar.gz
+            lib_ext: so
+          - name: linux-arm64-pg18
+            os: ubuntu-24.04-arm
+            pg_ver: "18"
+            warpdb_tar: warpdb-v2.1.2-linux-aarch64.tar.gz
+            lib_ext: so
+          - name: macos-arm64-pg18
+            os: macos-15
+            pg_ver: "18"
+            warpdb_tar: warpdb-v2.1.2-darwin-arm64.tar.gz
+            lib_ext: dylib
+
+    steps:
+      - name: Checkout pg_warp
+        uses: actions/checkout@v4
+
+      - name: Install PostgreSQL ${{ matrix.pg_ver }} (Linux PGDG)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates gnupg build-essential python3-venv postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y "postgresql-${{ matrix.pg_ver }}" "postgresql-server-dev-${{ matrix.pg_ver }}"
+          sudo systemctl stop postgresql || true
+          echo "PG_BIN_DIR=/usr/lib/postgresql/${{ matrix.pg_ver }}/bin" >> "$GITHUB_ENV"
+
+      - name: Install PostgreSQL 18 (macOS Homebrew)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew update
+          brew install postgresql@18
+          PG_PREFIX="$(brew --prefix postgresql@18)"
+          echo "PG_BIN_DIR=${PG_PREFIX}/bin" >> "$GITHUB_ENV"
+
+      - name: Build warpcc v0.3.0 & install libwarpcc + WarpDB v2.1.2 runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.ftlc/bin" "$HOME/.ftlc/lib"
+
+          git clone --depth 1 --branch v0.3.0 https://github.com/CharlesScottBradley/warpcc.git /tmp/warpcc
+          NPROC="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+          make -C /tmp/warpcc -j"${NPROC}" host libjit
+          cp /tmp/warpcc/build/warpcc "$HOME/.ftlc/bin/warpcc"
+          cp /tmp/warpcc/build/ftlc-bootstrap "$HOME/.ftlc/bin/ftlc"
+          cp "/tmp/warpcc/build/libwarpcc.${{ matrix.lib_ext }}" "$HOME/.ftlc/lib/"
+
+          curl -fsSL "https://github.com/CharlesScottBradley/warpdb/releases/download/v2.1.2/${{ matrix.warpdb_tar }}" -o /tmp/warpdb.tar.gz
+          mkdir -p /tmp/warpdb_unpack
+          tar -xzf /tmp/warpdb.tar.gz -C /tmp/warpdb_unpack
+          cp /tmp/warpdb_unpack/warpdb-*/lib/"libwarpdb.${{ matrix.lib_ext }}" "$HOME/.ftlc/lib/"
+
+          echo "$HOME/.ftlc/bin" >> "$GITHUB_PATH"
+          echo "WARPCC_BIN=$HOME/.ftlc/bin/warpcc" >> "$GITHUB_ENV"
+          echo "WARPCC_JIT_LIB=$HOME/.ftlc/lib/libwarpcc.${{ matrix.lib_ext }}" >> "$GITHUB_ENV"
+          echo "WARPDB_LIB_PATH=$HOME/.ftlc/lib/libwarpdb.${{ matrix.lib_ext }}" >> "$GITHUB_ENV"
+
+          python3 -m venv /tmp/pgwarp_venv
+          /tmp/pgwarp_venv/bin/pip install --upgrade pip
+          /tmp/pgwarp_venv/bin/pip install duckdb
+
+      - name: Build warpjit & pg_warp (-Wall -Wextra -Werror) and audit link hygiene
+        shell: bash
+        run: |
+          set -euo pipefail
+          NPROC="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+          make PG_CONFIG="${PG_BIN_DIR}/pg_config" info
+          make -j"${NPROC}" PG_CONFIG="${PG_BIN_DIR}/pg_config" all
+
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            ldd build/warpjit.so build/pg_warp.so
+            ! ldd build/warpjit.so build/pg_warp.so | grep -E "libwarpdb|libwarpcc"
+            if [ "${{ matrix.pg_ver }}" != "18" ]; then
+              SHAREDIR="$("${PG_BIN_DIR}/pg_config" --sharedir)"
+              sudo cp pg_warp.control "${SHAREDIR}/extension/"
+              sudo cp sql/pg_warp--*.sql "${SHAREDIR}/extension/"
+            fi
+          else
+            otool -L build/warpjit.dylib build/pg_warp.dylib
+            ! otool -L build/warpjit.dylib build/pg_warp.dylib | grep -E "libwarpdb|libwarpcc"
+          fi
+
+      - name: Run all 5 test suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=/tmp/pgwarp_venv/bin/python
+          "$PY" tests/test_warpjit_correctness.py
+          "$PY" tests/test_pg_warp_bridge.py
+          "$PY" tests/test_incremental_sync.py
+          "$PY" tests/test_deparse_coverage.py
+          "$PY" tests/test_v0_4_htap_partition_cancel.py
+
+  bench-linux-x86_64:
+    name: bench-linux-x86_64-pg18
+    if: github.event_name == 'workflow_dispatch' && inputs.run_x64_bench == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout pg_warp
+        uses: actions/checkout@v4
+
+      - name: Install PostgreSQL 18 (PGDG) & runtime deps
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates gnupg build-essential python3-venv postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-18 postgresql-server-dev-18
+          sudo systemctl stop postgresql || true
+          echo "PG_BIN_DIR=/usr/lib/postgresql/18/bin" >> "$GITHUB_ENV"
+          ls -la "$(/usr/lib/postgresql/18/bin/pg_config --pkglibdir)/llvmjit.so" || true
+
+          mkdir -p "$HOME/.ftlc/bin" "$HOME/.ftlc/lib"
+          git clone --depth 1 --branch v0.3.0 https://github.com/CharlesScottBradley/warpcc.git /tmp/warpcc
+          make -C /tmp/warpcc -j"$(nproc)" host libjit
+          cp /tmp/warpcc/build/warpcc "$HOME/.ftlc/bin/warpcc"
+          cp /tmp/warpcc/build/ftlc-bootstrap "$HOME/.ftlc/bin/ftlc"
+          cp /tmp/warpcc/build/libwarpcc.so "$HOME/.ftlc/lib/"
+
+          curl -fsSL "https://github.com/CharlesScottBradley/warpdb/releases/download/v2.1.2/warpdb-v2.1.2-linux-x86_64.tar.gz" -o /tmp/warpdb.tar.gz
+          mkdir -p /tmp/warpdb_unpack
+          tar -xzf /tmp/warpdb.tar.gz -C /tmp/warpdb_unpack
+          cp /tmp/warpdb_unpack/warpdb-*/lib/libwarpdb.so "$HOME/.ftlc/lib/"
+
+          echo "$HOME/.ftlc/bin" >> "$GITHUB_PATH"
+          echo "WARPCC_BIN=$HOME/.ftlc/bin/warpcc" >> "$GITHUB_ENV"
+          echo "WARPCC_JIT_LIB=$HOME/.ftlc/lib/libwarpcc.so" >> "$GITHUB_ENV"
+          echo "WARPDB_LIB_PATH=$HOME/.ftlc/lib/libwarpdb.so" >> "$GITHUB_ENV"
+
+          python3 -m venv /tmp/pgwarp_venv
+          /tmp/pgwarp_venv/bin/pip install --upgrade pip
+          /tmp/pgwarp_venv/bin/pip install duckdb
+
+      - name: Build warpjit & pg_warp
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" PG_CONFIG="${PG_BIN_DIR}/pg_config" all
+
+      - name: Run native x86_64 Linux PG 18 benchmarks
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=/tmp/pgwarp_venv/bin/python
+          mkdir -p bench-out /tmp/tpch_sf1
+          "$PY" bench/export_tpch_sf1_data.py --out-dir /tmp/tpch_sf1
+          "$PY" bench/run_warpjit_bench.py --out bench-out/v0_4_warpjit_linux_x64.json
+          "$PY" bench/run_v0_3_tpch_22_bench.py --data-dir /tmp/tpch_sf1 --out-json bench-out/v0_4_tpch_linux_x64.json --label linux_x86_64 --version 0.4.0
+          "$PY" bench/run_v0_3_incremental_bench.py --out-json bench-out/v0_4_incremental_linux_x64.json --label linux_x86_64 --version 0.4.0
+          ls -lh bench-out/
+
+      - name: Upload native x86_64 benchmark artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: v0_4_bench_linux_x64
+          path: bench-out/v0_4_*_linux_x64.json
+          retention-days: 14

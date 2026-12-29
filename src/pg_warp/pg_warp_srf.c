@@ -37,7 +37,7 @@ pg_warp_sql_srf(PG_FUNCTION_ARGS)
 
     pg_warp_sync_all_fresh_mirrors_in_session(sess);
 
-    warpdb_result_t *res = api->execute_fn(sess, query, "{}");
+    warpdb_result_t *res = pg_warp_execute_cancellable(sess, query, "{}");
     if (!res)
     {
         ereport(ERROR,
@@ -96,7 +96,7 @@ pg_warp_query_json(PG_FUNCTION_ARGS)
 
     pg_warp_sync_all_fresh_mirrors_in_session(sess);
 
-    warpdb_result_t *res = api->execute_fn(sess, query, "{}");
+    warpdb_result_t *res = pg_warp_execute_cancellable(sess, query, "{}");
     if (!res)
     {
         ereport(ERROR,
@@ -173,7 +173,7 @@ pg_warp_explain(PG_FUNCTION_ARGS)
     initStringInfo(&exp_sql);
     appendStringInfo(&exp_sql, "EXPLAIN %s", query);
 
-    warpdb_result_t *res = api->execute_fn(sess, exp_sql.data, "{}");
+    warpdb_result_t *res = pg_warp_execute_cancellable(sess, exp_sql.data, "{}");
     pfree(exp_sql.data);
     if (!res)
     {

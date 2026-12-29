@@ -20,7 +20,6 @@
 #include "storage/latch.h"
 #include "storage/lwlock.h"
 #include "storage/proc.h"
-#include "storage/procnumber.h"
 #include "storage/shmem.h"
 #include "utils/inval.h"
 #include "utils/timestamp.h"
@@ -60,12 +59,21 @@ typedef struct PgWarpMirrorSlot
     pg_atomic_uint32 flags;
 } PgWarpMirrorSlot;
 
+typedef struct PgWarpShmemPartEntry
+{
+    bool in_use;
+    Oid  dbid;
+    Oid  leaf_relid;
+    Oid  parent_relid;
+} PgWarpShmemPartEntry;
+
 typedef struct PgWarpShmemState
 {
     LWLock              *lock;
     ConditionVariable    sync_cv;
     PgWarpSyncWorkerSlot workers[PG_WARP_MAX_SYNC_WORKERS];
     PgWarpMirrorSlot     slots[PG_WARP_MAX_MIRRORS];
+    PgWarpShmemPartEntry part_leaves[PG_WARP_MAX_PART_LEAVES];
 } PgWarpShmemState;
 
 static PgWarpShmemState       *g_shmem = NULL;
@@ -108,7 +116,7 @@ pg_warp_shmem_startup(void)
         ConditionVariableInit(&g_shmem->sync_cv);
         for (int i = 0; i < PG_WARP_MAX_SYNC_WORKERS; i++)
         {
-            pg_atomic_init_u32(&g_shmem->workers[i].procno, (uint32) INVALID_PROC_NUMBER);
+            pg_atomic_init_u32(&g_shmem->workers[i].procno, (uint32) PG_WARP_INVALID_PROCNO);
             pg_atomic_init_u32(&g_shmem->workers[i].stop_requested, 0);
             pg_atomic_init_u64(&g_shmem->workers[i].batches_applied, 0);
             pg_atomic_init_u64(&g_shmem->workers[i].rows_applied, 0);
@@ -292,6 +300,81 @@ pg_warp_shmem_lookup_mirror(Oid dbid, Oid relid, PgWarpMirrorInfo *out)
     return true;
 }
 
+static Oid
+resolve_mirror_relid_locked(Oid dbid, Oid relid)
+{
+    for (int i = 0; i < PG_WARP_MAX_PART_LEAVES; i++)
+    {
+        if (g_shmem->part_leaves[i].in_use &&
+            g_shmem->part_leaves[i].dbid == dbid &&
+            g_shmem->part_leaves[i].leaf_relid == relid)
+            return g_shmem->part_leaves[i].parent_relid;
+    }
+    return relid;
+}
+
+Oid
+pg_warp_shmem_resolve_mirror_relid(Oid dbid, Oid relid)
+{
+    if (!g_shmem || !OidIsValid(dbid) || !OidIsValid(relid))
+        return relid;
+
+    LWLockAcquire(g_shmem->lock, LW_SHARED);
+    Oid res = resolve_mirror_relid_locked(dbid, relid);
+    LWLockRelease(g_shmem->lock);
+    return res;
+}
+
+void
+pg_warp_shmem_set_partition_leaves(Oid dbid, Oid parent_relid, const Oid *leaves, int n_leaves)
+{
+    if (!g_shmem || !OidIsValid(dbid) || !OidIsValid(parent_relid))
+        return;
+
+    LWLockAcquire(g_shmem->lock, LW_EXCLUSIVE);
+    for (int i = 0; i < PG_WARP_MAX_PART_LEAVES; i++)
+    {
+        if (g_shmem->part_leaves[i].in_use &&
+            g_shmem->part_leaves[i].dbid == dbid &&
+            g_shmem->part_leaves[i].parent_relid == parent_relid)
+            g_shmem->part_leaves[i].in_use = false;
+    }
+    for (int k = 0; k < n_leaves; k++)
+    {
+        if (!OidIsValid(leaves[k]))
+            continue;
+        for (int i = 0; i < PG_WARP_MAX_PART_LEAVES; i++)
+        {
+            if (!g_shmem->part_leaves[i].in_use)
+            {
+                g_shmem->part_leaves[i].in_use = true;
+                g_shmem->part_leaves[i].dbid = dbid;
+                g_shmem->part_leaves[i].leaf_relid = leaves[k];
+                g_shmem->part_leaves[i].parent_relid = parent_relid;
+                break;
+            }
+        }
+    }
+    LWLockRelease(g_shmem->lock);
+}
+
+void
+pg_warp_shmem_remove_partition_parent(Oid dbid, Oid parent_relid)
+{
+    if (!g_shmem || !OidIsValid(dbid) || !OidIsValid(parent_relid))
+        return;
+
+    LWLockAcquire(g_shmem->lock, LW_EXCLUSIVE);
+    for (int i = 0; i < PG_WARP_MAX_PART_LEAVES; i++)
+    {
+        if (g_shmem->part_leaves[i].in_use &&
+            g_shmem->part_leaves[i].dbid == dbid &&
+            g_shmem->part_leaves[i].parent_relid == parent_relid)
+            g_shmem->part_leaves[i].in_use = false;
+    }
+    LWLockRelease(g_shmem->lock);
+}
+
 bool
 pg_warp_shmem_is_mirrored(Oid dbid, Oid relid)
 {
@@ -299,7 +382,8 @@ pg_warp_shmem_is_mirrored(Oid dbid, Oid relid)
         return false;
 
     LWLockAcquire(g_shmem->lock, LW_SHARED);
-    PgWarpMirrorSlot *s = find_slot_locked(dbid, relid);
+    Oid               target = resolve_mirror_relid_locked(dbid, relid);
+    PgWarpMirrorSlot *s = find_slot_locked(dbid, target);
     bool              res = (s != NULL && (pg_atomic_read_u32(&s->flags) & PG_WARP_FLAG_DROPPED) == 0);
     LWLockRelease(g_shmem->lock);
     return res;
@@ -315,6 +399,13 @@ pg_warp_shmem_remove_mirror(Oid dbid, Oid relid)
     PgWarpMirrorSlot *s = find_slot_locked(dbid, relid);
     if (s)
         s->in_use = false;
+    for (int i = 0; i < PG_WARP_MAX_PART_LEAVES; i++)
+    {
+        if (g_shmem->part_leaves[i].in_use &&
+            g_shmem->part_leaves[i].dbid == dbid &&
+            g_shmem->part_leaves[i].parent_relid == relid)
+            g_shmem->part_leaves[i].in_use = false;
+    }
     LWLockRelease(g_shmem->lock);
 }
 
@@ -419,7 +510,7 @@ pg_warp_shmem_unregister_sync_worker(Oid dbid, pid_t pid)
     PgWarpSyncWorkerSlot *w = find_worker_slot_locked(dbid);
     if (w && (pid == 0 || w->pid == pid))
     {
-        pg_atomic_write_u32(&w->procno, (uint32) INVALID_PROC_NUMBER);
+        pg_atomic_write_u32(&w->procno, (uint32) PG_WARP_INVALID_PROCNO);
         w->pid = 0;
         w->in_use = false;
     }
@@ -444,7 +535,7 @@ pg_warp_shmem_sync_worker_active(
     if (w)
     {
         int pno = (int) pg_atomic_read_u32(&w->procno);
-        if (pno != INVALID_PROC_NUMBER && w->pid > 0)
+        if (pno != PG_WARP_INVALID_PROCNO && w->pid > 0)
         {
             active = true;
             if (out_pid)
@@ -467,7 +558,7 @@ pg_warp_shmem_request_sync_worker_stop(Oid dbid)
     if (!g_shmem || !OidIsValid(dbid))
         return;
 
-    int procno = INVALID_PROC_NUMBER;
+    int procno = PG_WARP_INVALID_PROCNO;
     LWLockAcquire(g_shmem->lock, LW_SHARED);
     PgWarpSyncWorkerSlot *w = find_worker_slot_locked(dbid);
     if (w)
@@ -477,7 +568,7 @@ pg_warp_shmem_request_sync_worker_stop(Oid dbid)
     }
     LWLockRelease(g_shmem->lock);
 
-    if (procno != INVALID_PROC_NUMBER)
+    if (procno != PG_WARP_INVALID_PROCNO)
         SetLatch(&GetPGProcByNumber(procno)->procLatch);
 }
 
@@ -517,14 +608,14 @@ pg_warp_shmem_wake_sync_worker(Oid dbid)
     if (!g_shmem || !OidIsValid(dbid))
         return;
 
-    int procno = INVALID_PROC_NUMBER;
+    int procno = PG_WARP_INVALID_PROCNO;
     LWLockAcquire(g_shmem->lock, LW_SHARED);
     PgWarpSyncWorkerSlot *w = find_worker_slot_locked(dbid);
     if (w)
         procno = (int) pg_atomic_read_u32(&w->procno);
     LWLockRelease(g_shmem->lock);
 
-    if (procno != INVALID_PROC_NUMBER)
+    if (procno != PG_WARP_INVALID_PROCNO)
         SetLatch(&GetPGProcByNumber(procno)->procLatch);
 }
 

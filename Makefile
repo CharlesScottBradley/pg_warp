@@ -86,11 +86,11 @@ warpjit: $(WARPJIT_TARGET)
 
 pg_warp: $(PGWARP_TARGET)
 
-$(BUILD_DIR)/warpjit/%.o: src/warpjit/%.c include/warpcc_jit.h include/zygote_ipc.h src/warpjit/warpjit_abi.h
+$(BUILD_DIR)/warpjit/%.o: src/warpjit/%.c include/warpcc_jit.h include/zygote_ipc.h src/warpjit/warpjit_abi.h src/warpjit/warpjit_compat.h
 	@mkdir -p $(BUILD_DIR)/warpjit
 	$(CC) $(CFLAGS_COMMON) -c $< -o $@
 
-$(BUILD_DIR)/pg_warp/%.o: src/pg_warp/%.c include/warpcc_jit.h include/warpdb_c.h include/zygote_ipc.h src/pg_warp/pg_warp_internal.h
+$(BUILD_DIR)/pg_warp/%.o: src/pg_warp/%.c include/warpcc_jit.h include/warpdb_c.h include/zygote_ipc.h src/pg_warp/pg_warp_internal.h src/pg_warp/pg_warp_compat.h
 	@mkdir -p $(BUILD_DIR)/pg_warp
 	$(CC) $(CFLAGS_COMMON) -c $< -o $@
 

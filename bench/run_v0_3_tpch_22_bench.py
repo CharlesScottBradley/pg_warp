@@ -191,6 +191,7 @@ def main() -> None:
     ap.add_argument("--out-json", required=True, help="Output locked JSON path")
     ap.add_argument("--runs", type=int, default=3, help="Warm timed runs per query")
     ap.add_argument("--label", default="", help="Sanitized platform label (e.g. macos_arm64 or linux_arm64)")
+    ap.add_argument("--version", default="0.4.0", help="Release version stamp")
     args = ap.parse_args()
 
     root = Path(__file__).resolve().parent.parent
@@ -204,7 +205,7 @@ def main() -> None:
 
     plat_label = args.label or f"{platform.system().lower()}_{platform.machine().lower()}"
 
-    print(f"Running pg_warp v0.3.0 full 22/22 TPC-H SF1 benchmark ({plat_label})...")
+    print(f"Running pg_warp v{args.version} full 22/22 TPC-H SF1 benchmark ({plat_label})...")
     with EphemeralPG(
         str(root / "build"),
         jit_provider="warpjit",
@@ -303,7 +304,7 @@ def main() -> None:
         total_ratio = pg_total_warm / max(warp_total_warm, 0.001)
 
         out = {
-            "version": "0.3.0",
+            "version": args.version,
             "benchmark": "tpch_sf1_22_queries",
             "platform": plat_label,
             "arch": platform.machine(),

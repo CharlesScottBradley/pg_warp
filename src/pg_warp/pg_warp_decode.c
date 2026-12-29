@@ -71,6 +71,7 @@ static bool
 collector_append_row(
     PgWarpDecodeCollector *c,
     Oid                    relid,
+    Oid                    leaf_relid,
     char                   op,
     TransactionId          xid,
     HeapTuple              oldtuple,
@@ -99,6 +100,7 @@ collector_append_row(
 
     PgWarpDecodedRow *r = &c->rows[c->n_rows++];
     r->relid = relid;
+    r->leaf_relid = leaf_relid;
     r->op = op;
     r->commit_lsn = InvalidXLogRecPtr;
     r->xid = xid;
@@ -150,7 +152,10 @@ pg_warp_decode_change(
     if (!relation)
         return;
 
-    Oid relid = relation->rd_id;
+    Oid leaf_relid = relation->rd_id;
+    Oid relid = pg_warp_shmem_available()
+                    ? pg_warp_shmem_resolve_mirror_relid(MyDatabaseId, leaf_relid)
+                    : leaf_relid;
     /* O(1) shared-memory filter: ignore non-mirrored tables with zero allocations */
     if (pg_warp_shmem_available() && !pg_warp_shmem_is_mirrored(MyDatabaseId, relid))
         return;
@@ -170,10 +175,11 @@ pg_warp_decode_change(
         collector_append_row(
             g_active_collector,
             relid,
+            leaf_relid,
             op,
             txn->xid,
-            change->data.tp.oldtuple,
-            change->data.tp.newtuple);
+            PG_WARP_REORDER_TUPLE(change->data.tp.oldtuple),
+            PG_WARP_REORDER_TUPLE(change->data.tp.newtuple));
     }
     else
     {
@@ -198,13 +204,16 @@ pg_warp_decode_truncate(
     {
         if (!relations[i])
             continue;
-        Oid relid = relations[i]->rd_id;
+        Oid leaf_relid = relations[i]->rd_id;
+        Oid relid = pg_warp_shmem_available()
+                        ? pg_warp_shmem_resolve_mirror_relid(MyDatabaseId, leaf_relid)
+                        : leaf_relid;
         if (pg_warp_shmem_available() && !pg_warp_shmem_is_mirrored(MyDatabaseId, relid))
             continue;
 
         if (g_active_collector)
         {
-            collector_append_row(g_active_collector, relid, 'T', txn->xid, NULL, NULL);
+            collector_append_row(g_active_collector, relid, leaf_relid, 'T', txn->xid, NULL, NULL);
         }
         else
         {

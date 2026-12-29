@@ -635,6 +635,7 @@ def main() -> None:
         extension_dir=str(root),
         extra_conf={
             "pg_warp.warpdb_lib_path": f"'{libwarpdb}'",
+            "pg_warp.min_cost": "0",
         },
     ) as pg:
         pg.psql("CREATE EXTENSION pg_warp;")
@@ -859,11 +860,37 @@ def main() -> None:
             ORDER BY 1, 2;
             """,
         )
-        print("  [PASS] ROLLUP, CUBE, simple CASE expr WHEN, DATE_TRUNC, STDDEV_SAMP, VAR_POP, PERCENTILE_CONT")
+        check_accelerated(
+            pg,
+            "group-by-case-expr",
+            """
+            SELECT
+                CASE dept WHEN 'eng' THEN 1 WHEN 'ops' THEN 2 ELSE 0 END AS d,
+                count(*),
+                sum(amt),
+                percentile_cont(0.5) WITHIN GROUP (ORDER BY amt)
+            FROM sales
+            GROUP BY 1
+            ORDER BY 1;
+            """,
+        )
+        check_accelerated(
+            pg,
+            "group-by-searched-case",
+            """
+            SELECT
+                CASE WHEN amt >= 200.0 THEN 'high' ELSE 'low' END AS bucket,
+                count(*),
+                sum(amt)
+            FROM sales
+            GROUP BY CASE WHEN amt >= 200.0 THEN 'high' ELSE 'low' END
+            ORDER BY 1;
+            """,
+        )
+        print("  [PASS] ROLLUP, CUBE, GROUP BY CASE, simple CASE expr WHEN, DATE_TRUNC, STDDEV_SAMP, VAR_POP, PERCENTILE_CONT")
 
         # 10. Strict Fail-Closed Decline Matrix (zero errors, cleanly delegated to native PG)
         decline_cases = [
-            ("group-by-case", "SELECT CASE dept WHEN 'eng' THEN 1 WHEN 'ops' THEN 2 ELSE 0 END AS d, count(*), percentile_cont(0.5) WITHIN GROUP (ORDER BY amt) FROM sales GROUP BY 1 ORDER BY 1;"),
             ("recursive-cte", "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 3) SELECT count(*) FROM r, sales;"),
             ("lateral-join", "SELECT s.id, x.v FROM sales s, LATERAL (SELECT s.amt * 2 AS v) x ORDER BY s.id;"),
             ("distinct-on", "SELECT DISTINCT ON (dept) dept, id, amt FROM sales ORDER BY dept, amt DESC;"),

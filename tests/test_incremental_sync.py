@@ -77,6 +77,7 @@ def test_replica_mode_suite(root: Path, libwarpdb: str) -> None:
         extra_conf={
             "wal_level": "'replica'",
             "pg_warp.warpdb_lib_path": f"'{libwarpdb}'",
+            "pg_warp.min_cost": "0",
             "pg_warp.incremental_max_rows": "500",
             "pg_warp.compact_wal_rows": "256",
         },
@@ -405,6 +406,7 @@ def test_logical_mode_suite(root: Path, libwarpdb: str) -> None:
             "max_wal_senders": "4",
             "output_plugin_libraries": "'pgoutput, test_decoding, pg_warp'",
             "pg_warp.warpdb_lib_path": f"'{libwarpdb}'",
+            "pg_warp.min_cost": "0",
             "pg_warp.sync_interval_ms": "25",
             "pg_warp.compact_wal_rows": "512",
         },
@@ -547,20 +549,20 @@ def test_non_preloaded_fallback(root: Path, libwarpdb: str) -> None:
     ) as pg:
         pg.psql("CREATE EXTENSION pg_warp;")
         st = json.loads(pg.query_rows("SELECT warp.status();")[0])
-        assert st["shmem_active"] is False and st["version"] == "0.3.0", f"Unexpected non-preloaded status: {st}"
+        assert st["shmem_active"] is False and st["version"] == "0.4.0", f"Unexpected non-preloaded status: {st}"
         pg.psql("CREATE TABLE np (id int4 PRIMARY KEY, x int4 NOT NULL); INSERT INTO np VALUES (1, 10), (2, 20);")
         pg.psql("SELECT * FROM warp.warpdb_sync('np'::regclass);")
-        exp_np = "\n".join(pg.query_rows("LOAD 'pg_warp'; SET pg_warp.accelerate = on; EXPLAIN SELECT sum(x) FROM np;"))
+        exp_np = "\n".join(pg.query_rows("LOAD 'pg_warp'; SET pg_warp.accelerate = on; SET pg_warp.min_cost = 0; EXPLAIN SELECT sum(x) FROM np;"))
         assert "Custom Scan (WarpDB)" in exp_np, f"Expected Custom Scan after LOAD 'pg_warp':\n{exp_np}"
-        assert pg.query_rows("LOAD 'pg_warp'; SET pg_warp.accelerate = on; SELECT sum(x) FROM np;") == ["30"]
+        assert pg.query_rows("LOAD 'pg_warp'; SET pg_warp.accelerate = on; SET pg_warp.min_cost = 0; SELECT sum(x) FROM np;") == ["30"]
         pg.psql("INSERT INTO np VALUES (3, 30);")
-        exp_dirty = "\n".join(pg.query_rows("LOAD 'pg_warp'; SET pg_warp.accelerate = on; EXPLAIN SELECT sum(x) FROM np;"))
+        exp_dirty = "\n".join(pg.query_rows("LOAD 'pg_warp'; SET pg_warp.accelerate = on; SET pg_warp.min_cost = 0; EXPLAIN SELECT sum(x) FROM np;"))
         assert "Custom Scan (WarpDB)" not in exp_dirty, f"Expected fallback after dirty DML:\n{exp_dirty}"
-        assert pg.query_rows("LOAD 'pg_warp'; SET pg_warp.accelerate = on; SELECT sum(x) FROM np;") == ["60"]
+        assert pg.query_rows("LOAD 'pg_warp'; SET pg_warp.accelerate = on; SET pg_warp.min_cost = 0; SELECT sum(x) FROM np;") == ["60"]
         pg.psql("SELECT * FROM warp.warpdb_sync('np'::regclass);")
-        exp_inc = "\n".join(pg.query_rows("LOAD 'pg_warp'; SET pg_warp.accelerate = on; EXPLAIN SELECT sum(x) FROM np;"))
+        exp_inc = "\n".join(pg.query_rows("LOAD 'pg_warp'; SET pg_warp.accelerate = on; SET pg_warp.min_cost = 0; EXPLAIN SELECT sum(x) FROM np;"))
         assert "Custom Scan (WarpDB)" in exp_inc, f"Expected Custom Scan after incremental resync:\n{exp_inc}"
-        assert pg.query_rows("LOAD 'pg_warp'; SET pg_warp.accelerate = on; SELECT sum(x) FROM np;") == ["60"]
+        assert pg.query_rows("LOAD 'pg_warp'; SET pg_warp.accelerate = on; SET pg_warp.min_cost = 0; SELECT sum(x) FROM np;") == ["60"]
         print("  [PASS] Non-preloaded catalog fallback works cleanly without shared_preload_libraries")
 
 

@@ -16,9 +16,11 @@
 
 #include "pg_warp_internal.h"
 
+#include "access/attmap.h"
 #include "access/htup_details.h"
 #include "access/table.h"
 #include "access/tableam.h"
+#include "access/tupconvert.h"
 #include "catalog/pg_type_d.h"
 #include "miscadmin.h"
 #include "utils/array.h"
@@ -1015,7 +1017,10 @@ pg_warp_arrow_batch_create(
                 return NULL;
             }
             if (col_name_overrides && col_name_overrides[k])
-                snprintf(b->cols[b->n_cols].name, sizeof(b->cols[b->n_cols].name), "%s", col_name_overrides[k]);
+            {
+                free(b->cols[b->n_cols].name);
+                b->cols[b->n_cols].name = strdup(col_name_overrides[k]);
+            }
             b->att_map[b->n_cols++] = ai;
         }
     }
@@ -1034,7 +1039,10 @@ pg_warp_arrow_batch_create(
                 return NULL;
             }
             if (col_name_overrides && col_name_overrides[b->n_cols])
-                snprintf(b->cols[b->n_cols].name, sizeof(b->cols[b->n_cols].name), "%s", col_name_overrides[b->n_cols]);
+            {
+                free(b->cols[b->n_cols].name);
+                b->cols[b->n_cols].name = strdup(col_name_overrides[b->n_cols]);
+            }
             b->att_map[b->n_cols++] = i;
         }
     }
@@ -1212,6 +1220,107 @@ pg_warp_arrow_scan_relation_snapshot(
     table_endscan(scan);
     ExecDropSingleTupleTableSlot(slot);
 
+    bool ok = pg_warp_arrow_batch_finalize(b, out_schema, out_array, out_rows);
+    pg_warp_arrow_batch_destroy(b);
+    return ok;
+}
+
+bool
+pg_warp_arrow_scan_partitioned_snapshot(
+    Relation            parent_rel,
+    const Oid          *leaves,
+    int                 n_leaves,
+    Snapshot            snap,
+    struct ArrowSchema *out_schema,
+    struct ArrowArray  *out_array,
+    int64              *out_rows,
+    char               *err_buf,
+    size_t              err_sz)
+{
+    TupleDesc parent_desc = RelationGetDescr(parent_rel);
+    Snapshot  use_snap = snap ? snap : GetActiveSnapshot();
+    double    est_total = 0.0;
+
+    for (int i = 0; i < n_leaves; i++)
+    {
+        Relation lr = table_open(leaves[i], AccessShareLock);
+        if (lr->rd_rel && lr->rd_rel->relkind == RELKIND_RELATION && lr->rd_rel->reltuples > 0.0f)
+            est_total += (double) lr->rd_rel->reltuples;
+        table_close(lr, NoLock);
+    }
+
+    int64 est_rows = 256;
+    if (est_total > 0.0)
+    {
+        double rt = est_total * 1.05;
+        if (rt > 16000000.0)
+            rt = 16000000.0;
+        if (rt > 256.0)
+            est_rows = (int64) rt;
+    }
+
+    PgWarpArrowBatchBuilder *b = pg_warp_arrow_batch_create(
+        parent_desc, NULL, 0, NULL, est_rows, err_buf, err_sz);
+    if (!b)
+        return false;
+
+    TupleTableSlot *parent_slot = MakeSingleTupleTableSlot(parent_desc, &TTSOpsVirtual);
+
+    for (int i = 0; i < n_leaves; i++)
+    {
+        Relation leaf_rel = table_open(leaves[i], AccessShareLock);
+        if (leaf_rel->rd_rel->relkind != RELKIND_RELATION)
+        {
+            table_close(leaf_rel, NoLock);
+            continue;
+        }
+
+        TupleDesc       leaf_desc = RelationGetDescr(leaf_rel);
+        AttrMap        *attmap = build_attrmap_by_name_if_req(leaf_desc, parent_desc, false);
+        TupleTableSlot *leaf_slot = table_slot_create(leaf_rel, NULL);
+        TableScanDesc   scan = table_beginscan(leaf_rel, use_snap, 0, NULL);
+
+        while (table_scan_getnextslot(scan, ForwardScanDirection, leaf_slot))
+        {
+            CHECK_FOR_INTERRUPTS();
+            bool ok;
+            if (attmap)
+            {
+                ExecClearTuple(parent_slot);
+                execute_attr_map_slot(attmap, leaf_slot, parent_slot);
+                slot_getallattrs(parent_slot);
+                ok = pg_warp_arrow_batch_append_values(
+                    b, parent_slot->tts_values, parent_slot->tts_isnull);
+            }
+            else
+            {
+                slot_getallattrs(leaf_slot);
+                ok = pg_warp_arrow_batch_append_values(
+                    b, leaf_slot->tts_values, leaf_slot->tts_isnull);
+            }
+            if (!ok)
+            {
+                table_endscan(scan);
+                ExecDropSingleTupleTableSlot(leaf_slot);
+                if (attmap)
+                    free_attrmap(attmap);
+                table_close(leaf_rel, NoLock);
+                ExecDropSingleTupleTableSlot(parent_slot);
+                pg_warp_arrow_batch_destroy(b);
+                if (err_buf && err_sz > 0)
+                    snprintf(err_buf, err_sz, "out of memory appending partitioned Arrow row");
+                return false;
+            }
+        }
+
+        table_endscan(scan);
+        ExecDropSingleTupleTableSlot(leaf_slot);
+        if (attmap)
+            free_attrmap(attmap);
+        table_close(leaf_rel, NoLock);
+    }
+
+    ExecDropSingleTupleTableSlot(parent_slot);
     bool ok = pg_warp_arrow_batch_finalize(b, out_schema, out_array, out_rows);
     pg_warp_arrow_batch_destroy(b);
     return ok;

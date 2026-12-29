@@ -256,32 +256,32 @@ warpjit_exec_rowcompare_step(ExprState *state, ExprEvalStep *op, int *jump_out)
 static void
 warpjit_exec_rowcompare_final(ExprState *state, ExprEvalStep *op)
 {
-    CompareType cmptype = op->d.rowcompare_final.cmptype;
-    int32       cmpresult = DatumGetInt32(*op->resvalue);
-    bool        result = false;
+    WARPJIT_ROWCMP_TYPE cmptype = WARPJIT_ROWCMP_FIELD(op);
+    int32               cmpresult = DatumGetInt32(*op->resvalue);
+    bool                result = false;
 
     switch (cmptype)
     {
-        case COMPARE_LT:
+        case WARPJIT_CMP_LT:
             result = (cmpresult < 0);
             break;
-        case COMPARE_LE:
+        case WARPJIT_CMP_LE:
             result = (cmpresult <= 0);
             break;
-        case COMPARE_EQ:
+        case WARPJIT_CMP_EQ:
             result = (cmpresult == 0);
             break;
-        case COMPARE_GE:
+        case WARPJIT_CMP_GE:
             result = (cmpresult >= 0);
             break;
-        case COMPARE_GT:
+        case WARPJIT_CMP_GT:
             result = (cmpresult > 0);
             break;
-        case COMPARE_NE:
+        case WARPJIT_CMP_NE:
             result = (cmpresult != 0);
             break;
         default:
-            elog(ERROR, "warpjit: unrecognized CompareType: %d", (int) cmptype);
+            elog(ERROR, "warpjit: unrecognized row compare type: %d", (int) cmptype);
             break;
     }
     *op->resvalue = BoolGetDatum(result);
@@ -317,9 +317,13 @@ static const WarpccHostSym kWarpjitHostSyms[] = {
     {"ExecEvalFuncExprFusage", (void *) (uintptr_t) ExecEvalFuncExprFusage},
     {"ExecEvalFuncExprStrictFusage", (void *) (uintptr_t) ExecEvalFuncExprStrictFusage},
     {"ExecEvalParamExec", (void *) (uintptr_t) ExecEvalParamExec},
+#if WARPJIT_HAS_PARAM_SET_AND_EXT
     {"ExecEvalParamSet", (void *) (uintptr_t) ExecEvalParamSet},
+#endif
     {"ExecEvalParamExtern", (void *) (uintptr_t) ExecEvalParamExtern},
+#if WARPJIT_HAS_IOCOERCE_SAFE
     {"ExecEvalCoerceViaIOSafe", (void *) (uintptr_t) ExecEvalCoerceViaIOSafe},
+#endif
     {"ExecEvalSQLValueFunction", (void *) (uintptr_t) ExecEvalSQLValueFunction},
     {"ExecEvalCurrentOfExpr", (void *) (uintptr_t) ExecEvalCurrentOfExpr},
     {"ExecEvalNextValueExpr", (void *) (uintptr_t) ExecEvalNextValueExpr},
@@ -341,7 +345,9 @@ static const WarpccHostSym kWarpjitHostSyms[] = {
     {"ExecEvalJsonConstructor", (void *) (uintptr_t) ExecEvalJsonConstructor},
     {"ExecEvalJsonIsPredicate", (void *) (uintptr_t) ExecEvalJsonIsPredicate},
     {"ExecEvalGroupingFunc", (void *) (uintptr_t) ExecEvalGroupingFunc},
+#if WARPJIT_HAS_MERGE_SUPPORT
     {"ExecEvalMergeSupportFunc", (void *) (uintptr_t) ExecEvalMergeSupportFunc},
+#endif
     {"ExecEvalSubPlan", (void *) (uintptr_t) ExecEvalSubPlan},
     {"ExecEvalWholeRowVar", (void *) (uintptr_t) ExecEvalWholeRowVar},
     {"ExecEvalSysVar", (void *) (uintptr_t) ExecEvalSysVar},
@@ -598,10 +604,12 @@ warpjit_emit_runtime_preamble(WarpJitBuf *b)
         "#define OFF_ST_CPARAM_FN    %zu\n"
         "#define OFF_ST_SBS_SUB_FN   %zu\n"
         "#define OFF_ST_SBS_FN       %zu\n"
+#if WARPJIT_HAS_HASHDATUM
         "#define OFF_ST_HASH_INIT    %zu\n"
         "#define OFF_ST_HASH_FCINFO  %zu\n"
         "#define OFF_ST_HASH_FNADDR  %zu\n"
         "#define OFF_ST_HASH_IRES    %zu\n"
+#endif
         "#define OFF_ST_WF_STATE     %zu\n"
         "#define OFF_WF_NO           %zu\n"
         "#define OFF_ST_AGG_DES_FC   %zu\n"
@@ -613,8 +621,10 @@ warpjit_emit_runtime_preamble(WarpJitBuf *b)
         "#define OFF_EC_SCAN         %zu\n"
         "#define OFF_EC_INNER        %zu\n"
         "#define OFF_EC_OUTER        %zu\n"
+#if WARPJIT_HAS_OLD_NEW_SLOTS
         "#define OFF_EC_OLD          %zu\n"
         "#define OFF_EC_NEW          %zu\n"
+#endif
         "#define OFF_EC_AGGVALS      %zu\n"
         "#define OFF_EC_AGGNULLS     %zu\n"
         "#define OFF_EC_CASEVAL      %zu\n"
@@ -676,10 +686,12 @@ warpjit_emit_runtime_preamble(WarpJitBuf *b)
         offsetof(ExprEvalStep, d.cparam.paramfunc),
         offsetof(ExprEvalStep, d.sbsref_subscript.subscriptfunc),
         offsetof(ExprEvalStep, d.sbsref.subscriptfunc),
+#if WARPJIT_HAS_HASHDATUM
         offsetof(ExprEvalStep, d.hashdatum_initvalue.init_value),
         offsetof(ExprEvalStep, d.hashdatum.fcinfo_data),
         offsetof(ExprEvalStep, d.hashdatum.fn_addr),
         offsetof(ExprEvalStep, d.hashdatum.iresult),
+#endif
         offsetof(ExprEvalStep, d.window_func.wfstate),
         offsetof(WindowFuncExprState, wfuncno),
         offsetof(ExprEvalStep, d.agg_deserialize.fcinfo_data),
@@ -691,8 +703,10 @@ warpjit_emit_runtime_preamble(WarpJitBuf *b)
         offsetof(ExprContext, ecxt_scantuple),
         offsetof(ExprContext, ecxt_innertuple),
         offsetof(ExprContext, ecxt_outertuple),
+#if WARPJIT_HAS_OLD_NEW_SLOTS
         offsetof(ExprContext, ecxt_oldtuple),
         offsetof(ExprContext, ecxt_newtuple),
+#endif
         offsetof(ExprContext, ecxt_aggvalues),
         offsetof(ExprContext, ecxt_aggnulls),
         offsetof(ExprContext, caseValue_datum),

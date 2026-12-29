@@ -34,36 +34,50 @@ warpjit_opcode_supported(ExprEvalOp opcode)
 {
     switch (opcode)
     {
+#if WARPJIT_HAS_DONE_SPLIT
         case EEOP_DONE_RETURN:
         case EEOP_DONE_NO_RETURN:
+#else
+        case EEOP_DONE:
+#endif
         case EEOP_INNER_FETCHSOME:
         case EEOP_OUTER_FETCHSOME:
         case EEOP_SCAN_FETCHSOME:
+#if WARPJIT_HAS_OLD_NEW_SLOTS
         case EEOP_OLD_FETCHSOME:
         case EEOP_NEW_FETCHSOME:
+#endif
         case EEOP_INNER_VAR:
         case EEOP_OUTER_VAR:
         case EEOP_SCAN_VAR:
+#if WARPJIT_HAS_OLD_NEW_SLOTS
         case EEOP_OLD_VAR:
         case EEOP_NEW_VAR:
+#endif
         case EEOP_INNER_SYSVAR:
         case EEOP_OUTER_SYSVAR:
         case EEOP_SCAN_SYSVAR:
+#if WARPJIT_HAS_OLD_NEW_SLOTS
         case EEOP_OLD_SYSVAR:
         case EEOP_NEW_SYSVAR:
+#endif
         case EEOP_WHOLEROW:
         case EEOP_ASSIGN_INNER_VAR:
         case EEOP_ASSIGN_OUTER_VAR:
         case EEOP_ASSIGN_SCAN_VAR:
+#if WARPJIT_HAS_OLD_NEW_SLOTS
         case EEOP_ASSIGN_OLD_VAR:
         case EEOP_ASSIGN_NEW_VAR:
+#endif
         case EEOP_ASSIGN_TMP:
         case EEOP_ASSIGN_TMP_MAKE_RO:
         case EEOP_CONST:
         case EEOP_FUNCEXPR:
         case EEOP_FUNCEXPR_STRICT:
+#if WARPJIT_HAS_FUNCEXPR_STRICT_12
         case EEOP_FUNCEXPR_STRICT_1:
         case EEOP_FUNCEXPR_STRICT_2:
+#endif
         case EEOP_FUNCEXPR_FUSAGE:
         case EEOP_FUNCEXPR_STRICT_FUSAGE:
         case EEOP_BOOL_AND_STEP_FIRST:
@@ -89,19 +103,27 @@ warpjit_opcode_supported(ExprEvalOp opcode)
         case EEOP_PARAM_EXEC:
         case EEOP_PARAM_EXTERN:
         case EEOP_PARAM_CALLBACK:
+#if WARPJIT_HAS_PARAM_SET_AND_EXT
         case EEOP_PARAM_SET:
+#endif
         case EEOP_CASE_TESTVAL:
+#if WARPJIT_HAS_PARAM_SET_AND_EXT
         case EEOP_CASE_TESTVAL_EXT:
+#endif
         case EEOP_MAKE_READONLY:
         case EEOP_IOCOERCE:
+#if WARPJIT_HAS_IOCOERCE_SAFE
         case EEOP_IOCOERCE_SAFE:
+#endif
         case EEOP_DISTINCT:
         case EEOP_NOT_DISTINCT:
         case EEOP_NULLIF:
         case EEOP_SQLVALUEFUNCTION:
         case EEOP_CURRENTOFEXPR:
         case EEOP_NEXTVALUEEXPR:
+#if WARPJIT_HAS_OLD_NEW_SLOTS
         case EEOP_RETURNINGEXPR:
+#endif
         case EEOP_ARRAYEXPR:
         case EEOP_ARRAYCOERCE:
         case EEOP_ROW:
@@ -116,14 +138,18 @@ warpjit_opcode_supported(ExprEvalOp opcode)
         case EEOP_SBSREF_ASSIGN:
         case EEOP_SBSREF_FETCH:
         case EEOP_DOMAIN_TESTVAL:
+#if WARPJIT_HAS_PARAM_SET_AND_EXT
         case EEOP_DOMAIN_TESTVAL_EXT:
+#endif
         case EEOP_DOMAIN_NOTNULL:
         case EEOP_DOMAIN_CHECK:
+#if WARPJIT_HAS_HASHDATUM
         case EEOP_HASHDATUM_SET_INITVAL:
         case EEOP_HASHDATUM_FIRST:
         case EEOP_HASHDATUM_FIRST_STRICT:
         case EEOP_HASHDATUM_NEXT32:
         case EEOP_HASHDATUM_NEXT32_STRICT:
+#endif
         case EEOP_CONVERT_ROWTYPE:
         case EEOP_SCALARARRAYOP:
         case EEOP_HASHED_SCALARARRAYOP:
@@ -133,12 +159,16 @@ warpjit_opcode_supported(ExprEvalOp opcode)
         case EEOP_AGGREF:
         case EEOP_GROUPING_FUNC:
         case EEOP_WINDOW_FUNC:
+#if WARPJIT_HAS_MERGE_SUPPORT
         case EEOP_MERGE_SUPPORT_FUNC:
+#endif
         case EEOP_SUBPLAN:
         case EEOP_AGG_STRICT_DESERIALIZE:
         case EEOP_AGG_DESERIALIZE:
         case EEOP_AGG_STRICT_INPUT_CHECK_ARGS:
+#if WARPJIT_HAS_AGG_STRICT_ARGS_1
         case EEOP_AGG_STRICT_INPUT_CHECK_ARGS_1:
+#endif
         case EEOP_AGG_STRICT_INPUT_CHECK_NULLS:
         case EEOP_AGG_PLAIN_PERGROUP_NULLCHECK:
         case EEOP_AGG_PLAIN_TRANS_INIT_STRICT_BYVAL:
@@ -167,13 +197,17 @@ warpjit_step_can_promote_producer(ExprEvalOp op)
         case EEOP_INNER_VAR:
         case EEOP_OUTER_VAR:
         case EEOP_SCAN_VAR:
+#if WARPJIT_HAS_OLD_NEW_SLOTS
         case EEOP_OLD_VAR:
         case EEOP_NEW_VAR:
+#endif
         case EEOP_CONST:
         case EEOP_FUNCEXPR:
         case EEOP_FUNCEXPR_STRICT:
+#if WARPJIT_HAS_FUNCEXPR_STRICT_12
         case EEOP_FUNCEXPR_STRICT_1:
         case EEOP_FUNCEXPR_STRICT_2:
+#endif
         case EEOP_NULLTEST_ISNULL:
         case EEOP_NULLTEST_ISNOTNULL:
         case EEOP_BOOLTEST_IS_TRUE:
@@ -190,9 +224,12 @@ warpjit_step_can_promote_producer(ExprEvalOp op)
 static bool
 warpjit_is_strict_func_op(ExprEvalOp op)
 {
-    return (op == EEOP_FUNCEXPR_STRICT ||
-            op == EEOP_FUNCEXPR_STRICT_1 ||
-            op == EEOP_FUNCEXPR_STRICT_2);
+    return (op == EEOP_FUNCEXPR_STRICT
+#if WARPJIT_HAS_FUNCEXPR_STRICT_12
+            || op == EEOP_FUNCEXPR_STRICT_1
+            || op == EEOP_FUNCEXPR_STRICT_2
+#endif
+    );
 }
 
 static bool
@@ -271,9 +308,11 @@ warpjit_build_plan(ExprState *state, int jit_flags, WarpJitStepPlan *plans)
             case EEOP_JUMP_IF_NOT_TRUE:
                 tgt = op->d.jump.jumpdone;
                 break;
+#if WARPJIT_HAS_OLD_NEW_SLOTS
             case EEOP_RETURNINGEXPR:
                 tgt = op->d.returningexpr.jumpdone;
                 break;
+#endif
             case EEOP_ROWCOMPARE_STEP:
                 tgt = op->d.rowcompare_step.jumpnull;
                 tgt2 = op->d.rowcompare_step.jumpdone;
@@ -281,15 +320,19 @@ warpjit_build_plan(ExprState *state, int jit_flags, WarpJitStepPlan *plans)
             case EEOP_SBSREF_SUBSCRIPTS:
                 tgt = op->d.sbsref_subscript.jumpdone;
                 break;
+#if WARPJIT_HAS_HASHDATUM
             case EEOP_HASHDATUM_FIRST_STRICT:
             case EEOP_HASHDATUM_NEXT32_STRICT:
                 tgt = op->d.hashdatum.jumpdone;
                 break;
+#endif
             case EEOP_AGG_STRICT_DESERIALIZE:
                 tgt = op->d.agg_deserialize.jumpnull;
                 break;
             case EEOP_AGG_STRICT_INPUT_CHECK_ARGS:
+#if WARPJIT_HAS_AGG_STRICT_ARGS_1
             case EEOP_AGG_STRICT_INPUT_CHECK_ARGS_1:
+#endif
             case EEOP_AGG_STRICT_INPUT_CHECK_NULLS:
                 tgt = op->d.agg_strict_input_check.jumpnull;
                 break;
@@ -372,8 +415,11 @@ warpjit_build_plan(ExprState *state, int jit_flags, WarpJitStepPlan *plans)
                     if (state->steps[i].d.make_readonly.value == arg_v)
                         aliased = true;
                 }
-                else if (oc == EEOP_AGG_STRICT_INPUT_CHECK_ARGS ||
-                         oc == EEOP_AGG_STRICT_INPUT_CHECK_ARGS_1)
+                else if (oc == EEOP_AGG_STRICT_INPUT_CHECK_ARGS
+#if WARPJIT_HAS_AGG_STRICT_ARGS_1
+                         || oc == EEOP_AGG_STRICT_INPUT_CHECK_ARGS_1
+#endif
+                )
                 {
                     if (state->steps[i].d.agg_strict_input_check.args == fc->args)
                         aliased = true;
@@ -446,8 +492,10 @@ warpjit_hash_plan(ExprState *state, int jit_flags, const WarpJitStepPlan *plans,
             case EEOP_INNER_FETCHSOME:
             case EEOP_OUTER_FETCHSOME:
             case EEOP_SCAN_FETCHSOME:
+#if WARPJIT_HAS_OLD_NEW_SLOTS
             case EEOP_OLD_FETCHSOME:
             case EEOP_NEW_FETCHSOME:
+#endif
                 if (jit_flags & PGJIT_DEFORM)
                     warpjit_deform_hash(key, op);
                 else
@@ -457,16 +505,20 @@ warpjit_hash_plan(ExprState *state, int jit_flags, const WarpJitStepPlan *plans,
             case EEOP_INNER_VAR:
             case EEOP_OUTER_VAR:
             case EEOP_SCAN_VAR:
+#if WARPJIT_HAS_OLD_NEW_SLOTS
             case EEOP_OLD_VAR:
             case EEOP_NEW_VAR:
+#endif
                 warpjit_key_mix32(key, (uint32_t) op->d.var.attnum);
                 break;
 
             case EEOP_ASSIGN_INNER_VAR:
             case EEOP_ASSIGN_OUTER_VAR:
             case EEOP_ASSIGN_SCAN_VAR:
+#if WARPJIT_HAS_OLD_NEW_SLOTS
             case EEOP_ASSIGN_OLD_VAR:
             case EEOP_ASSIGN_NEW_VAR:
+#endif
                 warpjit_key_mix32(key, (uint32_t) op->d.assign_var.resultnum);
                 warpjit_key_mix32(key, (uint32_t) op->d.assign_var.attnum);
                 break;
@@ -482,8 +534,10 @@ warpjit_hash_plan(ExprState *state, int jit_flags, const WarpJitStepPlan *plans,
 
             case EEOP_FUNCEXPR:
             case EEOP_FUNCEXPR_STRICT:
+#if WARPJIT_HAS_FUNCEXPR_STRICT_12
             case EEOP_FUNCEXPR_STRICT_1:
             case EEOP_FUNCEXPR_STRICT_2:
+#endif
                 warpjit_key_mix32(key, (uint32_t) op->d.func.nargs);
                 if (pl->inlined_func && op->d.func.finfo)
                     warpjit_key_mix32(key, (uint32_t) op->d.func.finfo->fn_oid);
@@ -507,10 +561,12 @@ warpjit_hash_plan(ExprState *state, int jit_flags, const WarpJitStepPlan *plans,
                 warpjit_key_mix32(key, (uint32_t) op->d.jump.jumpdone);
                 break;
 
+#if WARPJIT_HAS_OLD_NEW_SLOTS
             case EEOP_RETURNINGEXPR:
                 warpjit_key_mix32(key, (uint32_t) op->d.returningexpr.nullflag);
                 warpjit_key_mix32(key, (uint32_t) op->d.returningexpr.jumpdone);
                 break;
+#endif
 
             case EEOP_ROWCOMPARE_STEP:
                 warpjit_key_mix32(key, (uint32_t) op->d.rowcompare_step.jumpnull);
@@ -521,10 +577,12 @@ warpjit_hash_plan(ExprState *state, int jit_flags, const WarpJitStepPlan *plans,
                 warpjit_key_mix32(key, (uint32_t) op->d.sbsref_subscript.jumpdone);
                 break;
 
+#if WARPJIT_HAS_HASHDATUM
             case EEOP_HASHDATUM_FIRST_STRICT:
             case EEOP_HASHDATUM_NEXT32_STRICT:
                 warpjit_key_mix32(key, (uint32_t) op->d.hashdatum.jumpdone);
                 break;
+#endif
 
             case EEOP_AGGREF:
                 warpjit_key_mix32(key, (uint32_t) op->d.aggref.aggno);
@@ -535,7 +593,9 @@ warpjit_hash_plan(ExprState *state, int jit_flags, const WarpJitStepPlan *plans,
                 break;
 
             case EEOP_AGG_STRICT_INPUT_CHECK_ARGS:
+#if WARPJIT_HAS_AGG_STRICT_ARGS_1
             case EEOP_AGG_STRICT_INPUT_CHECK_ARGS_1:
+#endif
             case EEOP_AGG_STRICT_INPUT_CHECK_NULLS:
                 warpjit_key_mix32(key, (uint32_t) op->d.agg_strict_input_check.nargs);
                 warpjit_key_mix32(key, (uint32_t) op->d.agg_strict_input_check.jumpnull);
@@ -628,8 +688,10 @@ slot_macro_for_fetch(ExprEvalOp op)
         case EEOP_INNER_FETCHSOME: return "RD(u8*, ec, OFF_EC_INNER)";
         case EEOP_OUTER_FETCHSOME: return "RD(u8*, ec, OFF_EC_OUTER)";
         case EEOP_SCAN_FETCHSOME:  return "RD(u8*, ec, OFF_EC_SCAN)";
+#if WARPJIT_HAS_OLD_NEW_SLOTS
         case EEOP_OLD_FETCHSOME:   return "RD(u8*, ec, OFF_EC_OLD)";
         case EEOP_NEW_FETCHSOME:   return "RD(u8*, ec, OFF_EC_NEW)";
+#endif
         default:                   return "RD(u8*, ec, OFF_EC_SCAN)";
     }
 }
@@ -648,12 +710,14 @@ slot_macro_for_var(ExprEvalOp op)
         case EEOP_SCAN_VAR:
         case EEOP_SCAN_SYSVAR:
         case EEOP_ASSIGN_SCAN_VAR:  return "RD(u8*, ec, OFF_EC_SCAN)";
+#if WARPJIT_HAS_OLD_NEW_SLOTS
         case EEOP_OLD_VAR:
         case EEOP_OLD_SYSVAR:
         case EEOP_ASSIGN_OLD_VAR:   return "RD(u8*, ec, OFF_EC_OLD)";
         case EEOP_NEW_VAR:
         case EEOP_NEW_SYSVAR:
         case EEOP_ASSIGN_NEW_VAR:   return "RD(u8*, ec, OFF_EC_NEW)";
+#endif
         default:                    return "RD(u8*, ec, OFF_EC_SCAN)";
     }
 }
@@ -732,6 +796,7 @@ warpjit_expr_emit_function(
 
         switch (pl->opcode)
         {
+#if WARPJIT_HAS_DONE_SPLIT
             case EEOP_DONE_RETURN:
                 warpjit_buf_puts(b,
                     "  RD(Datum, es, OFF_ES_RESVALUE) = es_rv;\n"
@@ -744,12 +809,23 @@ warpjit_expr_emit_function(
                 warpjit_buf_puts(b,
                     "  return (Datum)0;\n");
                 break;
+#else
+            case EEOP_DONE:
+                warpjit_buf_puts(b,
+                    "  RD(Datum, es, OFF_ES_RESVALUE) = es_rv;\n"
+                    "  RD(u8, es, OFF_ES_RESNULL) = es_rn;\n"
+                    "  if (isNull) *isNull = es_rn;\n"
+                    "  return es_rv;\n");
+                break;
+#endif
 
             case EEOP_INNER_FETCHSOME:
             case EEOP_OUTER_FETCHSOME:
             case EEOP_SCAN_FETCHSOME:
+#if WARPJIT_HAS_OLD_NEW_SLOTS
             case EEOP_OLD_FETCHSOME:
             case EEOP_NEW_FETCHSOME:
+#endif
             {
                 instr_time t0, t1;
                 INSTR_TIME_SET_CURRENT(t0);
@@ -776,8 +852,10 @@ warpjit_expr_emit_function(
             case EEOP_INNER_VAR:
             case EEOP_OUTER_VAR:
             case EEOP_SCAN_VAR:
+#if WARPJIT_HAS_OLD_NEW_SLOTS
             case EEOP_OLD_VAR:
             case EEOP_NEW_VAR:
+#endif
                 warpjit_buf_printf(b,
                     "  { u8* sl = %s;\n"
                     "    %s = RD(Datum*, sl, OFF_TTS_VALUES)[%d];\n"
@@ -791,8 +869,10 @@ warpjit_expr_emit_function(
             case EEOP_INNER_SYSVAR:
             case EEOP_OUTER_SYSVAR:
             case EEOP_SCAN_SYSVAR:
+#if WARPJIT_HAS_OLD_NEW_SLOTS
             case EEOP_OLD_SYSVAR:
             case EEOP_NEW_SYSVAR:
+#endif
                 emit_flush_es(b);
                 warpjit_buf_printf(b,
                     "  ExecEvalSysVar(es, STEP(%d), ec, %s);\n",
@@ -809,8 +889,10 @@ warpjit_expr_emit_function(
             case EEOP_ASSIGN_INNER_VAR:
             case EEOP_ASSIGN_OUTER_VAR:
             case EEOP_ASSIGN_SCAN_VAR:
+#if WARPJIT_HAS_OLD_NEW_SLOTS
             case EEOP_ASSIGN_OLD_VAR:
             case EEOP_ASSIGN_NEW_VAR:
+#endif
                 warpjit_buf_printf(b,
                     "  { u8* sl = %s;\n"
                     "    u8* rs = RD(u8*, es, OFF_ES_RESULTSLOT);\n"
@@ -855,8 +937,10 @@ warpjit_expr_emit_function(
 
             case EEOP_FUNCEXPR:
             case EEOP_FUNCEXPR_STRICT:
+#if WARPJIT_HAS_FUNCEXPR_STRICT_12
             case EEOP_FUNCEXPR_STRICT_1:
             case EEOP_FUNCEXPR_STRICT_2:
+#endif
             {
                 int  nargs = op->d.func.nargs;
                 bool is_strict = warpjit_is_strict_func_op(pl->opcode);
@@ -1097,11 +1181,13 @@ warpjit_expr_emit_function(
                 emit_reload_es(b);
                 break;
 
+#if WARPJIT_HAS_PARAM_SET_AND_EXT
             case EEOP_PARAM_SET:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalParamSet(es, STEP(%d), ec);\n", i);
                 emit_reload_es(b);
                 break;
+#endif
 
             case EEOP_CASE_TESTVAL:
             case EEOP_DOMAIN_TESTVAL:
@@ -1111,6 +1197,7 @@ warpjit_expr_emit_function(
                     rv, i, rn, i);
                 break;
 
+#if WARPJIT_HAS_PARAM_SET_AND_EXT
             case EEOP_CASE_TESTVAL_EXT:
                 warpjit_buf_printf(b,
                     "  %s = RD(Datum, ec, OFF_EC_CASEVAL);\n"
@@ -1124,6 +1211,7 @@ warpjit_expr_emit_function(
                     "  %s = RD(u8, ec, OFF_EC_DOMNULL);\n",
                     rv, rn);
                 break;
+#endif
 
             case EEOP_MAKE_READONLY:
                 warpjit_buf_printf(b,
@@ -1139,11 +1227,13 @@ warpjit_expr_emit_function(
                 emit_reload_es(b);
                 break;
 
+#if WARPJIT_HAS_IOCOERCE_SAFE
             case EEOP_IOCOERCE_SAFE:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalCoerceViaIOSafe(es, STEP(%d));\n", i);
                 emit_reload_es(b);
                 break;
+#endif
 
             case EEOP_DISTINCT:
             case EEOP_NOT_DISTINCT:
@@ -1210,12 +1300,14 @@ warpjit_expr_emit_function(
                 emit_reload_es(b);
                 break;
 
+#if WARPJIT_HAS_OLD_NEW_SLOTS
             case EEOP_RETURNINGEXPR:
                 warpjit_buf_printf(b,
                     "  if (RD(u8, es, OFF_ES_FLAGS) & %uu) { %s = 0; %s = 1; goto L_%d; }\n",
                     (unsigned int) op->d.returningexpr.nullflag, rv, rn,
                     op->d.returningexpr.jumpdone);
                 break;
+#endif
 
             case EEOP_ARRAYEXPR:
                 emit_flush_es(b);
@@ -1311,6 +1403,7 @@ warpjit_expr_emit_function(
                 emit_reload_es(b);
                 break;
 
+#if WARPJIT_HAS_HASHDATUM
             case EEOP_HASHDATUM_SET_INITVAL:
                 warpjit_buf_printf(b,
                     "  %s = RD(Datum, STEP(%d), OFF_ST_HASH_INIT); %s = 0;\n",
@@ -1358,6 +1451,7 @@ warpjit_expr_emit_function(
                     "    }\n"
                     "  }\n", i, rv, rn);
                 break;
+#endif
 
             case EEOP_CONVERT_ROWTYPE:
                 emit_flush_es(b);
@@ -1417,11 +1511,13 @@ warpjit_expr_emit_function(
                     "  }\n", i, rv, rn);
                 break;
 
+#if WARPJIT_HAS_MERGE_SUPPORT
             case EEOP_MERGE_SUPPORT_FUNC:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalMergeSupportFunc(es, STEP(%d), ec);\n", i);
                 emit_reload_es(b);
                 break;
+#endif
 
             case EEOP_SUBPLAN:
                 emit_flush_es(b);
@@ -1445,12 +1541,14 @@ warpjit_expr_emit_function(
                     "  }\n", rv, rn);
                 break;
 
+#if WARPJIT_HAS_AGG_STRICT_ARGS_1
             case EEOP_AGG_STRICT_INPUT_CHECK_ARGS_1:
                 warpjit_buf_printf(b,
                     "  { u8* ar = RD(u8*, STEP(%d), OFF_ST_AGG_CHK_ARGS);\n"
                     "    if (__builtin_expect(RD(u8, ar, OFF_NL_NULL), 0)) goto L_%d;\n"
                     "  }\n", i, op->d.agg_strict_input_check.jumpnull);
                 break;
+#endif
 
             case EEOP_AGG_STRICT_INPUT_CHECK_ARGS:
                 warpjit_buf_printf(b,

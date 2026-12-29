@@ -299,7 +299,7 @@ warp_begin_custom_scan(CustomScanState *node, EState *estate, int eflags)
     }
 
     char *opts_json = build_warp_options_json(estate->es_param_list_info, ws->n_params);
-    ws->result = api->execute_fn(sess, ws->warp_sql, opts_json);
+    ws->result = pg_warp_execute_cancellable(sess, ws->warp_sql, opts_json);
     pfree(opts_json);
 
     if (!ws->result)
@@ -434,13 +434,42 @@ pg_warp_planner_hook(
         const WarpdbApi *api = pg_warp_get_warpdb_api();
         if (api && api->available)
         {
+            PlannedStmt *volatile pg_plan = NULL;
+            Query       *volatile deparse_src = parse;
             PgWarpDeparsedQuery dep;
             bool                deparsed_ok = false;
+
+            /* Cost-based HTAP routing: when pg_warp.min_cost > 0, consult PostgreSQL's
+             * own planner first so indexed OLTP point lookups stay on native B-tree scans
+             * without paying CustomScan round-trip overhead. */
+            if (pg_warp_guc_min_cost > 0.0)
+            {
+                deparse_src = (Query *) copyObject(parse);
+                g_in_planner_hook = true;
+                PG_TRY();
+                {
+                    if (pg_warp_prev_planner_hook)
+                        pg_plan = pg_warp_prev_planner_hook(parse, query_string, cursorOptions, boundParams);
+                    else
+                        pg_plan = standard_planner(parse, query_string, cursorOptions, boundParams);
+                }
+                PG_FINALLY();
+                {
+                    g_in_planner_hook = false;
+                }
+                PG_END_TRY();
+
+                if (pg_plan && pg_plan->planTree &&
+                    pg_plan->planTree->total_cost < pg_warp_guc_min_cost)
+                {
+                    return pg_plan;
+                }
+            }
 
             g_in_planner_hook = true;
             PG_TRY();
             {
-                deparsed_ok = pg_warp_deparse_query(parse, &dep);
+                deparsed_ok = pg_warp_deparse_query(deparse_src, &dep);
             }
             PG_FINALLY();
             {
@@ -450,13 +479,13 @@ pg_warp_planner_hook(
 
             if (deparsed_ok)
             {
-                /* Build targetlist & custom_scan_tlist matching parse->targetList */
+                /* Build targetlist & custom_scan_tlist matching deparse_src->targetList */
                 List     *plan_tlist = NIL;
                 List     *scan_tlist = NIL;
                 AttrNumber resno = 1;
                 ListCell *lc;
 
-                foreach(lc, parse->targetList)
+                foreach(lc, deparse_src->targetList)
                 {
                     TargetEntry *tle = (TargetEntry *) lfirst(lc);
                     if (tle->resjunk)
@@ -506,7 +535,7 @@ pg_warp_planner_hook(
 
                 PlannedStmt *stmt = makeNode(PlannedStmt);
                 stmt->commandType = CMD_SELECT;
-                stmt->queryId = parse->queryId;
+                stmt->queryId = deparse_src->queryId;
                 stmt->hasReturning = false;
                 stmt->hasModifyingCTE = false;
                 stmt->canSetTag = true;
@@ -515,9 +544,9 @@ pg_warp_planner_hook(
                 stmt->parallelModeNeeded = false;
                 stmt->jitFlags = PGJIT_NONE;
                 stmt->planTree = (Plan *) cscan;
-                stmt->rtable = dep.all_rtable ? copyObject(dep.all_rtable) : copyObject(parse->rtable);
+                stmt->rtable = dep.all_rtable ? copyObject(dep.all_rtable) : copyObject(deparse_src->rtable);
 #if PG_VERSION_NUM >= 160000
-                stmt->permInfos = dep.all_perminfos ? copyObject(dep.all_perminfos) : copyObject(parse->rteperminfos);
+                stmt->permInfos = dep.all_perminfos ? copyObject(dep.all_perminfos) : copyObject(deparse_src->rteperminfos);
 #endif
                 stmt->resultRelations = NIL;
                 stmt->appendRelations = NIL;
@@ -528,12 +557,16 @@ pg_warp_planner_hook(
                 stmt->invalItems = NIL;
                 stmt->paramExecTypes = NIL;
                 stmt->utilityStmt = NULL;
-                stmt->stmt_location = parse->stmt_location;
-                stmt->stmt_len = parse->stmt_len;
+                stmt->stmt_location = deparse_src->stmt_location;
+                stmt->stmt_len = deparse_src->stmt_len;
 
                 pg_warp_free_deparsed(&dep);
                 return stmt;
             }
+
+            /* Reuse already-planned native PG plan when deparser declines */
+            if (pg_plan)
+                return pg_plan;
         }
     }
 

@@ -200,6 +200,7 @@ def main() -> None:
     ap.add_argument("--out-json", required=True)
     ap.add_argument("--rows", type=int, default=1_000_000)
     ap.add_argument("--label", default="")
+    ap.add_argument("--version", default="0.4.0")
     args = ap.parse_args()
 
     root = Path(__file__).resolve().parent.parent
@@ -207,12 +208,12 @@ def main() -> None:
     os.environ["WARPDB_LIB_PATH"] = libwarpdb
     plat_label = args.label or f"{platform.system().lower()}_{platform.machine().lower()}"
 
-    print(f"Running pg_warp v0.3.0 incremental vs full resync benchmark ({args.rows:,} rows, {plat_label})...")
+    print(f"Running pg_warp v{args.version} incremental vs full resync benchmark ({args.rows:,} rows, {plat_label})...")
     replica_res = run_mode_bench(root, libwarpdb, logical=False, n_rows=args.rows)
     logical_res = run_mode_bench(root, libwarpdb, logical=True, n_rows=args.rows)
 
     out = {
-        "version": "0.3.0",
+        "version": args.version,
         "benchmark": "incremental_vs_full_sync_1m",
         "platform": plat_label,
         "arch": platform.machine(),

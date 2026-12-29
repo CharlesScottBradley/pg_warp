@@ -23,8 +23,9 @@
 PG_MODULE_MAGIC;
 
 /* Core GUCs */
-bool  pg_warp_guc_accelerate = false;
-bool  pg_warp_guc_allow_cpp_udf = false;
+bool   pg_warp_guc_accelerate = false;
+double pg_warp_guc_min_cost = 100.0;
+bool   pg_warp_guc_allow_cpp_udf = false;
 bool  pg_warp_guc_allow_local_io = false;
 bool  pg_warp_guc_zygote = true;
 int   pg_warp_guc_zygote_cache_size = 512;
@@ -106,6 +107,20 @@ _PG_init(void)
         NULL,
         &pg_warp_guc_accelerate,
         false,
+        PGC_USERSET,
+        0,
+        NULL,
+        NULL,
+        NULL);
+
+    DefineCustomRealVariable(
+        "pg_warp.min_cost",
+        "Minimum PostgreSQL planner total_cost required before routing to CustomScan (WarpDB) (0 = always).",
+        NULL,
+        &pg_warp_guc_min_cost,
+        100.0,
+        0.0,
+        1e12,
         PGC_USERSET,
         0,
         NULL,
@@ -363,7 +378,7 @@ pg_warp_status(PG_FUNCTION_ARGS)
 
     initStringInfo(&buf);
     appendStringInfo(&buf,
-        "{\"version\":\"0.3.0\","
+        "{\"version\":\"0.4.0\","
         "\"libwarpdb_available\":%s,"
         "\"zygote_socket_active\":%s,"
         "\"shmem_active\":%s,"
@@ -376,6 +391,7 @@ pg_warp_status(PG_FUNCTION_ARGS)
         "\"sync_mode\":\"%s\","
         "\"max_staleness_ms\":%d,"
         "\"accelerate\":%s,"
+        "\"min_cost\":%.2f,"
         "\"allow_cpp_udf\":%s,"
         "\"allow_local_io\":%s,"
         "\"threads\":%d,"
@@ -392,6 +408,7 @@ pg_warp_status(PG_FUNCTION_ARGS)
         (pg_warp_guc_sync_mode && pg_warp_guc_sync_mode[0]) ? pg_warp_guc_sync_mode : "strict",
         pg_warp_guc_max_staleness_ms,
         pg_warp_guc_accelerate ? "true" : "false",
+        pg_warp_guc_min_cost,
         pg_warp_guc_allow_cpp_udf ? "true" : "false",
         pg_warp_guc_allow_local_io ? "true" : "false",
         pg_warp_guc_threads,

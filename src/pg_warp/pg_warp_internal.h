@@ -31,6 +31,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "pg_warp_compat.h"
 #include "warpdb_c.h"
 
 /* PostgreSQL epoch (2000-01-01) vs Unix/Arrow epoch (1970-01-01) */
@@ -40,6 +41,7 @@
 #define PG_WARP_MAX_PK_COLS         8
 #define PG_WARP_MAX_MIRRORS         1024
 #define PG_WARP_MAX_SYNC_WORKERS    32
+#define PG_WARP_MAX_PART_LEAVES     4096
 
 /* PgWarpMirrorSlot atomic flags */
 #define PG_WARP_FLAG_NEEDS_FULL_RESYNC (1U << 0)
@@ -50,8 +52,9 @@
 /* -------------------------------------------------------------------------
  * GUCs (defined in pg_warp_init.c)
  * ------------------------------------------------------------------------- */
-extern bool  pg_warp_guc_accelerate;
-extern bool  pg_warp_guc_allow_cpp_udf;
+extern bool   pg_warp_guc_accelerate;
+extern double pg_warp_guc_min_cost;
+extern bool   pg_warp_guc_allow_cpp_udf;
 extern bool  pg_warp_guc_allow_local_io;
 extern bool  pg_warp_guc_zygote;
 extern int   pg_warp_guc_zygote_cache_size;
@@ -174,6 +177,9 @@ void pg_warp_shmem_upsert_mirror(
 bool pg_warp_shmem_lookup_mirror(Oid dbid, Oid relid, PgWarpMirrorInfo *out);
 bool pg_warp_shmem_is_mirrored(Oid dbid, Oid relid);
 void pg_warp_shmem_remove_mirror(Oid dbid, Oid relid);
+void pg_warp_shmem_set_partition_leaves(Oid dbid, Oid parent_relid, const Oid *leaves, int n_leaves);
+void pg_warp_shmem_remove_partition_parent(Oid dbid, Oid parent_relid);
+Oid  pg_warp_shmem_resolve_mirror_relid(Oid dbid, Oid relid);
 void pg_warp_shmem_bump_dirty(Oid dbid, Oid relid, XLogRecPtr dml_lsn, bool set_full_resync);
 void pg_warp_shmem_mark_full_resync(Oid dbid, Oid relid);
 void pg_warp_shmem_register_sync_worker(Oid dbid, pid_t pid, int procno, bool logical_mode);
@@ -195,7 +201,9 @@ bool pg_warp_zygote_socket_exists(void);
 /* pg_warp_catalog.c */
 const WarpdbApi *pg_warp_get_warpdb_api(void);
 warpdb_session_t *pg_warp_get_session(bool require_available);
+warpdb_result_t *pg_warp_execute_cancellable(warpdb_session_t *sess, const char *sql, const char *opts_json);
 void pg_warp_close_backend_session(void);
+Oid pg_warp_resolve_mirror_relid(Oid relid);
 void pg_warp_ensure_db_dir(char *db_dir, size_t db_sz, char *cache_dir, size_t cache_sz);
 void pg_warp_remove_mirror_dir(const char *dir_path);
 
@@ -260,6 +268,17 @@ bool pg_warp_arrow_scan_relation_snapshot(
     char               *err_buf,
     size_t              err_sz);
 
+bool pg_warp_arrow_scan_partitioned_snapshot(
+    Relation            parent_rel,
+    const Oid          *leaves,
+    int                 n_leaves,
+    Snapshot            snap,
+    struct ArrowSchema *out_schema,
+    struct ArrowArray  *out_array,
+    int64              *out_rows,
+    char               *err_buf,
+    size_t              err_sz);
+
 void pg_warp_arrow_fill_slot(
     const struct ArrowSchema *schema,
     const struct ArrowArray  *array,
@@ -279,7 +298,8 @@ void pg_warp_arrow_release(
 /* pg_warp_decode.c */
 typedef struct PgWarpDecodedRow
 {
-    Oid            relid;
+    Oid            relid;      /* Mirror relid (parent relid for partitioned tables) */
+    Oid            leaf_relid; /* Source leaf relation OID (equals relid for non-partitioned) */
     char           op;         /* 'I', 'U', 'D', 'T' */
     XLogRecPtr     commit_lsn;
     TransactionId  xid;

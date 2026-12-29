@@ -18,8 +18,10 @@
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "catalog/namespace.h"
+#include "catalog/partition.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_index.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/pg_type_d.h"
 #include "commands/event_trigger.h"
 #include "commands/trigger.h"
@@ -41,11 +43,14 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 /* -------------------------------------------------------------------------
@@ -182,11 +187,155 @@ pg_warp_tx_on_subxact_abort(SubTransactionId mySubid)
 }
 
 /* -------------------------------------------------------------------------
- * Optional runtime-dlopen libwarpdb loader
+ * Optional runtime-dlopen libwarpdb loader & backend cancel watcher
  * ------------------------------------------------------------------------- */
 static WarpdbApi         g_wdb_api;
 static warpdb_session_t *g_wdb_sess = NULL;
 static pid_t             g_wdb_sess_pid = 0;
+
+/* Lazily-spawned per-backend cancel watcher (NEVER started in postmaster;
+ * signals masked in helper thread so PG main thread handles SIGINT/SIGALRM). */
+static pthread_mutex_t   g_cancel_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t    g_cancel_cv = PTHREAD_COND_INITIALIZER;
+static pthread_t         g_cancel_thread;
+static bool              g_cancel_thread_started = false;
+static pid_t             g_cancel_thread_pid = 0;
+static bool              g_cancel_stop = false;
+static bool              g_cancel_active = false;
+static bool              g_cancel_sent = false;
+static warpdb_session_t *g_cancel_sess = NULL;
+
+static void *
+pg_warp_cancel_watcher_main(void *arg)
+{
+    (void) arg;
+    pthread_mutex_lock(&g_cancel_mu);
+    while (!g_cancel_stop)
+    {
+        if (!g_cancel_active)
+        {
+            pthread_cond_wait(&g_cancel_cv, &g_cancel_mu);
+            continue;
+        }
+
+        if (!g_cancel_sent && g_cancel_sess && g_wdb_api.cancel_fn &&
+            (QueryCancelPending || ProcDiePending))
+        {
+            g_cancel_sent = true;
+            g_wdb_api.cancel_fn(g_cancel_sess);
+        }
+
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 5000000L; /* 5 ms poll strictly while a WarpDB query is executing */
+        if (ts.tv_nsec >= 1000000000L)
+        {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        pthread_cond_timedwait(&g_cancel_cv, &g_cancel_mu, &ts);
+    }
+    pthread_mutex_unlock(&g_cancel_mu);
+    return NULL;
+}
+
+static void
+pg_warp_ensure_cancel_watcher(void)
+{
+    if (!IsUnderPostmaster)
+        return;
+
+    pid_t me = getpid();
+    if (g_cancel_thread_started && g_cancel_thread_pid == me)
+        return;
+
+    /* Reset mutex/cond cleanly if inherited after fork */
+    if (g_cancel_thread_pid != me)
+    {
+        pthread_mutex_init(&g_cancel_mu, NULL);
+        pthread_cond_init(&g_cancel_cv, NULL);
+        g_cancel_thread_started = false;
+    }
+
+    g_cancel_stop = false;
+    g_cancel_active = false;
+    g_cancel_sent = false;
+    g_cancel_sess = NULL;
+
+    /* Mask all signals in child watcher thread so PostgreSQL's SIGINT/SIGTERM/SIGALRM
+     * handlers always run exclusively on PostgreSQL's main backend thread. */
+    sigset_t all_sigs, old_sigs;
+    sigfillset(&all_sigs);
+    pthread_sigmask(SIG_SETMASK, &all_sigs, &old_sigs);
+    int rc = pthread_create(&g_cancel_thread, NULL, pg_warp_cancel_watcher_main, NULL);
+    pthread_sigmask(SIG_SETMASK, &old_sigs, NULL);
+
+    if (rc == 0)
+    {
+        g_cancel_thread_started = true;
+        g_cancel_thread_pid = me;
+    }
+}
+
+static void
+pg_warp_stop_cancel_watcher(void)
+{
+    if (!g_cancel_thread_started || g_cancel_thread_pid != getpid())
+        return;
+
+    pthread_mutex_lock(&g_cancel_mu);
+    g_cancel_stop = true;
+    g_cancel_active = false;
+    g_cancel_sess = NULL;
+    pthread_cond_broadcast(&g_cancel_cv);
+    pthread_mutex_unlock(&g_cancel_mu);
+
+    (void) pthread_join(g_cancel_thread, NULL);
+    g_cancel_thread_started = false;
+    g_cancel_thread_pid = 0;
+}
+
+warpdb_result_t *
+pg_warp_execute_cancellable(warpdb_session_t *sess, const char *sql, const char *opts_json)
+{
+    const WarpdbApi *api = pg_warp_get_warpdb_api();
+    if (!sess || !api || !api->execute_fn)
+        return NULL;
+
+    CHECK_FOR_INTERRUPTS();
+    pg_warp_ensure_cancel_watcher();
+
+    bool watching = (g_cancel_thread_started && g_cancel_thread_pid == getpid() && api->cancel_fn != NULL);
+    if (watching)
+    {
+        pthread_mutex_lock(&g_cancel_mu);
+        g_cancel_sess = sess;
+        g_cancel_sent = false;
+        g_cancel_active = true;
+        pthread_cond_signal(&g_cancel_cv);
+        pthread_mutex_unlock(&g_cancel_mu);
+    }
+
+    warpdb_result_t *res = api->execute_fn(sess, sql, opts_json ? opts_json : "{}");
+
+    if (watching)
+    {
+        pthread_mutex_lock(&g_cancel_mu);
+        g_cancel_active = false;
+        g_cancel_sess = NULL;
+        g_cancel_sent = false;
+        pthread_mutex_unlock(&g_cancel_mu);
+    }
+
+    if (QueryCancelPending || ProcDiePending)
+    {
+        if (res && api->result_free_fn)
+            api->result_free_fn(res);
+        CHECK_FOR_INTERRUPTS();
+    }
+
+    return res;
+}
 
 typedef struct RegisteredMirrorEpoch
 {
@@ -395,6 +544,7 @@ pg_warp_get_session(bool require_available)
 void
 pg_warp_close_backend_session(void)
 {
+    pg_warp_stop_cancel_watcher();
     if (g_wdb_sess && g_wdb_sess_pid == getpid() && g_wdb_api.close_fn)
     {
         g_wdb_api.close_fn(g_wdb_sess);
@@ -904,17 +1054,58 @@ pg_warp_sync_all_fresh_mirrors_in_session(warpdb_session_t *sess)
     SPI_finish();
 }
 
+Oid
+pg_warp_resolve_mirror_relid(Oid relid)
+{
+    if (!OidIsValid(relid))
+        return relid;
+
+    if (pg_warp_shmem_available())
+    {
+        Oid mapped = pg_warp_shmem_resolve_mirror_relid(MyDatabaseId, relid);
+        if (mapped != relid)
+            return mapped;
+    }
+
+    /* Non-preloaded / post-restart fallback: check partition ancestors */
+    if (get_rel_relispartition(relid))
+    {
+        List     *anc = get_partition_ancestors(relid);
+        ListCell *lc;
+        foreach(lc, anc)
+        {
+            Oid aoid = lfirst_oid(lc);
+            if (pg_warp_shmem_available() && pg_warp_shmem_is_mirrored(MyDatabaseId, aoid))
+            {
+                list_free(anc);
+                return aoid;
+            }
+            if (!pg_warp_shmem_available() && pg_warp_mirrors_table_exists())
+            {
+                PgWarpMirrorInfo mi;
+                if (pg_warp_lookup_mirror(aoid, &mi))
+                {
+                    list_free(anc);
+                    return aoid;
+                }
+            }
+        }
+        list_free(anc);
+    }
+
+    return relid;
+}
+
 /* -------------------------------------------------------------------------
- * Trigger installation / removal helpers
+ * Trigger installation / removal helpers (ordinary & declarative partitioned)
  * ------------------------------------------------------------------------- */
-bool
-pg_warp_install_mirror_triggers(Oid relid, const char *nspname, const char *relname, bool logical_mode)
+static bool
+install_triggers_on_single_rel(const char *nspname, const char *relname, bool use_delta_pk)
 {
     const char *qrel = quote_qualified_identifier(nspname, relname);
     StringInfoData sql;
     initStringInfo(&sql);
 
-    /* Always drop all previous pg_warp triggers cleanly before reinstalling */
     appendStringInfo(&sql,
         "DROP TRIGGER IF EXISTS pg_warp_dirty_trg ON %s; "
         "DROP TRIGGER IF EXISTS pg_warp_ins_trg ON %s; "
@@ -923,13 +1114,8 @@ pg_warp_install_mirror_triggers(Oid relid, const char *nspname, const char *reln
         "DROP TRIGGER IF EXISTS pg_warp_trunc_trg ON %s; ",
         qrel, qrel, qrel, qrel, qrel);
 
-    PgWarpPkInfo pk;
-    bool has_pk = pg_warp_extract_pk_info(relid, &pk);
-
-    if (logical_mode || !has_pk || !pg_warp_delta_table_exists())
+    if (!use_delta_pk)
     {
-        /* Zero transition-table overhead in logical mode (WAL carries row tuples)
-         * or on non-PK tables (where DML triggers a clean full resync). */
         appendStringInfo(&sql,
             "CREATE TRIGGER pg_warp_dirty_trg "
             "AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON %s "
@@ -938,7 +1124,6 @@ pg_warp_install_mirror_triggers(Oid relid, const char *nspname, const char *reln
     }
     else
     {
-        /* Replica mode on PK-keyed table: native PG statement-level transition tables */
         appendStringInfo(&sql,
             "CREATE TRIGGER pg_warp_ins_trg "
             "AFTER INSERT ON %s REFERENCING NEW TABLE AS __wn "
@@ -960,8 +1145,46 @@ pg_warp_install_mirror_triggers(Oid relid, const char *nspname, const char *reln
     return rc >= 0;
 }
 
-void
-pg_warp_remove_mirror_triggers(Oid relid)
+bool
+pg_warp_install_mirror_triggers(Oid relid, const char *nspname, const char *relname, bool logical_mode)
+{
+    PgWarpPkInfo pk;
+    bool         has_pk = pg_warp_extract_pk_info(relid, &pk);
+    bool         use_delta = (!logical_mode && has_pk && pg_warp_delta_table_exists());
+    char         relkind = get_rel_relkind(relid);
+
+    if (relkind == RELKIND_PARTITIONED_TABLE)
+    {
+        /* PostgreSQL fires FOR EACH STATEMENT triggers strictly on the relation
+         * named in the SQL statement (parent for DML on parent, leaf for direct
+         * DML on a leaf), without double-firing. Install on BOTH parent and all
+         * leaf partitions so parent DML and direct leaf DML are both captured. */
+        bool all_ok = install_triggers_on_single_rel(nspname, relname, use_delta);
+        List     *inh = find_all_inheritors(relid, AccessShareLock, NULL);
+        ListCell *lc;
+        foreach(lc, inh)
+        {
+            Oid cid = lfirst_oid(lc);
+            if (cid == relid || get_rel_relkind(cid) != RELKIND_RELATION)
+                continue;
+            char *cn = get_rel_name(cid);
+            Oid   cnsp = get_rel_namespace(cid);
+            char *cnn = OidIsValid(cnsp) ? get_namespace_name(cnsp) : NULL;
+            if (cn && cnn)
+            {
+                if (!install_triggers_on_single_rel(cnn, cn, use_delta))
+                    all_ok = false;
+            }
+        }
+        list_free(inh);
+        return all_ok;
+    }
+
+    return install_triggers_on_single_rel(nspname, relname, use_delta);
+}
+
+static void
+remove_triggers_on_single_rel(Oid relid)
 {
     if (!OidIsValid(relid))
         return;
@@ -985,6 +1208,30 @@ pg_warp_remove_mirror_triggers(Oid relid)
     pfree(sql.data);
 }
 
+void
+pg_warp_remove_mirror_triggers(Oid relid)
+{
+    if (!OidIsValid(relid))
+        return;
+
+    if (get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
+    {
+        remove_triggers_on_single_rel(relid);
+        List     *inh = find_all_inheritors(relid, AccessShareLock, NULL);
+        ListCell *lc;
+        foreach(lc, inh)
+        {
+            Oid cid = lfirst_oid(lc);
+            if (cid != relid && get_rel_relkind(cid) == RELKIND_RELATION)
+                remove_triggers_on_single_rel(cid);
+        }
+        list_free(inh);
+        return;
+    }
+
+    remove_triggers_on_single_rel(relid);
+}
+
 /* -------------------------------------------------------------------------
  * Lightweight trigger: warp.mark_dirty()
  *
@@ -1002,11 +1249,13 @@ pg_warp_mark_dirty_trigger(PG_FUNCTION_ARGS)
     if (!CALLED_AS_TRIGGER(fcinfo))
         ereport(ERROR, (errmsg("warp.mark_dirty() must be called as a trigger")));
 
-    Oid  relid = trigdata->tg_relation->rd_id;
+    Oid  leaf_relid = trigdata->tg_relation->rd_id;
+    Oid  relid = pg_warp_resolve_mirror_relid(leaf_relid);
     bool is_trunc = TRIGGER_FIRED_BY_TRUNCATE(trigdata->tg_event);
     bool logical = pg_warp_logical_available();
-    bool need_full = (!logical) ? true : false;
-    (void) is_trunc;
+    /* Truncating a single leaf partition of a partitioned mirror always escalates
+     * to full resync (does not empty sibling partitions). */
+    bool need_full = (!logical || (is_trunc && leaf_relid != relid)) ? true : false;
 
     /* 1. Backend-local savepoint-exact dirty mark + local PlanCache invalidation */
     pg_warp_tx_mark_dirty(relid, need_full);
@@ -1183,7 +1432,8 @@ pg_warp_capture_delta_trigger(PG_FUNCTION_ARGS)
         ereport(ERROR, (errmsg("warp.capture_delta() must be called as a trigger")));
 
     Relation rel = trigdata->tg_relation;
-    Oid      relid = rel->rd_id;
+    Oid      leaf_relid = rel->rd_id;
+    Oid      relid = pg_warp_resolve_mirror_relid(leaf_relid);
     char     op = (trigdata->tg_trigger->tgnargs > 0 && trigdata->tg_trigger->tgargs[0])
                       ? trigdata->tg_trigger->tgargs[0][0]
                       : 'U';
@@ -1213,7 +1463,23 @@ pg_warp_capture_delta_trigger(PG_FUNCTION_ARGS)
     }
 
     PgWarpPkInfo pk;
-    if (!pg_warp_extract_pk_info(relid, &pk) || !pg_warp_delta_table_exists())
+    bool pk_ok = pg_warp_extract_pk_info(relid, &pk) && pg_warp_delta_table_exists();
+    /* When firing on a leaf partition, map parent PK column names to leaf attnums
+     * so ATTACH PARTITION tables with reordered/dropped columns encode exact parent PKs. */
+    if (pk_ok && leaf_relid != relid)
+    {
+        for (int k = 0; k < pk.n_cols; k++)
+        {
+            AttrNumber la = get_attnum(leaf_relid, pk.colnames[k]);
+            if (la <= 0)
+            {
+                pk_ok = false;
+                break;
+            }
+            pk.attnums[k] = la;
+        }
+    }
+    if (!pk_ok)
     {
         pg_warp_tx_mark_dirty(relid, true);
         if (!pg_warp_shmem_available() && pg_warp_mirrors_table_exists() && SPI_connect() == SPI_OK_CONNECT)
@@ -1296,7 +1562,6 @@ pg_warp_on_ddl_command_end(PG_FUNCTION_ARGS)
     int rc = SPI_execute(
         "SELECT DISTINCT c.objid "
         "FROM pg_event_trigger_ddl_commands() c "
-        "JOIN warp.mirrors m ON m.relid = c.objid "
         "WHERE c.object_type IN ('table', 'materialized view')",
         true, 0);
 
@@ -1313,16 +1578,20 @@ pg_warp_on_ddl_command_end(PG_FUNCTION_ARGS)
 
         for (uint64 i = 0; i < n; i++)
         {
-            Oid   at[1] = {OIDOID};
-            Datum av[1] = {ObjectIdGetDatum(oids[i])};
-            (void) SPI_execute_with_args(
+            Oid target = pg_warp_resolve_mirror_relid(oids[i]);
+            Oid at[1] = {OIDOID};
+            Datum av[1] = {ObjectIdGetDatum(target)};
+            int urc = SPI_execute_with_args(
                 "UPDATE warp.mirrors "
                 "SET dirty_epoch = dirty_epoch + 1, needs_full_resync = true "
                 "WHERE relid = $1",
                 1, at, av, NULL, false, 0);
-            pg_warp_tx_mark_dirty(oids[i], true);
-            pg_warp_shmem_mark_full_resync(MyDatabaseId, oids[i]);
-            CacheInvalidateRelcacheByRelid(oids[i]);
+            if (urc == SPI_OK_UPDATE && SPI_processed > 0)
+            {
+                pg_warp_tx_mark_dirty(target, true);
+                pg_warp_shmem_mark_full_resync(MyDatabaseId, target);
+                CacheInvalidateRelcacheByRelid(target);
+            }
         }
         pfree(oids);
     }

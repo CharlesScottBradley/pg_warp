@@ -26,6 +26,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "warpjit_compat.h"
 #include "warpcc_jit.h"
 
 /* Compile-time ABI sanity checks */

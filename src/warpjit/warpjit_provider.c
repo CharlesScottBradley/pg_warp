@@ -17,6 +17,9 @@
 #include "storage/ipc.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
+#if !WARPJIT_HAS_RESOWNER_DESC
+#include "utils/resowner_private.h"
+#endif
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -503,6 +506,7 @@ warpjit_try_zygote_compile(
  * ------------------------------------------------------------------------- */
 static void warpjit_release_context(JitContext *context);
 
+#if WARPJIT_HAS_RESOWNER_DESC
 static void
 warpjit_resowner_release(Datum res)
 {
@@ -518,6 +522,7 @@ static const ResourceOwnerDesc warpjit_resowner_desc = {
     .ReleaseResource = warpjit_resowner_release,
     .DebugPrint = NULL
 };
+#endif
 
 static WarpJitContext *
 warpjit_get_or_create_query_ctx(ExprState *state)
@@ -533,13 +538,22 @@ warpjit_get_or_create_query_ctx(ExprState *state)
         TopMemoryContext, sizeof(WarpJitContext));
     ctx->base.flags = estate->es_jit_flags;
     ctx->resowner = CurrentResourceOwner;
+#if !WARPJIT_HAS_RESOWNER_DESC
+    ctx->base.resowner = CurrentResourceOwner;
+#endif
 
     if (CurrentResourceOwner)
     {
+#if WARPJIT_HAS_RESOWNER_DESC
         ResourceOwnerEnlarge(CurrentResourceOwner);
         ResourceOwnerRemember(CurrentResourceOwner,
                               PointerGetDatum(ctx),
                               &warpjit_resowner_desc);
+#else
+        ResourceOwnerEnlargeJIT(CurrentResourceOwner);
+        ResourceOwnerRememberJIT(CurrentResourceOwner,
+                                 PointerGetDatum(&ctx->base));
+#endif
     }
 
     estate->es_jit = &ctx->base;
@@ -570,6 +584,7 @@ warpjit_release_context(JitContext *context)
     if (!ctx)
         return;
 
+#if WARPJIT_HAS_RESOWNER_DESC
     if (ctx->resowner)
     {
         ResourceOwnerForget(ctx->resowner,
@@ -577,6 +592,10 @@ warpjit_release_context(JitContext *context)
                             &warpjit_resowner_desc);
         ctx->resowner = NULL;
     }
+#else
+    /* On PG 16, core jit_release_context() calls ResourceOwnerForgetJIT(context->resowner, ...). */
+    ctx->resowner = NULL;
+#endif
 
     warpjit_free_pending_list(ctx);
 
@@ -954,7 +973,11 @@ warpjit_compile_expr(ExprState *state)
 
     ctx->base.instr.created_functions++;
     INSTR_TIME_ADD(ctx->base.instr.generation_counter, t_gen1);
+#if WARPJIT_HAS_DEFORM_COUNTER
     INSTR_TIME_ADD(ctx->base.instr.deform_counter, t_def);
+#else
+    (void) t_def;
+#endif
 
     state->evalfunc_private = pend;
     state->evalfunc = warpjit_eval_pending_first;

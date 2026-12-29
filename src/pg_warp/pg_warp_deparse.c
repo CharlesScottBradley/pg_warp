@@ -1555,36 +1555,6 @@ deparse_from_item(DeparseCtx *ctx, DeparseScope *scope, Node *item)
 }
 
 static bool
-expr_contains_case_walker(Node *node, void *context)
-{
-    DeparseScope *scope = (DeparseScope *) context;
-    if (!node)
-        return false;
-    if (IsA(node, CaseExpr))
-        return true;
-    if (IsA(node, Var) && scope != NULL)
-    {
-        Var          *v = (Var *) node;
-        DeparseScope *sc = scope;
-        for (Index lvl = 0; lvl < v->varlevelsup; lvl++)
-            sc = sc ? sc->parent : NULL;
-        if (sc && v->varno >= 1 && v->varno <= sc->n_rtis && v->varattno > 0)
-        {
-            RangeTblEntry *rte = rt_fetch(v->varno, sc->parse->rtable);
-#if PG_VERSION_NUM >= 180000
-            if (rte->rtekind == RTE_GROUP && rte->groupexprs != NIL &&
-                v->varattno <= list_length(rte->groupexprs))
-                return expr_contains_case_walker((Node *) list_nth(rte->groupexprs, v->varattno - 1), sc);
-#endif
-            if (rte->rtekind == RTE_JOIN && rte->joinaliasvars != NIL &&
-                v->varattno <= list_length(rte->joinaliasvars))
-                return expr_contains_case_walker((Node *) list_nth(rte->joinaliasvars, v->varattno - 1), sc);
-        }
-    }
-    return expression_tree_walker(node, expr_contains_case_walker, context);
-}
-
-static bool
 deparse_grouping_set(DeparseCtx *ctx, DeparseScope *scope, GroupingSet *gs)
 {
     if (!gs)
@@ -1606,7 +1576,7 @@ deparse_grouping_set(DeparseCtx *ctx, DeparseScope *scope, GroupingSet *gs)
             {
                 Index        sgref = (Index) lfirst_int(lc);
                 TargetEntry *tle = find_tle_by_sortgroupref(scope->parse->targetList, sgref);
-                if (!tle || expr_contains_case_walker((Node *) tle->expr, scope))
+                if (!tle)
                     return false;
                 if (idx++ > 0)
                     appendStringInfoString(&ctx->sql, ", ");
@@ -2099,7 +2069,7 @@ deparse_query_node(
         {
             SortGroupClause *sgc = (SortGroupClause *) lfirst(lc);
             TargetEntry     *tle = find_tle_by_sortgroupref(parse->targetList, sgc->tleSortGroupRef);
-            if (!tle || expr_contains_case_walker((Node *) tle->expr, &scope))
+            if (!tle)
             {
                 ctx->depth--;
                 return false;
