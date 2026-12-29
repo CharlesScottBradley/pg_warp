@@ -1,0 +1,133 @@
+{
+  "version": "0.4.0",
+  "benchmark": "incremental_vs_full_sync_1m",
+  "platform": "linux_x86_64",
+  "arch": "x86_64",
+  "os": "Linux",
+  "cpu_count": 2,
+  "table_rows": 1000000,
+  "replica_pk_mode": {
+    "full_resync_ms": 862.32,
+    "full_resync_runs_ms": [
+      927.31,
+      862.32,
+      853.33
+    ],
+    "insert_100": {
+      "median_ms": 2.53,
+      "runs_ms": [
+        16.99,
+        2.51,
+        2.53
+      ],
+      "speedup_vs_full": 340.84
+    },
+    "update_100": {
+      "median_ms": 61.6,
+      "runs_ms": [
+        150.62,
+        61.6,
+        61.22
+      ],
+      "speedup_vs_full": 14.0
+    },
+    "delete_100": {
+      "median_ms": 119.95,
+      "runs_ms": [
+        81.6,
+        127.23,
+        119.95
+      ],
+      "speedup_vs_full": 7.19
+    },
+    "insert_1000": {
+      "median_ms": 9.85,
+      "runs_ms": [
+        9.85,
+        8.89,
+        10.66
+      ],
+      "speedup_vs_full": 87.55
+    },
+    "update_1000": {
+      "median_ms": 76.93,
+      "runs_ms": [
+        171.21,
+        76.93,
+        72.8
+      ],
+      "speedup_vs_full": 11.21
+    },
+    "delete_1000": {
+      "median_ms": 139.16,
+      "runs_ms": [
+        78.59,
+        139.16,
+        148.63
+      ],
+      "speedup_vs_full": 6.2
+    }
+  },
+  "logical_wal_mode": {
+    "full_resync_ms": 861.13,
+    "full_resync_runs_ms": [
+      956.57,
+      861.13,
+      849.04
+    ],
+    "insert_100": {
+      "median_ms": 9.17,
+      "runs_ms": [
+        11.44,
+        9.17,
+        3.23
+      ],
+      "speedup_vs_full": 93.91
+    },
+    "update_100": {
+      "median_ms": 62.66,
+      "runs_ms": [
+        152.38,
+        62.66,
+        59.93
+      ],
+      "speedup_vs_full": 13.74
+    },
+    "delete_100": {
+      "median_ms": 126.99,
+      "runs_ms": [
+        76.14,
+        132.65,
+        126.99
+      ],
+      "speedup_vs_full": 6.78
+    },
+    "insert_1000": {
+      "median_ms": 15.95,
+      "runs_ms": [
+        16.05,
+        12.24,
+        15.95
+      ],
+      "speedup_vs_full": 53.99
+    },
+    "update_1000": {
+      "median_ms": 74.13,
+      "runs_ms": [
+        173.27,
+        74.13,
+        73.66
+      ],
+      "speedup_vs_full": 11.62
+    },
+    "delete_1000": {
+      "median_ms": 142.62,
+      "runs_ms": [
+        84.63,
+        142.62,
+        143.48
+      ],
+      "speedup_vs_full": 6.04
+    }
+  }
+}

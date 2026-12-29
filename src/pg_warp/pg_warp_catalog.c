@@ -522,12 +522,16 @@ pg_warp_get_session(bool require_available)
                               ? pg_warp_guc_backend
                               : "";
 #if defined(__x86_64__) || defined(_M_X64)
-    /* On x86_64, prefer stock ftlc (native AVX2 AOT) when pg_warp.backend is unset
-     * to avoid warpcc v0.3.0's WJIT_RELOC_X64_REL32 negative-addend check at
-     * .rodata+0 in C++23 WarpDB kernels (warpjit itself uses libwarpcc natively). */
+    /* On x86_64, prefer plugin-enabled AOT warpcc (then stock ftlc) when
+     * pg_warp.backend is unset to avoid warpcc v0.3.0's WJIT_RELOC_X64_REL32
+     * negative-addend check at .rodata+0 in C++23 WarpDB kernels while keeping
+     * full [[warpdb::udf]] checked capability enforcement (warpjit itself uses
+     * libwarpcc WJIT0002 natively). */
     if (!backend[0])
     {
-        g_wdb_sess = api->open_fn(db_dir, "ftlc", cache_dir, pg_warp_guc_threads, 0);
+        g_wdb_sess = api->open_fn(db_dir, "warpcc", cache_dir, pg_warp_guc_threads, 0);
+        if (!g_wdb_sess)
+            g_wdb_sess = api->open_fn(db_dir, "ftlc", cache_dir, pg_warp_guc_threads, 0);
         if (!g_wdb_sess)
             g_wdb_sess = api->open_fn(db_dir, "", cache_dir, pg_warp_guc_threads, 0);
     }
