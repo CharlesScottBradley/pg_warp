@@ -130,8 +130,8 @@ jobs:
           test -f "${STAGE}${PKGLIB}/pg_warp.${{ matrix.lib_ext }}"
           test -f "${STAGE}${SHAREDIR}/extension/pg_warp.control"
           test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.6.1.sql"
-          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.6.2.sql"
-          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.6.1--0.6.2.sql"
+          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.6.3.sql"
+          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.6.2--0.6.3.sql"
           make PG_CONFIG="${PG_BIN_DIR}/pg_config" DESTDIR="${STAGE}" uninstall
           test ! -f "${STAGE}${PKGLIB}/pg_warp.${{ matrix.lib_ext }}"
 
@@ -255,9 +255,9 @@ jobs:
           PY=/tmp/pgwarp_venv/bin/python
           mkdir -p bench-out /tmp/tpch_sf1
           "$PY" bench/export_tpch_sf1_data.py --out-dir /tmp/tpch_sf1
-          "$PY" bench/run_warpjit_bench.py --out bench-out/v0_6_warpjit_linux_x64.json --version 0.6.2
-          "$PY" bench/run_tpch_22_bench.py --data-dir /tmp/tpch_sf1 --out-json bench-out/v0_6_tpch_linux_x64.json --label linux_x86_64 --version 0.6.2
-          "$PY" bench/run_incremental_bench.py --out-json bench-out/v0_6_incremental_linux_x64.json --label linux_x86_64 --version 0.6.2
+          "$PY" bench/run_warpjit_bench.py --out bench-out/v0_6_warpjit_linux_x64.json --version 0.6.3
+          "$PY" bench/run_tpch_22_bench.py --data-dir /tmp/tpch_sf1 --out-json bench-out/v0_6_tpch_linux_x64.json --label linux_x86_64 --version 0.6.3
+          "$PY" bench/run_incremental_bench.py --out-json bench-out/v0_6_incremental_linux_x64.json --label linux_x86_64 --version 0.6.3
           ls -lh bench-out/
 
       - name: Upload native x86_64 benchmark artifacts

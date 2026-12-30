@@ -87,18 +87,18 @@ PostgreSQL 16 / 17 / 18 Backend
         +-- pg_warp_deparse.c + pg_warp_planner.c (certified AST deparser, hybrid joins, native fallback)
 ```
 
-### Design Invariants (v0.6.2)
+### Design Invariants (v0.6.3)
 
 - **Hybrid mirrored + projected unmirrored joins with silent native fallback**: analytical queries that join mirrored fact tables with small unmirrored lookup tables (or scan unmirrored tables directly when `pg_warp.direct_scan = on`, excluding system catalogs and internal `warp.*` tables) project only referenced columns under the active MVCC snapshot, register them as transient `__pg_heap_<oid>` tables, and unregister them in `PG_FINALLY`. Unprojected unsupported columns (such as `bytea`) do not block acceleration. If a stale `reltuples` estimate hides a table exceeding `pg_warp.hybrid_heap_max_rows`, or if a scanned row holds an unsupported special value (`DATE`/`TIMESTAMP` infinity, `NUMERIC` `NaN`/`Infinity`, or a multi-dimensional array), execution switches silently to the embedded native PostgreSQL subplan inside `cscan->custom_plans`.
 - **Certified SQL semantics**: the deparser certifies collations (via `pg_database` and `pg_collation` catalogs without ICU header coupling), `PG_CATALOG_NAMESPACE` operators and default B-tree sort operators, `ONLY`/`INHERITS`, `securityQuals`/`checkAsUser` RLS contexts, unpopulated materialized view rejection, global post-deparse pure-ASCII enforcement for byte-indexed string functions and `LIKE '_'`/`ILIKE`, native 16-byte `UUID` (`::text`, joins, unsigned order, `$1` params, PK sync, ABI-tagged `schema_hash`), `JSONB ->>` / chained `-> ... ->>`, exact `SUM(int8)` via `DECIMAL(20, 0)`, conservative `(precision, scale)` bounds analysis for exact half-away-from-zero `ROUND(numeric, n)` and `DECIMAL128` arithmetic, and bounded-constant `DATE +/- int4` / `DATE - DATE` with `IS_VALID_DATE` readback validation. Uncertified constructs fail closed to native PostgreSQL and increment structured counters in `warp.decline_reasons()`.
-- **Resource guardrails, parameterized SPI, and safe cancellation**: superuser-gated `pg_warp.memory_limit` and `pg_warp.temp_dir` (mode `0700` default `_spill`, non-symlink/permission validated) propagate fail-closed to `WarpDB v2.2.2` (`ABI v2`), `pg_warp.max_concurrent_queries` bounds parallel analytical sessions in shared memory with per-PID lazy `before_shmem_exit`/`on_proc_exit` registration, transaction-abort slot cleanup, and dead-PID reaping via `ProcGlobal`, all internal catalog SQL uses `SPI_execute_with_args()`, all scan handles and Arrow buffers are owned by `MemoryContextCallback` on `estate->es_query_cxt`, and a lazily started, signal-masked per-backend watcher polls `QueryCancelPending || ProcDiePending` every 5 ms and invokes `warpdb_cancel()` safely outside signal context.
-- **Lakehouse TVFs and strict path security**: `warp.read_parquet()`, `warp.read_delta()`, `warp.read_iceberg()`, and `warp.export_parquet()` require superuser privileges and `pg_warp.allow_local_io = on`, rejecting `..` traversal, `//`, remote URIs, non-regular targets, symbolic links via `lstat()`, and `$PGDATA` writes via canonical `realpath()` parent checks. `warp.export_parquet()` delegates to `WarpDB v2.2.2`'s read-only `warpdb_export_parquet()` C ABI (single `SELECT`/`WITH` AST plus atomic `O_EXCL | O_NOFOLLOW` sibling temp file and `renameat`).
+- **Resource guardrails, parameterized SPI, and safe cancellation**: superuser-gated `pg_warp.memory_limit` and `pg_warp.temp_dir` (mode `0700` default `_spill`, non-symlink/permission validated) propagate fail-closed to `WarpDB v2.2.3` (`ABI v2`), `pg_warp.max_concurrent_queries` bounds parallel analytical sessions in shared memory with per-PID lazy `before_shmem_exit`/`on_proc_exit` registration, transaction-abort slot cleanup, and dead-PID reaping via `ProcGlobal`, all internal catalog SQL uses `SPI_execute_with_args()`, all scan handles and Arrow buffers are owned by `MemoryContextCallback` on `estate->es_query_cxt`, and a lazily started, signal-masked per-backend watcher polls `QueryCancelPending || ProcDiePending` every 5 ms and invokes `warpdb_cancel()` safely outside signal context.
+- **Lakehouse TVFs and strict path security**: `warp.read_parquet()`, `warp.read_delta()`, `warp.read_iceberg()`, and `warp.export_parquet()` require superuser privileges and `pg_warp.allow_local_io = on`, rejecting `..` traversal, `//`, remote URIs, non-regular targets, symbolic links via `lstat()`, and `$PGDATA` writes via canonical `realpath()` parent checks. `warp.export_parquet()` delegates to `WarpDB v2.2.3`'s read-only `warpdb_export_parquet()` C ABI (single `SELECT`/`WITH` AST plus atomic `O_EXCL | O_NOFOLLOW` sibling temp file and `renameat`).
 
 ## Install and Quickstart
 
 ### Prebuilt Multi-Arch Docker Images (GHCR, PostgreSQL 16, 17, and 18)
 
-Prebuilt native `linux/amd64` and `linux/arm64` images bundle PostgreSQL (`16`, `17`, or `18`), `warpjit`, `pg_warp`, `warpcc v0.3.3` (FTLC `0.5.6` base), and `WarpDB v2.2.2`:
+Prebuilt native `linux/amd64` and `linux/arm64` images bundle PostgreSQL (`16`, `17`, or `18`), `warpjit`, `pg_warp`, `warpcc v0.3.4` (FTLC `0.5.7` base), and `WarpDB v2.2.3`:
 
 ```bash
 # Run the 30-second side-by-side demo (works as root or --user postgres)
@@ -108,7 +108,7 @@ docker run --rm --shm-size=2g ghcr.io/charlesscottbradley/pg_warp:18 pg_warp_dem
 docker run --rm -p 5432:5432 --shm-size=2g -e POSTGRES_PASSWORD=postgres ghcr.io/charlesscottbradley/pg_warp:18
 ```
 
-Tags are published for `16`, `17`, `18`, `v0.6.2-pg16`, `v0.6.2-pg17`, `v0.6.2-pg18`, and `latest` (PG 18).
+Tags are published for `16`, `17`, `18`, `v0.6.3-pg16`, `v0.6.3-pg17`, `v0.6.3-pg18`, and `latest` (PG 18).
 
 ### Prebuilt Release Archives (macOS ARM64, Linux ARM64, Linux x86_64)
 
@@ -116,8 +116,8 @@ Each release publishes self-contained archives for PostgreSQL 16, 17, and 18 bun
 
 ```bash
 # Unpack a release tarball and install (auto-detects pg_config and PG 16/17/18)
-tar -xzf pg_warp-v0.6.2-pg18-linux-x86_64.tar.gz
-cd pg_warp-v0.6.2-pg18-linux-x86_64
+tar -xzf pg_warp-v0.6.3-pg18-linux-x86_64.tar.gz
+cd pg_warp-v0.6.3-pg18-linux-x86_64
 sudo ./install.sh
 
 # Or install only the standalone warpjit JIT provider (no libwarpdb or SQL extension)

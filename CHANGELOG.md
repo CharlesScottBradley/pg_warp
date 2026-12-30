@@ -2,6 +2,14 @@
 
 All notable changes to `pg_warp` are documented in this file.
 
+## [0.6.3] - 2026-12-30
+
+### FTLC 0.5.7 / `warpcc v0.3.4` & `WarpDB v2.2.3` Alignment
+- **Single-File Runtime Roll-Forward (`deps.env`):**
+  - Updated `deps.env` to pin `FTLC_BASE_VERSION="0.5.7"`, `WARPCC_TAG="v0.3.4"`, and `WARPDB_VERSION="v2.2.3"` with all six verified release SHA-256 digests (`darwin-arm64`, `linux-aarch64`, `linux-x86_64`), picking up FTLC `0.5.7` loop and SLP auto-vectorization, truthful ARM64 `text_start` loop alignment for `WJIT` and `-shared`, and composed 4+4 large-allocation caching with zero C ABI drift (`include/warpcc_jit.h` ABI v1 and `include/warpdb_c.h` C ABI v2 unchanged).
+- **Extension Upgrade Chain (`pg_warp.control`, `sql/pg_warp--{0.6.3,0.6.2--0.6.3}.sql`):**
+  - Added clean `0.6.2 -> 0.6.3` upgrade script and verified the complete `0.1 -> 0.2 -> 0.3 -> 0.4 -> 0.5 -> 0.6 -> 0.6.1 -> 0.6.2 -> 0.6.3` upgrade chain across PostgreSQL 16, 17, and 18 plus refreshed multi-arch GHCR images (`16`, `17`, `18`, `latest`).
+
 ## [0.6.2] - 2026-12-30
 
 ### FTLC 0.5.6 Suite Alignment, Thread-Safe `warpcc` Path Configuration, & Unified SHA-256 Runtime Manifest
