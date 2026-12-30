@@ -2,6 +2,29 @@
 
 All notable changes to `pg_warp` are documented in this file.
 
+## [0.6.0] - 2026-12-30
+
+### Added and Improved
+- **WarpDB v2.2.0 Runtime & C ABI v2 (`include/warpdb_c.h`, `src/pg_warp/{pg_warp_internal.h,pg_warp_catalog.c}`):**
+  - Synced `include/warpdb_c.h` to `WarpDB v2.2.0` (C ABI v2) and resolved `warpdb_abi_version`, `warpdb_set_memory_limit`, `warpdb_set_temp_dir`, and `warpdb_unregister_table` via optional `dlsym` so older `libwarpdb` builds degrade fail-closed cleanly.
+  - Adopted `WarpDB v2.2.0`'s native `.warpdb` v4 `WLD1`/`WLU1` WAL delete/update frames and zero-copy mmap PK lookup, cutting durable (`fsync = on`) 1M-row 100-row `DELETE` and `UPDATE` latencies by `4.7x` to `16.2x` across all three platforms (`3.00`/`3.94 ms` on x86_64 Linux, `8.29`/`10.60 ms` on ARM64 Linux, `2.38`/`3.03 ms` on Apple Silicon macOS).
+- **Hybrid Mirrored + Projected-Column Unmirrored Heap Joins & Optional `direct_scan` (`src/pg_warp/{pg_warp_arrow.c,pg_warp_deparse.c,pg_warp_planner.c,pg_warp_init.c}`):**
+  - Added `pg_warp_arrow_scan_projected_snapshot()` to scan only referenced columns (including partitioned tables and zero-column `COUNT(*)` batches) under the active MVCC snapshot with a hard runtime row cap (`pg_warp.hybrid_heap_max_rows`, default `250000`).
+  - Enabled analytical joins between mirrored tables and small unmirrored lookup tables (and unmirrored tables alone when `pg_warp.direct_scan = on`), registering transient `__pg_heap_<oid>` tables per query and unregistering them in `PG_FINALLY`. Unprojected unsupported columns (such as `bytea`) no longer block acceleration, and runtime row-cap breaches fall back silently to the embedded native PostgreSQL plan.
+- **Certified `UUID`, `JSONB ->>`, Exact `SUM(int8)`, `ROUND(numeric, n)`, and `DATE +/- int` (`src/pg_warp/{pg_warp_arrow.c,pg_warp_deparse.c,pg_warp_planner.c}`):**
+  - Added native 16-byte `CK_UUID` (`"w:16"`) Arrow bridge support (gated on ABI v2+), certifying `UUID` columns, joins, unsigned ordering, `GROUP BY`, `::text` casts (`T_CoerceViaIO`), `$1` parameters, and `UUID` primary keys in both `replica` and `logical` incremental sync.
+  - Certified `JSONB ->> 'key'` and chained `-> 'k0' ... ->> 'kN'` deparsing to `json_extract_string(..., '$.k0.kN')` while declining `@>`, array indexing, and `jsonb =`.
+  - Certified exact `SUM(int8)` via `SUM(CAST(... AS DECIMAL(20, 0)))` (handling sums above `INT64_MAX`), exact half-away-from-zero `ROUND(numeric[, const_int])`, and `DATE +/- int4`, `int4 + DATE`, and `DATE - DATE`.
+- **Resource Guardrails, Crash-Safe Concurrency Admission, Telemetry, and Mirror Advisor (`src/pg_warp/{pg_warp_init.c,pg_warp_shmem.c,pg_warp_planner.c,pg_warp_srf.c}`, `sql/pg_warp--{0.5--0.6,0.6}.sql`):**
+  - Added `pg_warp.memory_limit`, validated `pg_warp.temp_dir`, `pg_warp.max_concurrent_queries`, and `pg_warp.queue_timeout_ms` backed by a 256-slot shared-memory admission table with `ConditionVariable`, `before_shmem_exit`, and dead-PID reaping via `ProcGlobal`.
+  - Added lock-free shared-memory telemetry (`warp.stats()`, `warp.decline_reasons()`, superuser `warp.stats_reset()`), `pg_warp.log_declines` (`NOTICE` diagnostic output), and `warp.recommend_mirrors()` driven by `pg_stat_user_tables`.
+- **First-Class Lakehouse TVFs & Parquet Export (`src/pg_warp/pg_warp_srf.c`, `sql/pg_warp--{0.5--0.6,0.6}.sql`):**
+  - Added `warp.read_parquet()`, `warp.read_delta()`, `warp.read_iceberg()`, and `warp.export_parquet()`, enforcing superuser privilege checks, `pg_warp.allow_local_io = on`, `..` path traversal rejection, and `lstat()` symlink rejection.
+- **Expanded Standalone `warpjit` Inline Ops (`src/warpjit/{warpjit_host.c,warpjit_ops.c}`):**
+  - Added inline `UUID` (`=`, `<>`, `<`, `<=`, `>`, `>=` via 64-bit `bswap`), short-header `NUMERIC` `SUB` and `MUL` (exact `dscale` with host fallback), `DATE` (`+`/`-`/`cmp` with `DATEVAL_NOBEGIN`/`DATEVAL_NOEND`/`IS_VALID_DATE` guards), and `TIMESTAMP`/`TIMESTAMPTZ` comparison/min/max ops.
+- **Verification, Packaging, and Fair 3-Arch Benchmarks (`tests/test_v0_6_features.py`, `tests/test_warpjit_correctness.py`, `docker/Dockerfile`, `.github/workflows/{ci,release}.yml`, `results/v0_6_*.json`, `docs/pg_warp_v0_6_benchmarks.{svg,png}`, `docs/V0_6_VERDICT.md`):**
+  - Fixed a parallel `make -j clean all` race in `docker/Dockerfile`, upgraded CI/Release/Docker pins to `WarpDB v2.2.0`, expanded `test_warpjit_correctness.py` to `273/273` tests, added `tests/test_v0_6_features.py` (all 7 suites passing across PG 16, 17, and 18 + ASan/UBSan), and locked fair 3-architecture `results/v0_6_*.json` benchmarks.
+
 ## [0.5.0] - 2026-12-29
 
 ### Security, Correctness, and Architecture Hardening

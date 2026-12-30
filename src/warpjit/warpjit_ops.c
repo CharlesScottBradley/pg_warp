@@ -270,7 +270,6 @@ warpjit_op_can_inline_func(Oid fn_oid, int nargs, Oid collation)
             case F_UUID_LE:
             case F_UUID_GT:
             case F_UUID_GE:
-            case F_UUID_CMP:
                 return true;
             case F_TEXTEQ:
             case F_TEXTNE:
@@ -783,9 +782,7 @@ warpjit_op_emit_func(
         case F_UUID_GE:
             warpjit_buf_printf(b, "  %s = (Datum)(wj_uuid_cmp_fast(%s, %s) >= 0 ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null);
             return true;
-        case F_UUID_CMP:
-            warpjit_buf_printf(b, "  %s = (Datum)(i64)wj_uuid_cmp_fast(%s, %s); %s = 0;\n", res_val, a0_val, a1_val, res_null);
-            return true;
+        /* F_UUID_CMP intentionally delegates to PostgreSQL uuid_cmp (raw memcmp magnitude is libc/arch-dependent) */
 
         /* cross-width int2/int4 */
         case F_INT24PL:  emit_int_binop(b, "i32", "i16", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "add", a0_val, a1_val, res_val, res_null); return true;
