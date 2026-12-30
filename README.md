@@ -93,15 +93,45 @@ PostgreSQL 16 / 17 / 18 Backend
 - **Safe non-signal query cancellation**: a lazily started, signal-masked per-backend watcher thread polls `QueryCancelPending || ProcDiePending` every 5 ms while a WarpDB call is active and calls `warpdb_cancel()` safely outside signal-handler context.
 - **Centralized PG 16/17/18 compatibility**: all server API differences live in `src/warpjit/warpjit_compat.h` and `src/pg_warp/pg_warp_compat.h`, built with `-Wall -Wextra -Werror -fstack-protector-strong`, `-Wl,-z,relro,-z,now` on Linux, and verified under `SANITIZE=1` (ASan + UBSan) in CI.
 
-## Build and Quickstart
+## Install and Quickstart
 
-### Prerequisites
+### Prebuilt Release Archives (macOS ARM64, Linux ARM64, Linux x86_64)
 
+Each release publishes self-contained archives for PostgreSQL 16, 17, and 18 bundling `warpjit`, `pg_warp`, `libwarpcc`, `warpcc`, `libwarpdb`, extension SQL files, licenses, and an offline `install.sh` script (verified against `SHA256SUMS.txt`):
+
+```bash
+# Unpack a release tarball and install (auto-detects pg_config and PG 16/17/18)
+tar -xzf pg_warp-v0.5.0-pg18-linux-x86_64.tar.gz
+cd pg_warp-v0.5.0-pg18-linux-x86_64
+sudo ./install.sh
+
+# Or install only the standalone warpjit JIT provider (no libwarpdb or SQL extension)
+sudo ./install.sh --warpjit-only
+
+# Preview without writing, or remove cleanly
+./install.sh --dry-run
+sudo ./install.sh --uninstall
+```
+
+### 30-Second Live Demo (Local or Docker)
+
+Run a self-contained side-by-side comparison (`warpjit` vs. `llvmjit`/`jit = off`, `CustomScan (WarpDB)` vs. native PostgreSQL, HTAP `min_cost` routing, and incremental sync) inside an ephemeral `initdb` cluster:
+
+```bash
+# From a source checkout (after make all)
+python3 scripts/demo.py
+
+# Or via multi-arch Docker (PostgreSQL 18 on linux/amd64 or linux/arm64)
+docker build -f docker/Dockerfile -t pg_warp:18 .
+docker run --rm --shm-size=2g pg_warp:18 pg_warp_demo
+```
+
+### Build from Source
+
+Prerequisites:
 - PostgreSQL 16, 17, or 18 with server development headers (`pg_config` in `PATH` or passed via `PG_CONFIG=...`)
-- `warpcc v0.3.1` (`libwarpcc.dylib` / `libwarpcc.so` + `warpcc` binary, searched via `WARPCC_JIT_LIB`, `WARPCC_BIN`, `~/.ftlc/lib/`, and system library paths)
-- Optional for Stage 2 analytics (`pg_warp`): `WarpDB v2.1.2` (`libwarpdb.dylib` / `libwarpdb.so`, searched via `WARPDB_LIB_PATH`, `pg_warp.warpdb_lib_path`, `~/.ftlc/lib/`, or system library paths)
-
-### Compile and Install
+- `warpcc v0.3.1` (`libwarpcc.dylib` / `libwarpcc.so` + `warpcc` binary, searched via `WARPCC_JIT_LIB`, sibling `pkglibdir`, `~/.ftlc/lib/`, and system library paths)
+- Optional for Stage 2 analytics (`pg_warp`): `WarpDB v2.1.2` (`libwarpdb.dylib` / `libwarpdb.so`, searched via `WARPDB_LIB_PATH`, `pg_warp.warpdb_lib_path`, sibling `pkglibdir`, `~/.ftlc/lib/`, or system library paths)
 
 ```bash
 make all
@@ -114,7 +144,7 @@ make all PG_CONFIG=/opt/homebrew/opt/postgresql@18/bin/pg_config
 make all PG_CONFIG=/usr/lib/postgresql/17/bin/pg_config
 ```
 
-Stage or install into PostgreSQL's `pkglibdir` and `sharedir/extension` (supports `DESTDIR=...`):
+Install into PostgreSQL's `pkglibdir` and `sharedir/extension` (supports `DESTDIR=...`), or build a local self-contained tarball via `make dist`:
 
 ```bash
 make install PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config

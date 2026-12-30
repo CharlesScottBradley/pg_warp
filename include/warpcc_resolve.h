@@ -1,0 +1,77 @@
+/*
+ * Copyright (c) 2026 Charles Scott Bradley
+ * Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
+ *
+ * Header-only runtime path resolution helpers shared cleanly between
+ * warpjit.{dylib,so} and pg_warp_zygote (zero cross-library link coupling).
+ */
+#ifndef PG_WARP_WARPCC_RESOLVE_H
+#define PG_WARP_WARPCC_RESOLVE_H
+
+#include <dlfcn.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static inline bool
+pg_warp_sibling_path(const void *fn_addr, const char *rel_suffix, char *out, size_t out_sz)
+{
+    Dl_info dli;
+    if (!fn_addr || !rel_suffix || !out || out_sz < 16)
+        return false;
+    if (dladdr(fn_addr, &dli) == 0 || !dli.dli_fname || !dli.dli_fname[0])
+        return false;
+
+    const char *slash = strrchr(dli.dli_fname, '/');
+    if (!slash)
+        return false;
+
+    size_t dlen = (size_t) (slash - dli.dli_fname);
+    size_t slen = strlen(rel_suffix);
+    if (dlen + 1 + slen + 1 > out_sz)
+        return false;
+
+    memcpy(out, dli.dli_fname, dlen);
+    out[dlen] = '/';
+    memcpy(out + dlen + 1, rel_suffix, slen + 1);
+    return true;
+}
+
+static inline const char *
+pg_warp_resolve_warpcc_bin(const void *fn_addr, char *buf, size_t buf_sz)
+{
+    const char *env = getenv("WARPCC_BIN");
+    if (env && env[0] && access(env, X_OK) == 0)
+        return env;
+
+    env = getenv("WARPCC");
+    if (env && env[0] && access(env, X_OK) == 0)
+        return env;
+
+    if (pg_warp_sibling_path(fn_addr, "../bin/warpcc", buf, buf_sz) && access(buf, X_OK) == 0)
+        return buf;
+
+    if (pg_warp_sibling_path(fn_addr, "warpcc", buf, buf_sz) && access(buf, X_OK) == 0)
+        return buf;
+
+    const char *home = getenv("HOME");
+    if (home && home[0])
+    {
+        int n = snprintf(buf, buf_sz, "%s/.ftlc/bin/warpcc", home);
+        if (n > 0 && (size_t) n < buf_sz && access(buf, X_OK) == 0)
+            return buf;
+    }
+
+    if (access("/usr/local/bin/warpcc", X_OK) == 0)
+        return "/usr/local/bin/warpcc";
+
+    if (access("/opt/homebrew/bin/warpcc", X_OK) == 0)
+        return "/opt/homebrew/bin/warpcc";
+
+    return NULL;
+}
+
+#endif /* PG_WARP_WARPCC_RESOLVE_H */

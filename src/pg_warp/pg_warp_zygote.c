@@ -18,6 +18,7 @@
 
 #include "pg_warp_internal.h"
 #include "warpcc_jit.h"
+#include "warpcc_resolve.h"
 #include "zygote_ipc.h"
 
 #include "miscadmin.h"
@@ -361,6 +362,14 @@ zygote_load_libwarpcc(ZygoteWarpccApi *api)
 
     const char *env_lib = getenv("WARPCC_JIT_LIB");
     if (env_lib && env_lib[0] && zygote_try_dlopen(api, env_lib))
+        return true;
+
+    char sib_buf[1024];
+    if (pg_warp_sibling_path((const void *) (uintptr_t) zygote_load_libwarpcc,
+                             libname,
+                             sib_buf,
+                             sizeof(sib_buf)) &&
+        zygote_try_dlopen(api, sib_buf))
         return true;
 
     const char *home = getenv("HOME");
@@ -749,8 +758,11 @@ pg_warp_zygote_main(Datum main_arg)
     on_proc_exit(zygote_on_proc_exit, (Datum) 0);
 
     /* Create libwarpcc contexts AFTER sfd has FD_CLOEXEC so warpcc children never inherit sfd */
+    char          bin_buf[1024];
     WarpccJitOpts opts;
     api.opts_init(&opts);
+    opts.warpcc_bin = pg_warp_resolve_warpcc_bin(
+        (const void *) (uintptr_t) pg_warp_zygote_main, bin_buf, sizeof(bin_buf));
     opts.opt_level = 3;
     opts.enable_plugins = 0;
     opts.march_native = 1;

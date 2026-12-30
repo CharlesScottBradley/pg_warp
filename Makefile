@@ -131,7 +131,7 @@ PGWARP_TARGET  := $(BUILD_DIR)/pg_warp$(DLSUFFIX)
 
 SQL_FILES := $(wildcard sql/pg_warp--*.sql)
 
-.PHONY: all warpjit pg_warp install uninstall test clean info
+.PHONY: all warpjit pg_warp install uninstall dist test clean info
 
 all: warpjit pg_warp
 
@@ -172,6 +172,50 @@ uninstall:
 	for f in $(SQL_FILES); do \
 		rm -f "$(DESTDIR)$(PG_SHAREDIR)/extension/$$(basename $$f)"; \
 	done
+
+PG_MAJOR := $(shell $(PG_CONFIG) --version | sed -n 's/^PostgreSQL \([0-9][0-9]*\).*/\1/p')
+ifeq ($(UNAME_S),Darwin)
+  DIST_OS_ARCH := darwin-$(shell uname -m)
+else
+  DIST_OS_ARCH := linux-$(shell uname -m)
+endif
+DIST_VERSION ?= v0.5.0
+DIST_DIR     ?= dist
+DIST_NAME    := pg_warp-$(DIST_VERSION)-pg$(PG_MAJOR)-$(DIST_OS_ARCH)
+
+dist: all
+	@rm -rf "$(DIST_DIR)/$(DIST_NAME)"
+	@mkdir -p "$(DIST_DIR)/$(DIST_NAME)/lib" \
+	          "$(DIST_DIR)/$(DIST_NAME)/bin" \
+	          "$(DIST_DIR)/$(DIST_NAME)/share/extension" \
+	          "$(DIST_DIR)/$(DIST_NAME)/licenses"
+	install -m 755 "$(WARPJIT_TARGET)" "$(DIST_DIR)/$(DIST_NAME)/lib/warpjit$(DLSUFFIX)"
+	install -m 755 "$(PGWARP_TARGET)" "$(DIST_DIR)/$(DIST_NAME)/lib/pg_warp$(DLSUFFIX)"
+	install -m 644 pg_warp.control "$(DIST_DIR)/$(DIST_NAME)/share/extension/pg_warp.control"
+	for f in $(SQL_FILES); do \
+		install -m 644 "$$f" "$(DIST_DIR)/$(DIST_NAME)/share/extension/$$(basename $$f)"; \
+	done
+	install -m 755 scripts/install.sh "$(DIST_DIR)/$(DIST_NAME)/install.sh"
+	install -m 644 LICENSE "$(DIST_DIR)/$(DIST_NAME)/licenses/LICENSE-pg_warp-MITNC-1.0"
+	install -m 644 README.md "$(DIST_DIR)/$(DIST_NAME)/README.md"
+	@if [ -n "$(WARPCC_JIT_LIB)" ] && [ -f "$(WARPCC_JIT_LIB)" ]; then \
+		install -m 755 "$(WARPCC_JIT_LIB)" "$(DIST_DIR)/$(DIST_NAME)/lib/libwarpcc$(DLSUFFIX)"; \
+	fi
+	@if [ -n "$(WARPCC_BIN)" ] && [ -x "$(WARPCC_BIN)" ]; then \
+		install -m 755 "$(WARPCC_BIN)" "$(DIST_DIR)/$(DIST_NAME)/bin/warpcc"; \
+	fi
+	@if [ -n "$(WARPCC_LICENSE)" ] && [ -f "$(WARPCC_LICENSE)" ]; then \
+		install -m 644 "$(WARPCC_LICENSE)" "$(DIST_DIR)/$(DIST_NAME)/licenses/LICENSE-warpcc-MIT"; \
+	fi
+	@if [ -n "$(WARPDB_LIB_PATH)" ] && [ -f "$(WARPDB_LIB_PATH)" ]; then \
+		install -m 755 "$(WARPDB_LIB_PATH)" "$(DIST_DIR)/$(DIST_NAME)/lib/libwarpdb$(DLSUFFIX)"; \
+	fi
+	@if [ -n "$(WARPDB_LICENSE)" ] && [ -f "$(WARPDB_LICENSE)" ]; then \
+		install -m 644 "$(WARPDB_LICENSE)" "$(DIST_DIR)/$(DIST_NAME)/licenses/LICENSE-warpdb-MITNC-1.0"; \
+	fi
+	tar -czf "$(DIST_DIR)/$(DIST_NAME).tar.gz" -C "$(DIST_DIR)" "$(DIST_NAME)"
+	@rm -rf "$(DIST_DIR)/$(DIST_NAME)"
+	@echo "Packaged $(DIST_DIR)/$(DIST_NAME).tar.gz"
 
 test: all
 	python3 tests/test_warpjit_correctness.py

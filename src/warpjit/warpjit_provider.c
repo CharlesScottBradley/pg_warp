@@ -11,6 +11,7 @@
  */
 
 #include "warpjit_abi.h"
+#include "warpcc_resolve.h"
 #include "zygote_ipc.h"
 
 #include "miscadmin.h"
@@ -386,6 +387,14 @@ warpjit_load_libwarpcc(void)
     if (env_lib && env_lib[0] && warpjit_try_dlopen_path(env_lib))
         return true;
 
+    char sib_buf[1024];
+    if (pg_warp_sibling_path((const void *) (uintptr_t) warpjit_load_libwarpcc,
+                             libname,
+                             sib_buf,
+                             sizeof(sib_buf)) &&
+        warpjit_try_dlopen_path(sib_buf))
+        return true;
+
     const char *home = getenv("HOME");
     if (home && home[0])
     {
@@ -428,8 +437,11 @@ warpjit_get_backend_ctx(int opt_level)
     g_jit_ctx = NULL;
     g_jit_ctx_opt_level = -1;
 
+    char          bin_buf[1024];
     WarpccJitOpts opts;
     g_api.opts_init(&opts);
+    opts.warpcc_bin = pg_warp_resolve_warpcc_bin(
+        (const void *) (uintptr_t) warpjit_get_backend_ctx, bin_buf, sizeof(bin_buf));
     opts.opt_level = norm_opt;
     opts.enable_plugins = 0;
     opts.march_native = 1;

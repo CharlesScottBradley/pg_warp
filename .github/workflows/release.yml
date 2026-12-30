@@ -1,0 +1,323 @@
+name: pg_warp Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to package (e.g. v0.5.0)"
+        required: true
+      draft:
+        description: "Create or update as draft release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  WARPCC_TAG: v0.3.1
+  WARPCC_COMMIT: cb28456fddf8ead224bce1bb77dd13791e34258d
+  WARPDB_VERSION: v2.1.2
+
+jobs:
+  build-assets:
+    name: package (${{ matrix.os_arch }}, PG ${{ matrix.pg_ver }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            os_arch: darwin-arm64
+            pg_ver: "18"
+            warpdb_tar: warpdb-v2.1.2-darwin-arm64.tar.gz
+            warpdb_sha256: 56b0835a9d21f76756ad63e0e40f768955843bc7ccc4d3bc82111f25c713db64
+            lib_ext: dylib
+          - os: ubuntu-24.04-arm
+            os_arch: linux-aarch64
+            pg_ver: "16"
+            warpdb_tar: warpdb-v2.1.2-linux-aarch64.tar.gz
+            warpdb_sha256: d3dd821949e5a6779d5f2447d980830362b7502eb275b99924939356dc749b8c
+            lib_ext: so
+          - os: ubuntu-24.04-arm
+            os_arch: linux-aarch64
+            pg_ver: "17"
+            warpdb_tar: warpdb-v2.1.2-linux-aarch64.tar.gz
+            warpdb_sha256: d3dd821949e5a6779d5f2447d980830362b7502eb275b99924939356dc749b8c
+            lib_ext: so
+          - os: ubuntu-24.04-arm
+            os_arch: linux-aarch64
+            pg_ver: "18"
+            warpdb_tar: warpdb-v2.1.2-linux-aarch64.tar.gz
+            warpdb_sha256: d3dd821949e5a6779d5f2447d980830362b7502eb275b99924939356dc749b8c
+            lib_ext: so
+          - os: ubuntu-24.04
+            os_arch: linux-x86_64
+            pg_ver: "16"
+            warpdb_tar: warpdb-v2.1.2-linux-x86_64.tar.gz
+            warpdb_sha256: a7da747a1fa22f45ff5c04bb820aecf00ee7bf793107fa2aa1b275475a7abb7b
+            lib_ext: so
+          - os: ubuntu-24.04
+            os_arch: linux-x86_64
+            pg_ver: "17"
+            warpdb_tar: warpdb-v2.1.2-linux-x86_64.tar.gz
+            warpdb_sha256: a7da747a1fa22f45ff5c04bb820aecf00ee7bf793107fa2aa1b275475a7abb7b
+            lib_ext: so
+          - os: ubuntu-24.04
+            os_arch: linux-x86_64
+            pg_ver: "18"
+            warpdb_tar: warpdb-v2.1.2-linux-x86_64.tar.gz
+            warpdb_sha256: a7da747a1fa22f45ff5c04bb820aecf00ee7bf793107fa2aa1b275475a7abb7b
+            lib_ext: so
+
+    steps:
+      - name: Checkout pg_warp
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install PostgreSQL ${{ matrix.pg_ver }} (Linux PGDG)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates gnupg build-essential postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y "postgresql-${{ matrix.pg_ver }}" "postgresql-server-dev-${{ matrix.pg_ver }}"
+          sudo systemctl stop postgresql || true
+          echo "PG_BIN_DIR=/usr/lib/postgresql/${{ matrix.pg_ver }}/bin" >> "$GITHUB_ENV"
+
+      - name: Install PostgreSQL 18 (macOS Homebrew)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew update
+          brew install postgresql@18
+          PG_PREFIX="$(brew --prefix postgresql@18)"
+          echo "PG_BIN_DIR=${PG_PREFIX}/bin" >> "$GITHUB_ENV"
+
+      - name: Build pinned warpcc v0.3.1 & verify WarpDB v2.1.2 SHA256
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${WARPCC_TAG}" https://github.com/CharlesScottBradley/warpcc.git /tmp/warpcc
+          test "$(git -C /tmp/warpcc rev-parse HEAD)" = "${WARPCC_COMMIT}"
+          NPROC="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+          make -C /tmp/warpcc -j"${NPROC}" host libjit
+
+          curl -fsSL "https://github.com/CharlesScottBradley/warpdb/releases/download/${WARPDB_VERSION}/${{ matrix.warpdb_tar }}" -o /tmp/warpdb.tar.gz
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${{ matrix.warpdb_sha256 }}  /tmp/warpdb.tar.gz" | sha256sum -c -
+          else
+            echo "${{ matrix.warpdb_sha256 }}  /tmp/warpdb.tar.gz" | shasum -a 256 -c -
+          fi
+          mkdir -p /tmp/warpdb_unpack
+          tar -xzf /tmp/warpdb.tar.gz -C /tmp/warpdb_unpack
+
+      - name: Build, package self-contained tarball, and verify link hygiene
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          NPROC="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+          WARPDB_DIR="$(find /tmp/warpdb_unpack -maxdepth 1 -mindepth 1 -type d | head -n 1)"
+
+          make -j"${NPROC}" PG_CONFIG="${PG_BIN_DIR}/pg_config" all
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            ldd build/warpjit.so build/pg_warp.so
+            ! ldd build/warpjit.so build/pg_warp.so | grep -E "libwarpcc|libwarpdb"
+          else
+            otool -L build/warpjit.dylib build/pg_warp.dylib
+            ! otool -L build/warpjit.dylib build/pg_warp.dylib | grep -E "libwarpcc|libwarpdb"
+          fi
+
+          make PG_CONFIG="${PG_BIN_DIR}/pg_config" \
+            DIST_VERSION="${TAG}" \
+            DIST_DIR="release-dist" \
+            WARPCC_BIN="/tmp/warpcc/build/warpcc" \
+            WARPCC_JIT_LIB="/tmp/warpcc/build/libwarpcc.${{ matrix.lib_ext }}" \
+            WARPCC_LICENSE="/tmp/warpcc/LICENSE" \
+            WARPDB_LIB_PATH="${WARPDB_DIR}/lib/libwarpdb.${{ matrix.lib_ext }}" \
+            WARPDB_LICENSE="${WARPDB_DIR}/LICENSE" \
+            dist
+          ls -lh release-dist/
+
+      - name: Zero-env-var offline bundle smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          TARBALL="release-dist/pg_warp-${TAG}-pg${{ matrix.pg_ver }}-${{ matrix.os_arch }}.tar.gz"
+          UNPACK="/tmp/verify_tarball"
+          rm -rf "${UNPACK}"
+          mkdir -p "${UNPACK}"
+          tar -xzf "${TARBALL}" -C "${UNPACK}"
+          BUNDLE="${UNPACK}/pg_warp-${TAG}-pg${{ matrix.pg_ver }}-${{ matrix.os_arch }}"
+
+          # 1. Verify bundled licenses and --dry-run / --destdir / --warpjit-only / --uninstall
+          test -f "${BUNDLE}/licenses/LICENSE-pg_warp-MITNC-1.0"
+          test -f "${BUNDLE}/licenses/LICENSE-warpcc-MIT"
+          test -f "${BUNDLE}/licenses/LICENSE-warpdb-MITNC-1.0"
+          "${BUNDLE}/install.sh" --pg-config "${PG_BIN_DIR}/pg_config" --dry-run
+          "${BUNDLE}/install.sh" --pg-config "${PG_BIN_DIR}/pg_config" --destdir /tmp/stage_wj --warpjit-only
+          PKGLIB="$("${PG_BIN_DIR}/pg_config" --pkglibdir)"
+          test -f "/tmp/stage_wj${PKGLIB}/warpjit.${{ matrix.lib_ext }}"
+          test ! -f "/tmp/stage_wj${PKGLIB}/pg_warp.${{ matrix.lib_ext }}"
+          "${BUNDLE}/install.sh" --pg-config "${PG_BIN_DIR}/pg_config" --destdir /tmp/stage_wj --uninstall
+          test ! -f "/tmp/stage_wj${PKGLIB}/warpjit.${{ matrix.lib_ext }}"
+
+          # 2. Install into the ephemeral runner PG installation and prove ZERO env vars work!
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            sudo "${BUNDLE}/install.sh" --pg-config "${PG_BIN_DIR}/pg_config"
+          else
+            "${BUNDLE}/install.sh" --pg-config "${PG_BIN_DIR}/pg_config"
+          fi
+
+          # Scrub env vars so sibling dladdr + system PATH resolution is genuinely tested
+          env -u WARPCC_JIT_LIB -u WARPCC_BIN -u WARPDB_LIB_PATH -u WARPCC \
+            PG_BIN_DIR="${PG_BIN_DIR}" python3 - <<'PY'
+          import os, shutil, socket, subprocess, tempfile, time
+          pg_bin = os.environ["PG_BIN_DIR"]
+          with tempfile.TemporaryDirectory(prefix="pg_warp_rel_smoke_") as td:
+              data = os.path.join(td, "data")
+              sock = os.path.join(td, "sock")
+              os.makedirs(sock)
+              s = socket.socket()
+              s.bind(("127.0.0.1", 0))
+              port = s.getsockname()[1]
+              s.close()
+              subprocess.run([f"{pg_bin}/initdb", "-D", data, "--encoding=UTF8", "--locale=C", "--auth=trust", "--no-sync"], check=True, stdout=subprocess.DEVNULL)
+              with open(os.path.join(data, "postgresql.conf"), "a") as f:
+                  f.write(
+                      f"listen_addresses = ''\n"
+                      f"unix_socket_directories = '{sock}'\n"
+                      f"port = {port}\n"
+                      f"jit_provider = 'warpjit'\n"
+                      f"shared_preload_libraries = 'pg_warp'\n"
+                  )
+              subprocess.run([f"{pg_bin}/pg_ctl", "-D", data, "-l", os.path.join(td, "pg.log"), "-w", "start"], check=True)
+              try:
+                  def q(sql):
+                      return subprocess.check_output(
+                          [f"{pg_bin}/psql", "-h", sock, "-p", str(port), "-d", "postgres", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-c", sql],
+                          text=True,
+                      ).strip()
+                  assert q("SELECT pg_jit_available();") == "t", "warpjit unavailable!"
+                  ea_jit = q("SET jit = on; SET jit_above_cost = 0; EXPLAIN (ANALYZE) SELECT sum(g * 3 + 1) FROM generate_series(1, 50000) g;")
+                  assert "Functions:" in ea_jit, f"warpjit did not JIT:\n{ea_jit}"
+                  q("CREATE EXTENSION pg_warp;")
+                  st = q("SELECT version, warpjit_available, warpdb_available FROM warp.status();")
+                  print("warp.status():", st)
+                  assert st.endswith("|t|t"), f"Expected warpjit+warpdb available, got: {st}"
+                  q("CREATE TABLE t (id int4 PRIMARY KEY, v int4 NOT NULL); INSERT INTO t SELECT g, g * 2 FROM generate_series(1, 10000) g; ANALYZE t;")
+                  q("SELECT * FROM warp.warpdb_sync('t'::regclass);")
+                  ea_cs = q("SET pg_warp.accelerate = on; SET pg_warp.min_cost = 0; EXPLAIN (ANALYZE) SELECT count(*), sum(v) FROM t WHERE id > 5000;")
+                  print(ea_cs)
+                  assert "Custom Scan (WarpDB)" in ea_cs, "Custom Scan (WarpDB) missing!"
+                  assert "WarpDB Backend: warpcc-jit" in ea_cs, f"Expected warpcc-jit backend:\n{ea_cs}"
+                  ans = q("SET pg_warp.accelerate = on; SET pg_warp.min_cost = 0; SELECT count(*), sum(v) FROM t WHERE id > 5000;")
+                  assert ans == "5000|75005000", f"Unexpected result: {ans}"
+                  print("ZERO_ENV_RELEASE_SMOKE_PASS")
+              finally:
+                  subprocess.run([f"{pg_bin}/pg_ctl", "-D", data, "-m", "fast", "stop"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          PY
+
+      - name: Upload platform tarball
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pg-warp-${{ matrix.os_arch }}-pg${{ matrix.pg_ver }}
+          path: release-dist/*.tar.gz
+          retention-days: 7
+
+  publish-release:
+    name: publish-release
+    needs: build-assets
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout pg_warp
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all 7 platform tarballs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: pg-warp-*
+          path: assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd assets
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          NOTES_FILE="/tmp/release_notes.md"
+          cat > "$NOTES_FILE" <<EOF
+          # pg_warp ${TAG}
+
+          FTLC-powered drop-in PostgreSQL \`jit_provider\` (\`warpjit\`) and columnar HTAP accelerator (\`pg_warp\`) for PostgreSQL 16, 17, and 18 across Apple Silicon macOS, ARM64 Linux, and x86_64 Linux.
+
+          **License:** \`pg_warp\` and bundled \`libwarpdb\` (\`WarpDB ${WARPDB_VERSION}\`) are source-available under \`MITNC-1.0\` (SPDX \`LicenseRef-MITNC-1.0\`, not an OSI-approved open-source license). Bundled \`warpcc\` and \`libwarpcc\` (\`warpcc ${WARPCC_TAG}\`, an independent MIT fork of Rysana's FTLC 0.5.5) are MIT licensed. All license files are included in each archive under \`licenses/\`.
+
+          ## Prebuilt Self-Contained Archives
+          - \`pg_warp-${TAG}-pg18-darwin-arm64.tar.gz\` (Apple Silicon macOS, Homebrew PostgreSQL 18)
+          - \`pg_warp-${TAG}-pg{16,17,18}-linux-aarch64.tar.gz\` (ARM64 Linux, PGDG PostgreSQL 16/17/18)
+          - \`pg_warp-${TAG}-pg{16,17,18}-linux-x86_64.tar.gz\` (x86_64 Linux, PGDG PostgreSQL 16/17/18)
+          - \`SHA256SUMS.txt\` (SHA-256 verification checksums)
+
+          Each tarball contains \`warpjit\`, \`pg_warp\`, \`libwarpcc\`, \`warpcc\`, \`libwarpdb\`, extension SQL scripts, license notices, and an offline \`./install.sh\` script (supporting \`--warpjit-only\`, \`--pg-config\`, \`--dry-run\`, and \`--uninstall\`).
+
+          See \`CHANGELOG.md\` and \`docs/V0_5_VERDICT.md\` for full red-team verification notes and fair 3-architecture benchmarks.
+          EOF
+
+          DRAFT_FLAG=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.draft }}" = "true" ]; then
+            DRAFT_FLAG="--draft"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" assets/* --clobber
+            gh release edit "$TAG" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" assets/* --title "pg_warp ${TAG}" --notes-file "$NOTES_FILE" ${DRAFT_FLAG}
+          fi
