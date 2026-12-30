@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1060" viewBox="0 0 1600 1060">
+<rect width="1600" height="1060" fill="#0B0D11" />
+<text x="52" y="56" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif"><tspan fill="#F8FAFC" font-size="28" font-weight="700">pg_warp</tspan><tspan dx="16" fill="#94A3B8" font-size="15.5" font-weight="400">FTLC-Powered Drop-In JIT Provider &amp; Columnar Accelerator for PostgreSQL 16-18</tspan></text>
+<text x="1548" y="54" text-anchor="end" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13">v0.5.0 · MITNC-1.0 · PG 16/17/18 · 3 Arches</text>
+<rect x="52" y="88" width="11" height="11" rx="1.5" fill="#86EFAC" /><text x="72" y="98" fill="#CBD5E1" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="12.5">warpjit warm/zyg · pg_warp warm · inc best</text>
+<rect x="424" y="88" width="11" height="11" rx="1.5" fill="#93C5FD" /><text x="444" y="98" fill="#CBD5E1" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="12.5">true cold compile · inc alt mode</text>
+<rect x="722" y="88" width="11" height="11" rx="1.5" fill="#FDA4AF" /><text x="742" y="98" fill="#CBD5E1" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="12.5">PG 18 llvmjit</text>
+<rect x="888" y="88" width="11" height="11" rx="1.5" fill="#64748B" /><text x="908" y="98" fill="#CBD5E1" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="12.5">Stock PG 18 baseline / jit=off / full resync</text>
+<line x1="52" y1="122" x2="1548" y2="122" stroke="#1A1F2B" stroke-width="1" />
+<text x="52" y="156" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" letter-spacing="1.4">WARPJIT VS LLVMJIT (6 WORKLOADS) &amp; DURABLE 1M SYNC</text>
+<text x="824" y="156" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" letter-spacing="1.4">FULL 22/22 TPC-H SF1 CUSTOMSCAN (WARPDB) · 3 ARCHES</text>
+<line x1="796" y1="140" x2="796" y2="974" stroke="#1A1F2B" stroke-width="1" />
+<text x="52.0" y="212.0" fill="#F1F5F9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14.5" font-weight="600">x86_64 100k (6q)</text>
+<text x="52.0" y="232.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5">PG 18.7 · LLVM 19</text>
+<rect x="218.0" y="199.0" width="186.0" height="9.0" rx="1.5" fill="#86EFAC" />
+<rect x="218.0" y="211.5" width="113.9" height="9.0" rx="1.5" fill="#93C5FD" />
+<rect x="218.0" y="224.0" width="29.5" height="9.0" rx="1.5" fill="#FDA4AF" />
+<rect x="218.0" y="236.5" width="125.9" height="9.0" rx="1.5" fill="#64748B" />
+<text x="422.0" y="212.0" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif"><tspan fill="#F1F5F9" font-size="16" font-weight="700">6.31x</tspan><tspan dx="7" fill="#94A3B8" font-size="13.5" font-weight="400">faster than llvmjit</tspan></text>
+<text x="422.0" y="232.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.2">88.1 ms L1 · 53.5 ms jit vs 457 ms llvm</text>
+<line x1="52.0" y1="288.0" x2="774.0" y2="288.0" stroke="#141821" stroke-width="1" />
+<text x="52.0" y="324.0" fill="#F1F5F9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14.5" font-weight="600">x86_64 5M (6q)</text>
+<text x="52.0" y="344.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5">PG 18.7 · LLVM 19</text>
+<rect x="218.0" y="311.0" width="186.0" height="9.0" rx="1.5" fill="#86EFAC" />
+<rect x="218.0" y="323.5" width="185.1" height="9.0" rx="1.5" fill="#93C5FD" />
+<rect x="218.0" y="336.0" width="155.4" height="9.0" rx="1.5" fill="#FDA4AF" />
+<rect x="218.0" y="348.5" width="126.1" height="9.0" rx="1.5" fill="#64748B" />
+<text x="422.0" y="324.0" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif"><tspan fill="#F1F5F9" font-size="16" font-weight="700">1.20x</tspan><tspan dx="7" fill="#94A3B8" font-size="13.5" font-weight="400">faster than llvmjit</tspan></text>
+<text x="422.0" y="344.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.2">4.45s zyg vs 5.32s llvm · 6.56s off</text>
+<line x1="52.0" y1="400.0" x2="774.0" y2="400.0" stroke="#141821" stroke-width="1" />
+<text x="52.0" y="436.0" fill="#F1F5F9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14.5" font-weight="600">ARM64 100k (6q)</text>
+<text x="52.0" y="456.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5">PG 18.7 · LLVM 19</text>
+<rect x="218.0" y="423.0" width="186.0" height="9.0" rx="1.5" fill="#86EFAC" />
+<rect x="218.0" y="435.5" width="103.3" height="9.0" rx="1.5" fill="#93C5FD" />
+<rect x="218.0" y="448.0" width="37.5" height="9.0" rx="1.5" fill="#FDA4AF" />
+<rect x="218.0" y="460.5" width="141.6" height="9.0" rx="1.5" fill="#64748B" />
+<text x="422.0" y="436.0" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif"><tspan fill="#F1F5F9" font-size="16" font-weight="700">4.96x</tspan><tspan dx="7" fill="#94A3B8" font-size="13.5" font-weight="400">faster than llvmjit</tspan></text>
+<text x="422.0" y="456.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.2">55.6 ms L1 · 33.6 ms jit vs 209 ms llvm</text>
+<line x1="52.0" y1="512.0" x2="774.0" y2="512.0" stroke="#141821" stroke-width="1" />
+<text x="52.0" y="548.0" fill="#F1F5F9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14.5" font-weight="600">ARM64 5M (6q)</text>
+<text x="52.0" y="568.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5">PG 18.7 · LLVM 19</text>
+<rect x="218.0" y="535.0" width="186.0" height="9.0" rx="1.5" fill="#86EFAC" />
+<rect x="218.0" y="547.5" width="181.9" height="9.0" rx="1.5" fill="#93C5FD" />
+<rect x="218.0" y="560.0" width="145.3" height="9.0" rx="1.5" fill="#FDA4AF" />
+<rect x="218.0" y="572.5" width="140.7" height="9.0" rx="1.5" fill="#64748B" />
+<text x="422.0" y="548.0" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif"><tspan fill="#F1F5F9" font-size="16" font-weight="700">1.28x</tspan><tspan dx="7" fill="#94A3B8" font-size="13.5" font-weight="400">faster than llvmjit</tspan></text>
+<text x="422.0" y="568.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.2">2.79s zyg vs 3.57s llvm · 3.69s off</text>
+<line x1="52.0" y1="624.0" x2="774.0" y2="624.0" stroke="#141821" stroke-width="1" />
+<text x="52.0" y="660.0" fill="#F1F5F9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14.5" font-weight="600">1M Insert Mac</text>
+<text x="52.0" y="680.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5">100 rows · fsync=on</text>
+<rect x="218.0" y="648.0" width="186.0" height="12.0" rx="1.5" fill="#86EFAC" />
+<rect x="218.0" y="664.5" width="179.8" height="12.0" rx="1.5" fill="#93C5FD" />
+<rect x="218.0" y="681.0" width="4.0" height="12.0" rx="1.5" fill="#64748B" />
+<text x="422.0" y="660.0" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif"><tspan fill="#F1F5F9" font-size="16" font-weight="700">93.3x</tspan><tspan dx="7" fill="#94A3B8" font-size="13.5" font-weight="400">faster than full resync</tspan></text>
+<text x="422.0" y="680.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.2">2.31 ms rep / 2.39 ms log vs 215 ms</text>
+<line x1="52.0" y1="736.0" x2="774.0" y2="736.0" stroke="#141821" stroke-width="1" />
+<text x="52.0" y="772.0" fill="#F1F5F9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14.5" font-weight="600">1M Insert ARM64</text>
+<text x="52.0" y="792.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5">100 rows · fsync=on</text>
+<rect x="218.0" y="760.0" width="186.0" height="12.0" rx="1.5" fill="#86EFAC" />
+<rect x="218.0" y="776.5" width="153.6" height="12.0" rx="1.5" fill="#93C5FD" />
+<rect x="218.0" y="793.0" width="4.0" height="12.0" rx="1.5" fill="#64748B" />
+<text x="422.0" y="772.0" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif"><tspan fill="#F1F5F9" font-size="16" font-weight="700">101.3x</tspan><tspan dx="7" fill="#94A3B8" font-size="13.5" font-weight="400">faster than full resync</tspan></text>
+<text x="422.0" y="792.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.2">5.68 ms log / 6.88 ms rep vs 575 ms</text>
+<line x1="52.0" y1="848.0" x2="774.0" y2="848.0" stroke="#141821" stroke-width="1" />
+<text x="52.0" y="884.0" fill="#F1F5F9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14.5" font-weight="600">1M Insert x86_64</text>
+<text x="52.0" y="904.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5">100 rows · fsync=on</text>
+<rect x="218.0" y="872.0" width="186.0" height="12.0" rx="1.5" fill="#86EFAC" />
+<rect x="218.0" y="888.5" width="108.1" height="12.0" rx="1.5" fill="#93C5FD" />
+<rect x="218.0" y="905.0" width="4.0" height="12.0" rx="1.5" fill="#64748B" />
+<text x="422.0" y="884.0" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif"><tspan fill="#F1F5F9" font-size="16" font-weight="700">293.7x</tspan><tspan dx="7" fill="#94A3B8" font-size="13.5" font-weight="400">faster than full resync</tspan></text>
+<text x="422.0" y="904.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.2">2.69 ms rep / 4.63 ms log vs 790 ms</text>
+<text x="824.0" y="212.0" fill="#F1F5F9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14.5" font-weight="600">22/22 TPC-H Mac</text>
+<text x="824.0" y="232.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5">M5 Max 18c · 8w PG</text>
+<rect x="990.0" y="200.0" width="186.0" height="12.0" rx="1.5" fill="#86EFAC" />
+<rect x="990.0" y="216.5" width="47.5" height="12.0" rx="1.5" fill="#93C5FD" />
+<rect x="990.0" y="233.0" width="9.0" height="12.0" rx="1.5" fill="#64748B" />
+<text x="1194.0" y="212.0" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif"><tspan fill="#F1F5F9" font-size="16" font-weight="700">20.6x</tspan><tspan dx="7" fill="#94A3B8" font-size="13.5" font-weight="400">faster than PG 18</tspan></text>
+<text x="1194.0" y="232.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.2">206.6 ms warm · 809 ms cold vs 4.25s</text>
+<line x1="824.0" y1="288.0" x2="1548.0" y2="288.0" stroke="#141821" stroke-width="1" />
+<text x="824.0" y="324.0" fill="#F1F5F9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14.5" font-weight="600">22/22 TPC-H ARM64</text>
+<text x="824.0" y="344.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5">Linux 20c · 8w PG</text>
+<rect x="990.0" y="312.0" width="186.0" height="12.0" rx="1.5" fill="#86EFAC" />
+<rect x="990.0" y="328.5" width="69.3" height="12.0" rx="1.5" fill="#93C5FD" />
+<rect x="990.0" y="345.0" width="11.3" height="12.0" rx="1.5" fill="#64748B" />
+<text x="1194.0" y="324.0" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif"><tspan fill="#F1F5F9" font-size="16" font-weight="700">16.5x</tspan><tspan dx="7" fill="#94A3B8" font-size="13.5" font-weight="400">faster than PG 18</tspan></text>
+<text x="1194.0" y="344.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.2">294.6 ms warm · 790 ms cold vs 4.87s</text>
+<line x1="824.0" y1="400.0" x2="1548.0" y2="400.0" stroke="#141821" stroke-width="1" />
+<text x="824.0" y="436.0" fill="#F1F5F9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14.5" font-weight="600">22/22 TPC-H x64</text>
+<text x="824.0" y="456.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5">Linux 2c · 2w PG</text>
+<rect x="990.0" y="424.0" width="186.0" height="12.0" rx="1.5" fill="#86EFAC" />
+<rect x="990.0" y="440.5" width="80.5" height="12.0" rx="1.5" fill="#93C5FD" />
+<rect x="990.0" y="457.0" width="9.8" height="12.0" rx="1.5" fill="#64748B" />
+<text x="1194.0" y="436.0" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif"><tspan fill="#F1F5F9" font-size="16" font-weight="700">19.0x</tspan><tspan dx="7" fill="#94A3B8" font-size="13.5" font-weight="400">faster than PG 18</tspan></text>
+<text x="1194.0" y="456.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.2">917 ms warm · 2.12s cold vs 17.42s</text>
+<line x1="824.0" y1="512.0" x2="1548.0" y2="512.0" stroke="#141821" stroke-width="1" />
+<text x="824.0" y="548.0" fill="#F1F5F9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14.5" font-weight="600">TPC-H Q18</text>
+<text x="824.0" y="568.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5">Subquery IN + 6M agg</text>
+<rect x="990.0" y="536.0" width="186.0" height="12.0" rx="1.5" fill="#86EFAC" />
+<rect x="990.0" y="552.5" width="49.3" height="12.0" rx="1.5" fill="#93C5FD" />
+<rect x="990.0" y="569.0" width="4.0" height="12.0" rx="1.5" fill="#64748B" />
+<text x="1194.0" y="548.0" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif"><tspan fill="#F1F5F9" font-size="16" font-weight="700">87.7x</tspan><tspan dx="7" fill="#94A3B8" font-size="13.5" font-weight="400">faster than PG 18</tspan></text>
+<text x="1194.0" y="568.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.2">11.2 vs 986 ms Mac · 34.4x ARM · 49.6x x64</text>
+<line x1="824.0" y1="624.0" x2="1548.0" y2="624.0" stroke="#141821" stroke-width="1" />
+<text x="824.0" y="660.0" fill="#F1F5F9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14.5" font-weight="600">TPC-H Q06</text>
+<text x="824.0" y="680.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5">6M rows · filter agg</text>
+<rect x="990.0" y="648.0" width="186.0" height="12.0" rx="1.5" fill="#86EFAC" />
+<rect x="990.0" y="664.5" width="15.4" height="12.0" rx="1.5" fill="#93C5FD" />
+<rect x="990.0" y="681.0" width="4.0" height="12.0" rx="1.5" fill="#64748B" />
+<text x="1194.0" y="660.0" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif"><tspan fill="#F1F5F9" font-size="16" font-weight="700">52.0x</tspan><tspan dx="7" fill="#94A3B8" font-size="13.5" font-weight="400">faster than PG 18</tspan></text>
+<text x="1194.0" y="680.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.2">1.59 vs 82.6 ms Mac · 76.7x ARM · 100.7x x64</text>
+<line x1="824.0" y1="736.0" x2="1548.0" y2="736.0" stroke="#141821" stroke-width="1" />
+<text x="824.0" y="772.0" fill="#F1F5F9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14.5" font-weight="600">TPC-H Q15</text>
+<text x="824.0" y="792.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5">CTE + scalar SubLink</text>
+<rect x="990.0" y="760.0" width="186.0" height="12.0" rx="1.5" fill="#86EFAC" />
+<rect x="990.0" y="776.5" width="12.9" height="12.0" rx="1.5" fill="#93C5FD" />
+<rect x="990.0" y="793.0" width="4.0" height="12.0" rx="1.5" fill="#64748B" />
+<text x="1194.0" y="772.0" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif"><tspan fill="#F1F5F9" font-size="16" font-weight="700">47.1x</tspan><tspan dx="7" fill="#94A3B8" font-size="13.5" font-weight="400">faster than PG 18</tspan></text>
+<text x="1194.0" y="792.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.2">1.94 vs 91.2 ms Mac · 69.0x ARM · 128.0x x64</text>
+<line x1="824.0" y1="848.0" x2="1548.0" y2="848.0" stroke="#141821" stroke-width="1" />
+<text x="824.0" y="884.0" fill="#F1F5F9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14.5" font-weight="600">TPC-H Q09</text>
+<text x="824.0" y="904.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5">6-table join + LIKE</text>
+<rect x="990.0" y="872.0" width="186.0" height="12.0" rx="1.5" fill="#86EFAC" />
+<rect x="990.0" y="888.5" width="38.9" height="12.0" rx="1.5" fill="#93C5FD" />
+<rect x="990.0" y="905.0" width="4.0" height="12.0" rx="1.5" fill="#64748B" />
+<text x="1194.0" y="884.0" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif"><tspan fill="#F1F5F9" font-size="16" font-weight="700">53.1x</tspan><tspan dx="7" fill="#94A3B8" font-size="13.5" font-weight="400">faster than PG 18</tspan></text>
+<text x="1194.0" y="904.0" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.2">10.8 vs 577 ms Mac · 39.1x ARM · 30.3x x64</text>
+<line x1="52" y1="992" x2="1548" y2="992" stroke="#1A1F2B" stroke-width="1" />
+<text x="52" y="1024" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5"><tspan fill="#CBD5E1" font-weight="600">Longer bar = faster (1 / time).</tspan><tspan dx="10" fill="#64748B">Fair v0.5.0: Stock PG 18 (VACUUM FREEZE, core-matched workers, stock llvmjit), warpcc-jit on all 3 arches, fsync=on sync.</tspan></text>
+<text x="1548" y="1024" text-anchor="end" fill="#64748B" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="12">results/v0_5_*.json</text>
+</svg>

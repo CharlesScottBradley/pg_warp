@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Generate matte-obsidian SVG and 2x retina PNG benchmark card for pg_warp v0.4.0
-from the locked 3-platform JSON result artifacts in results/.
+Generate matte-obsidian SVG and 2x retina PNG benchmark card for pg_warp v0.5.0
+strictly from the locked 3-platform results/v0_5_*.json artifacts (zero version mixing).
 
 Copyright (c) 2026 Charles Scott Bradley
 Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
@@ -48,6 +48,16 @@ FONT_MONO = "'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace"
 
 def esc(s: str) -> str:
     return html.escape(s, quote=True)
+
+
+def fmt_ms(ms: float) -> str:
+    if ms >= 1000.0:
+        return f"{ms / 1000.0:.2f}s"
+    if ms >= 100.0:
+        return f"{ms:.0f} ms"
+    if ms >= 10.0:
+        return f"{ms:.1f} ms"
+    return f"{ms:.2f} ms"
 
 
 def render_bars(x0: float, y_top: float, max_w: float, bars: list[BarSpec]) -> list[str]:
@@ -103,7 +113,7 @@ def render_column(
         )
         out.append(
             f'<text x="{x_stat:.1f}" y="{y + 42:.1f}" fill="{TEXT_MUTED}" '
-            f'font-family="{FONT_MONO}" font-size="11.5">{esc(r.detail)}</text>'
+            f'font-family="{FONT_MONO}" font-size="11.2">{esc(r.detail)}</text>'
         )
         if idx < len(rows) - 1:
             ly = y + row_h - 14.0
@@ -115,87 +125,88 @@ def render_column(
 
 
 def build_svg(root: Path) -> str:
-    wj_arm = json.loads((root / "results/v0_2_warpjit_linux_a64.json").read_text())["summary"]
-    wj_x64 = json.loads((root / "results/v0_4_warpjit_linux_x64.json").read_text())["summary"]
-    v2_mac = json.loads((root / "results/v0_2_pg_warp_tpch_macos.json").read_text())
-    v2_arm = json.loads((root / "results/v0_2_pg_warp_tpch_linux_a64.json").read_text())
+    # Strictly v0.5.0 artifacts across all 3 platforms (zero version mixing)
+    wj_arm = json.loads((root / "results/v0_5_warpjit_linux_a64.json").read_text())["regimes"]["forced"]["summary"]
+    wj_x64 = json.loads((root / "results/v0_5_warpjit_linux_x64.json").read_text())["regimes"]["forced"]["summary"]
 
-    tp_mac = json.loads((root / "results/v0_4_tpch_macos.json").read_text())
-    tp_arm = json.loads((root / "results/v0_4_tpch_linux_a64.json").read_text())
-    tp_x64 = json.loads((root / "results/v0_4_tpch_linux_x64.json").read_text())
+    tp_mac = json.loads((root / "results/v0_5_tpch_macos.json").read_text())
+    tp_arm = json.loads((root / "results/v0_5_tpch_linux_a64.json").read_text())
+    tp_x64 = json.loads((root / "results/v0_5_tpch_linux_x64.json").read_text())
 
-    inc_mac = json.loads((root / "results/v0_4_incremental_macos.json").read_text())
-    inc_arm = json.loads((root / "results/v0_4_incremental_linux_a64.json").read_text())
-    inc_x64 = json.loads((root / "results/v0_4_incremental_linux_x64.json").read_text())
+    inc_mac = json.loads((root / "results/v0_5_incremental_macos.json").read_text())["durable"]
+    inc_arm = json.loads((root / "results/v0_5_incremental_linux_a64.json").read_text())["durable"]
+    inc_x64 = json.loads((root / "results/v0_5_incremental_linux_x64.json").read_text())["durable"]
 
-    x100 = wj_x64["100000"]["arith_filter_agg"]
-    x5m = wj_x64["5000000"]["arith_filter_agg"]
-    a100 = wj_arm["100000"]["arith_filter_agg"]
-    a5m = wj_arm["5000000"]["arith_filter_agg"]
+    x100 = wj_x64["100000"]
+    x5m = wj_x64["5000000"]
+    a100 = wj_arm["100000"]
+    a5m = wj_arm["5000000"]
 
-    im_rep = inc_mac["replica_pk_mode"]
-    im_log = inc_mac["logical_wal_mode"]
-    ia_rep = inc_arm["replica_pk_mode"]
-    ia_log = inc_arm["logical_wal_mode"]
-    ix_rep = inc_x64["replica_pk_mode"]
-    ix_log = inc_x64["logical_wal_mode"]
+    im_rep, im_log = inc_mac["replica_pk_mode"], inc_mac["logical_wal_mode"]
+    ia_rep, ia_log = inc_arm["replica_pk_mode"], inc_arm["logical_wal_mode"]
+    ix_rep, ix_log = inc_x64["replica_pk_mode"], inc_x64["logical_wal_mode"]
+
+    x100_sp = x100["llvmjit_total_ms"] / x100["warpjit_l1_total_ms"]
+    x5m_sp = x5m["llvmjit_total_ms"] / x5m["warpjit_zygote_total_ms"]
+    a100_sp = a100["llvmjit_total_ms"] / a100["warpjit_l1_total_ms"]
+    a5m_sp = a5m["llvmjit_total_ms"] / a5m["warpjit_zygote_total_ms"]
 
     left_rows = [
         RowSpec(
-            title="x86_64 100k Arith",
-            subtitle="PG 18.7 · LLVM",
-            bars=[
-                BarSpec(C_MINT, x100["warpjit_warm_ms"]),
-                BarSpec(C_BLUE, x100["warpjit_cold_compile_ms"]),
-                BarSpec(C_ROSE, x100["llvmjit_warm_ms"]),
-                BarSpec(C_SLATE, x100["jit_off_ms"]),
-            ],
-            metric=f"{x100['warpjit_warm_vs_llvm']:.2f}x",
-            metric_suffix="faster than llvmjit",
-            detail=f"{x100['warpjit_warm_ms']:.1f} ms warm · {x100['warpjit_cold_compile_jit_ms']:.1f} ms jit vs {x100['llvmjit_warm_jit_ms']:.1f} ms llvm",
-        ),
-        RowSpec(
-            title="x86_64 5M Arith",
-            subtitle="PG 18.7 · LLVM",
-            bars=[
-                BarSpec(C_MINT, x5m["warpjit_warm_ms"]),
-                BarSpec(C_BLUE, x5m["warpjit_cold_compile_ms"]),
-                BarSpec(C_ROSE, x5m["llvmjit_warm_ms"]),
-                BarSpec(C_SLATE, x5m["jit_off_ms"]),
-            ],
-            metric=f"{x5m['warpjit_warm_vs_llvm']:.2f}x",
-            metric_suffix="faster than llvmjit",
-            detail=f"{x5m['warpjit_warm_ms']:.0f} ms vs {x5m['llvmjit_warm_ms']:.0f} ms llvm · {x5m['jit_off_ms']:.0f} ms off ({x5m['warpjit_warm_vs_off']:.2f}x)",
-        ),
-        RowSpec(
-            title="ARM64 100k Arith",
+            title="x86_64 100k (6q)",
             subtitle="PG 18.7 · LLVM 19",
             bars=[
-                BarSpec(C_MINT, a100["warpjit_warm_ms"]),
-                BarSpec(C_BLUE, a100["warpjit_cold_compile_ms"]),
-                BarSpec(C_ROSE, a100["llvmjit_warm_ms"]),
-                BarSpec(C_SLATE, a100["jit_off_ms"]),
+                BarSpec(C_MINT, x100["warpjit_l1_total_ms"]),
+                BarSpec(C_BLUE, x100["warpjit_nocache_total_ms"]),
+                BarSpec(C_ROSE, x100["llvmjit_total_ms"]),
+                BarSpec(C_SLATE, x100["jit_off_total_ms"]),
             ],
-            metric=f"{a100['warpjit_warm_vs_llvm']:.2f}x",
+            metric=f"{x100_sp:.2f}x",
             metric_suffix="faster than llvmjit",
-            detail=f"{a100['warpjit_warm_ms']:.1f} ms warm · {a100['warpjit_cold_compile_ms']:.1f} ms cold vs {a100['llvmjit_warm_ms']:.1f} ms",
+            detail=f"{x100['warpjit_l1_total_ms']:.1f} ms L1 · {x100['warpjit_nocache_jit_ms']:.1f} ms jit vs {x100['llvmjit_jit_ms']:.0f} ms llvm",
         ),
         RowSpec(
-            title="ARM64 5M Arith",
+            title="x86_64 5M (6q)",
             subtitle="PG 18.7 · LLVM 19",
             bars=[
-                BarSpec(C_MINT, a5m["warpjit_warm_ms"]),
-                BarSpec(C_BLUE, a5m["warpjit_cold_compile_ms"]),
-                BarSpec(C_ROSE, a5m["llvmjit_warm_ms"]),
-                BarSpec(C_SLATE, a5m["jit_off_ms"]),
+                BarSpec(C_MINT, x5m["warpjit_zygote_total_ms"]),
+                BarSpec(C_BLUE, x5m["warpjit_nocache_total_ms"]),
+                BarSpec(C_ROSE, x5m["llvmjit_total_ms"]),
+                BarSpec(C_SLATE, x5m["jit_off_total_ms"]),
             ],
-            metric=f"{a5m['warpjit_warm_vs_llvm']:.2f}x",
+            metric=f"{x5m_sp:.2f}x",
             metric_suffix="faster than llvmjit",
-            detail=f"{a5m['warpjit_warm_ms']:.0f} ms vs {a5m['llvmjit_warm_ms']:.0f} ms llvm · {a5m['jit_off_ms']:.0f} ms off ({a5m['warpjit_warm_vs_off']:.2f}x)",
+            detail=f"{fmt_ms(x5m['warpjit_zygote_total_ms'])} zyg vs {fmt_ms(x5m['llvmjit_total_ms'])} llvm · {fmt_ms(x5m['jit_off_total_ms'])} off",
+        ),
+        RowSpec(
+            title="ARM64 100k (6q)",
+            subtitle="PG 18.7 · LLVM 19",
+            bars=[
+                BarSpec(C_MINT, a100["warpjit_l1_total_ms"]),
+                BarSpec(C_BLUE, a100["warpjit_nocache_total_ms"]),
+                BarSpec(C_ROSE, a100["llvmjit_total_ms"]),
+                BarSpec(C_SLATE, a100["jit_off_total_ms"]),
+            ],
+            metric=f"{a100_sp:.2f}x",
+            metric_suffix="faster than llvmjit",
+            detail=f"{a100['warpjit_l1_total_ms']:.1f} ms L1 · {a100['warpjit_nocache_jit_ms']:.1f} ms jit vs {a100['llvmjit_jit_ms']:.0f} ms llvm",
+        ),
+        RowSpec(
+            title="ARM64 5M (6q)",
+            subtitle="PG 18.7 · LLVM 19",
+            bars=[
+                BarSpec(C_MINT, a5m["warpjit_zygote_total_ms"]),
+                BarSpec(C_BLUE, a5m["warpjit_nocache_total_ms"]),
+                BarSpec(C_ROSE, a5m["llvmjit_total_ms"]),
+                BarSpec(C_SLATE, a5m["jit_off_total_ms"]),
+            ],
+            metric=f"{a5m_sp:.2f}x",
+            metric_suffix="faster than llvmjit",
+            detail=f"{fmt_ms(a5m['warpjit_zygote_total_ms'])} zyg vs {fmt_ms(a5m['llvmjit_total_ms'])} llvm · {fmt_ms(a5m['jit_off_total_ms'])} off",
         ),
         RowSpec(
             title="1M Insert Mac",
-            subtitle="100 rows · WAL v2.1.2",
+            subtitle="100 rows · fsync=on",
             bars=[
                 BarSpec(C_MINT, im_rep["insert_100"]["median_ms"]),
                 BarSpec(C_BLUE, im_log["insert_100"]["median_ms"]),
@@ -207,19 +218,19 @@ def build_svg(root: Path) -> str:
         ),
         RowSpec(
             title="1M Insert ARM64",
-            subtitle="100 rows · WAL v2.1.2",
+            subtitle="100 rows · fsync=on",
             bars=[
-                BarSpec(C_MINT, ia_rep["insert_100"]["median_ms"]),
-                BarSpec(C_BLUE, ia_log["insert_100"]["median_ms"]),
-                BarSpec(C_SLATE, ia_rep["full_resync_ms"]),
+                BarSpec(C_MINT, ia_log["insert_100"]["median_ms"]),
+                BarSpec(C_BLUE, ia_rep["insert_100"]["median_ms"]),
+                BarSpec(C_SLATE, ia_log["full_resync_ms"]),
             ],
-            metric=f"{ia_rep['insert_100']['speedup_vs_full']:.1f}x",
+            metric=f"{ia_log['insert_100']['speedup_vs_full']:.1f}x",
             metric_suffix="faster than full resync",
-            detail=f"{ia_rep['insert_100']['median_ms']:.2f} ms rep / {ia_log['insert_100']['median_ms']:.2f} ms log (12.5x vs v0.3)",
+            detail=f"{ia_log['insert_100']['median_ms']:.2f} ms log / {ia_rep['insert_100']['median_ms']:.2f} ms rep vs {ia_log['full_resync_ms']:.0f} ms",
         ),
         RowSpec(
             title="1M Insert x86_64",
-            subtitle="100 rows · WAL v2.1.2",
+            subtitle="100 rows · fsync=on",
             bars=[
                 BarSpec(C_MINT, ix_rep["insert_100"]["median_ms"]),
                 BarSpec(C_BLUE, ix_log["insert_100"]["median_ms"]),
@@ -237,45 +248,43 @@ def build_svg(root: Path) -> str:
     mq = tp_mac["queries"]
     aq = tp_arm["queries"]
     xq = tp_x64["queries"]
-    mv = v2_mac["vec_topk"]
-    av = v2_arm["vec_topk"]
 
     right_rows = [
         RowSpec(
             title="22/22 TPC-H Mac",
-            subtitle="M5 Max 18c · SF1",
+            subtitle="M5 Max 18c · 8w PG",
             bars=[
                 BarSpec(C_MINT, ms["pg_warp_total_warm_ms"]),
                 BarSpec(C_BLUE, ms["pg_warp_total_cold_ms"]),
                 BarSpec(C_SLATE, ms["pg18_total_warm_ms"]),
             ],
-            metric=f"{ms['total_speedup_vs_pg18']:.1f}x",
-            metric_suffix="faster than PG 18 (8w)",
-            detail=f"{ms['pg_warp_total_warm_ms']:.1f} ms warm · {ms['geomean_speedup_vs_pg18']:.1f}x geomean vs {ms['pg18_total_warm_ms']:.0f} ms",
+            metric=f"{ms['total_time_speedup']:.1f}x",
+            metric_suffix="faster than PG 18",
+            detail=f"{ms['pg_warp_total_warm_ms']:.1f} ms warm · {ms['pg_warp_total_cold_ms']:.0f} ms cold vs {fmt_ms(ms['pg18_total_warm_ms'])}",
         ),
         RowSpec(
             title="22/22 TPC-H ARM64",
-            subtitle="Linux 20c · SF1",
+            subtitle="Linux 20c · 8w PG",
             bars=[
                 BarSpec(C_MINT, asum["pg_warp_total_warm_ms"]),
                 BarSpec(C_BLUE, asum["pg_warp_total_cold_ms"]),
                 BarSpec(C_SLATE, asum["pg18_total_warm_ms"]),
             ],
-            metric=f"{asum['total_speedup_vs_pg18']:.1f}x",
-            metric_suffix="faster than PG 18 (8w)",
-            detail=f"{asum['pg_warp_total_warm_ms']:.1f} ms warm · {asum['geomean_speedup_vs_pg18']:.1f}x geomean vs {asum['pg18_total_warm_ms']:.0f} ms",
+            metric=f"{asum['total_time_speedup']:.1f}x",
+            metric_suffix="faster than PG 18",
+            detail=f"{asum['pg_warp_total_warm_ms']:.1f} ms warm · {asum['pg_warp_total_cold_ms']:.0f} ms cold vs {fmt_ms(asum['pg18_total_warm_ms'])}",
         ),
         RowSpec(
             title="22/22 TPC-H x64",
-            subtitle="Linux 2c · SF1",
+            subtitle="Linux 2c · 2w PG",
             bars=[
                 BarSpec(C_MINT, xs["pg_warp_total_warm_ms"]),
                 BarSpec(C_BLUE, xs["pg_warp_total_cold_ms"]),
                 BarSpec(C_SLATE, xs["pg18_total_warm_ms"]),
             ],
-            metric=f"{xs['total_speedup_vs_pg18']:.1f}x",
-            metric_suffix="faster than PG 18 (8w)",
-            detail=f"{xs['pg_warp_total_warm_ms']:.0f} ms warm · {xs['geomean_speedup_vs_pg18']:.1f}x geomean vs {xs['pg18_total_warm_ms']:.0f} ms",
+            metric=f"{xs['total_time_speedup']:.1f}x",
+            metric_suffix="faster than PG 18",
+            detail=f"{xs['pg_warp_total_warm_ms']:.0f} ms warm · {fmt_ms(xs['pg_warp_total_cold_ms'])} cold vs {fmt_ms(xs['pg18_total_warm_ms'])}",
         ),
         RowSpec(
             title="TPC-H Q18",
@@ -286,8 +295,8 @@ def build_svg(root: Path) -> str:
                 BarSpec(C_SLATE, mq["Q18"]["pg18_warm_ms"]),
             ],
             metric=f"{mq['Q18']['speedup_vs_pg18']:.1f}x",
-            metric_suffix="faster than PG 18 (8w)",
-            detail=f"{mq['Q18']['pg_warp_warm_ms']:.2f} vs {mq['Q18']['pg18_warm_ms']:.0f} ms Mac · {aq['Q18']['speedup_vs_pg18']:.1f}x ARM · {xq['Q18']['speedup_vs_pg18']:.1f}x x64",
+            metric_suffix="faster than PG 18",
+            detail=f"{mq['Q18']['pg_warp_warm_ms']:.1f} vs {mq['Q18']['pg18_warm_ms']:.0f} ms Mac · {aq['Q18']['speedup_vs_pg18']:.1f}x ARM · {xq['Q18']['speedup_vs_pg18']:.1f}x x64",
         ),
         RowSpec(
             title="TPC-H Q06",
@@ -298,8 +307,8 @@ def build_svg(root: Path) -> str:
                 BarSpec(C_SLATE, mq["Q06"]["pg18_warm_ms"]),
             ],
             metric=f"{mq['Q06']['speedup_vs_pg18']:.1f}x",
-            metric_suffix="faster than PG 18 (8w)",
-            detail=f"{mq['Q06']['pg_warp_warm_ms']:.2f} vs {mq['Q06']['pg18_warm_ms']:.0f} ms Mac · {aq['Q06']['speedup_vs_pg18']:.1f}x ARM · {xq['Q06']['speedup_vs_pg18']:.1f}x x64",
+            metric_suffix="faster than PG 18",
+            detail=f"{mq['Q06']['pg_warp_warm_ms']:.2f} vs {mq['Q06']['pg18_warm_ms']:.1f} ms Mac · {aq['Q06']['speedup_vs_pg18']:.1f}x ARM · {xq['Q06']['speedup_vs_pg18']:.1f}x x64",
         ),
         RowSpec(
             title="TPC-H Q15",
@@ -310,20 +319,20 @@ def build_svg(root: Path) -> str:
                 BarSpec(C_SLATE, mq["Q15"]["pg18_warm_ms"]),
             ],
             metric=f"{mq['Q15']['speedup_vs_pg18']:.1f}x",
-            metric_suffix="faster than PG 18 (8w)",
-            detail=f"{mq['Q15']['pg_warp_warm_ms']:.2f} vs {mq['Q15']['pg18_warm_ms']:.0f} ms Mac · {aq['Q15']['speedup_vs_pg18']:.1f}x ARM · {xq['Q15']['speedup_vs_pg18']:.1f}x x64",
+            metric_suffix="faster than PG 18",
+            detail=f"{mq['Q15']['pg_warp_warm_ms']:.2f} vs {mq['Q15']['pg18_warm_ms']:.1f} ms Mac · {aq['Q15']['speedup_vs_pg18']:.1f}x ARM · {xq['Q15']['speedup_vs_pg18']:.1f}x x64",
         ),
         RowSpec(
-            title="VEC_TOPK 128D",
-            subtitle="50k x 128D REAL[]",
+            title="TPC-H Q09",
+            subtitle="6-table join + LIKE",
             bars=[
-                BarSpec(C_MINT, mv["pg_warp_warm_ms"]),
-                BarSpec(C_BLUE, mv["pg_warp_cold_ms"]),
-                BarSpec(C_SLATE, mv["pg_parallel_ms"]),
+                BarSpec(C_MINT, mq["Q09"]["pg_warp_warm_ms"]),
+                BarSpec(C_BLUE, mq["Q09"]["pg_warp_cold_ms"]),
+                BarSpec(C_SLATE, mq["Q09"]["pg18_warm_ms"]),
             ],
-            metric=f"{mv['speedup_warm']:.1f}x",
-            metric_suffix="faster than PG 18 (8w)",
-            detail=f"{mv['pg_warp_warm_ms']:.2f} vs {mv['pg_parallel_ms']:.1f} ms Mac · {av['speedup_warm']:.1f}x ARM64 Linux",
+            metric=f"{mq['Q09']['speedup_vs_pg18']:.1f}x",
+            metric_suffix="faster than PG 18",
+            detail=f"{mq['Q09']['pg_warp_warm_ms']:.1f} vs {mq['Q09']['pg18_warm_ms']:.0f} ms Mac · {aq['Q09']['speedup_vs_pg18']:.1f}x ARM · {xq['Q09']['speedup_vs_pg18']:.1f}x x64",
         ),
     ]
 
@@ -338,23 +347,23 @@ def build_svg(root: Path) -> str:
         f'FTLC-Powered Drop-In JIT Provider &amp; Columnar Accelerator for PostgreSQL 16-18</tspan>'
         f'</text>',
         f'<text x="1548" y="54" text-anchor="end" fill="{TEXT_MUTED}" '
-        f'font-family="{FONT_MONO}" font-size="13">v0.4.0 · MITNC-1.0 · PG 16/17/18 · 3 Arches</text>',
+        f'font-family="{FONT_MONO}" font-size="13">v0.5.0 · MITNC-1.0 · PG 16/17/18 · 3 Arches</text>',
         # Legend
         f'<rect x="52" y="88" width="11" height="11" rx="1.5" fill="{C_MINT}" />'
-        f'<text x="72" y="98" fill="#CBD5E1" font-family="{FONT_MONO}" font-size="12.5">warpjit / pg_warp warm / replica inc</text>',
-        f'<rect x="392" y="88" width="11" height="11" rx="1.5" fill="{C_BLUE}" />'
-        f'<text x="412" y="98" fill="#CBD5E1" font-family="{FONT_MONO}" font-size="12.5">cold compile / logical WAL inc</text>',
-        f'<rect x="692" y="88" width="11" height="11" rx="1.5" fill="{C_ROSE}" />'
-        f'<text x="712" y="98" fill="#CBD5E1" font-family="{FONT_MONO}" font-size="12.5">PG 18 llvmjit</text>',
-        f'<rect x="858" y="88" width="11" height="11" rx="1.5" fill="{C_SLATE}" />'
-        f'<text x="878" y="98" fill="#CBD5E1" font-family="{FONT_MONO}" font-size="12.5">PG 18 jit=off / 8w parallel / full resync</text>',
+        f'<text x="72" y="98" fill="#CBD5E1" font-family="{FONT_MONO}" font-size="12.5">warpjit warm/zyg · pg_warp warm · inc best</text>',
+        f'<rect x="424" y="88" width="11" height="11" rx="1.5" fill="{C_BLUE}" />'
+        f'<text x="444" y="98" fill="#CBD5E1" font-family="{FONT_MONO}" font-size="12.5">true cold compile · inc alt mode</text>',
+        f'<rect x="722" y="88" width="11" height="11" rx="1.5" fill="{C_ROSE}" />'
+        f'<text x="742" y="98" fill="#CBD5E1" font-family="{FONT_MONO}" font-size="12.5">PG 18 llvmjit</text>',
+        f'<rect x="888" y="88" width="11" height="11" rx="1.5" fill="{C_SLATE}" />'
+        f'<text x="908" y="98" fill="#CBD5E1" font-family="{FONT_MONO}" font-size="12.5">Stock PG 18 baseline / jit=off / full resync</text>',
         # Top divider
         f'<line x1="52" y1="122" x2="1548" y2="122" stroke="{DIVIDER}" stroke-width="1" />',
         # Section headers
         f'<text x="52" y="156" fill="{TEXT_MUTED}" font-family="{FONT_MONO}" '
-        f'font-size="11.5" letter-spacing="1.4">WARPJIT VS LLVMJIT (x86_64 + ARM64) &amp; 1M INCREMENTAL SYNC</text>',
+        f'font-size="11.5" letter-spacing="1.4">WARPJIT VS LLVMJIT (6 WORKLOADS) &amp; DURABLE 1M SYNC</text>',
         f'<text x="824" y="156" fill="{TEXT_MUTED}" font-family="{FONT_MONO}" '
-        f'font-size="11.5" letter-spacing="1.4">FULL 22/22 TPC-H SF1 CUSTOMSCAN (WARPDB) · 3 PLATFORMS</text>',
+        f'font-size="11.5" letter-spacing="1.4">FULL 22/22 TPC-H SF1 CUSTOMSCAN (WARPDB) · 3 ARCHES</text>',
         # Center vertical divider
         f'<line x1="796" y1="140" x2="796" y2="974" stroke="{DIVIDER}" stroke-width="1" />',
     ]
@@ -388,12 +397,12 @@ def build_svg(root: Path) -> str:
     parts.extend(
         [
             f'<line x1="52" y1="992" x2="1548" y2="992" stroke="{DIVIDER}" stroke-width="1" />',
-            f'<text x="52" y="1024" font-family="{FONT_MONO}" font-size="12">'
-            f'<tspan fill="#CBD5E1" font-weight="600">Longer bar = faster / better (1 / time).</tspan>'
-            f'<tspan dx="10" fill="{TEXT_MUTED}">macOS ARM64 (18c), Linux ARM64 (20c), Linux x86_64 (2c). Default min_cost=100 · 22/22 TPC-H · 256/256 warpjit.</tspan>'
+            f'<text x="52" y="1024" font-family="{FONT_MONO}" font-size="11.5">'
+            f'<tspan fill="#CBD5E1" font-weight="600">Longer bar = faster (1 / time).</tspan>'
+            f'<tspan dx="10" fill="{TEXT_MUTED}">Fair v0.5.0: Stock PG 18 (VACUUM FREEZE, core-matched workers, stock llvmjit), warpcc-jit on all 3 arches, fsync=on sync.</tspan>'
             f'</text>',
             f'<text x="1548" y="1024" text-anchor="end" fill="{TEXT_MUTED}" '
-            f'font-family="{FONT_MONO}" font-size="12">results/v0_4_*.json</text>',
+            f'font-family="{FONT_MONO}" font-size="12">results/v0_5_*.json</text>',
             "</svg>",
         ]
     )
@@ -404,8 +413,8 @@ def main() -> None:
     root = Path(__file__).resolve().parent.parent
     docs_dir = root / "docs"
     docs_dir.mkdir(parents=True, exist_ok=True)
-    svg_path = docs_dir / "pg_warp_v0_4_benchmarks.svg"
-    png_path = docs_dir / "pg_warp_v0_4_benchmarks.png"
+    svg_path = docs_dir / "pg_warp_v0_5_benchmarks.svg"
+    png_path = docs_dir / "pg_warp_v0_5_benchmarks.png"
 
     svg_path.write_text(build_svg(root), encoding="utf-8")
     subprocess.run(

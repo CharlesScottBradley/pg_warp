@@ -2,6 +2,30 @@
 
 All notable changes to `pg_warp` are documented in this file.
 
+## [0.5.0] - 2026-12-29
+
+### Security, Correctness, and Architecture Hardening
+- **`warpcc v0.3.1` Prerequisite (`include/warpcc_jit.h`, `src/warpjit/warpjit_provider.c`, `src/pg_warp/pg_warp_zygote.c`, `src/pg_warp/pg_warp_catalog.c`):**
+  - Fixed `WJIT_RELOC_X64_REL32` negative-addend bounds validation and `__int128` base-relative relocation arithmetic in `warpcc v0.3.1` (`cb28456`), unlocking native in-process `warpcc-jit` for Stage 2 WarpDB sessions on `x86_64` Linux (removing the temporary v0.4 `x86_64` AOT fallback) and adding `warpcc_jit_abi_version()` runtime ABI verification.
+- **Wave 1: Security, SQL Privileges, Shared Memory, MVCC, and Lifecycle (`pg_warp.control`, `sql/pg_warp--{0.2--0.3,0.4--0.5,0.5}.sql`, `src/pg_warp/{pg_warp_compat.h,pg_warp_internal.h,pg_warp_init.c,pg_warp_shmem.c,pg_warp_srf.c,pg_warp_catalog.c}`):**
+  - Hardened all `warp.*` SQL functions with explicit `SET search_path = pg_catalog, pg_temp`, `REVOKE ALL FROM PUBLIC` on mutating/admin functions, and owner/superuser privilege enforcement inside C (`pg_warp_check_rel_manage_priv()`, `pg_warp_begin_internal_spi()`).
+  - Replaced all string-interpolated catalog SQL with parameterized `SPI_execute_with_args()`, centralized JSON string escaping (`pg_warp_append_json_escaped()`), fixed `DROP EXTENSION pg_warp` and post-restart shmem rehydration, enforced `dboid`-keyed multi-database mirror isolation (`pg_warpdb/<dboid>/`), and fixed `XLogFlush` ordering before directory removal on commit.
+  - Replaced `pg_warp.threads` / `pg_warp.backend` / `pg_warp.warpdb_lib_path` unchecked GUC boundaries with validated bounds, rejected `STRICT` `NULL` traps cleanly, and cleaned up dead fields and unused compat helpers.
+- **Wave 2: `warpjit` and `pg_warp_zygote` Hardening (`include/zygote_ipc.h`, `src/warpjit/{warpjit_compat.h,warpjit_abi.h,warpjit_deform.c,warpjit_host.c,warpjit_ops.c,warpjit_expr.c,warpjit_provider.c}`, `src/pg_warp/pg_warp_zygote.c`):**
+  - Fixed PG 16 `EEOP_IOCOERCE_SAFE` (`>= 170000`) and `EEOP_HASHDATUM_*` (`>= 180000`) version guards, `EEOP_DOMAIN_TESTVAL` / `domain_in` NULL handling, `-(0.0)` IEEE-754 sign preservation, `NaN`/`-0.0` float equality and ordering, `tmpcontext` memory lifetime safety, and `SAVEPOINT` / cursor cleanup across `warpjit_reset_after_error`.
+  - Hardened `pg_warp_zygote` Unix socket IPC (`MSG_NOSIGNAL`/`SO_NOSIGPIPE`, bounded frame sizes, explicit `WJIT0002` magic/version/arch checks, per-backend request timeout, and clean socket lifecycle).
+- **Wave 3: Arrow Bridge, Logical Decoding, and Sync Engine (`src/pg_warp/{pg_warp_arrow.c,pg_warp_decode.c,pg_warp_sync.c}`):**
+  - Added per-mirror `PG_WARP_FLAG_ALL_ASCII` tracking during Arrow scans and incremental updates so byte-indexed string functions (`LENGTH`, `SUBSTR`, `POSITION`, `LEFT`, `RIGHT`) only accelerate when every string value in referenced mirrors is provably pure ASCII.
+  - Fixed `SPI Proc` use-after-free on `part_leaves` and `mirror_name` inside `pg_warp_full_sync_mirror()`, fixed `BPCHAR` / dropped-column / quoted-identifier PK delta handling in `replica` mode, fixed external TOAST detoasting and `REPLICA IDENTITY NOTHING` / dropped-slot escalation in `logical` mode, and switched logical PK coalescing to O(N) `HTAB`.
+  - Extracted `PG_WARP_SLOT_INVALIDATED_SQL` in `pg_warp_compat.h` so PG 16 (`COALESCE(conflicting, false)`) and PG 17+ (`invalidation_reason IS NOT NULL`) check slot invalidation without schema errors.
+- **Wave 4: Deparser Semantic Certification & Native Fallback Planner (`src/pg_warp/{pg_warp_deparse.c,pg_warp_planner.c}`):**
+  - Added an O(N_rtes) `query_references_mirrored_rel()` fast path before `copyObject()`/`standard_planner()`, consolidated planning into a single `standard_planner()` call, and embedded the native PostgreSQL `Plan` inside `cscan->custom_plans` for silent zero-error runtime fallback on stale cached plans, `SERIALIZABLE` isolation, or non-finite `$1..$N` parameters.
+  - Tied WarpDB scan results and Arrow buffers to a `MemoryContextCallback` on `estate->es_query_cxt` with lazy execution on first `ExecCustomScan` and proper `ReScanCustomScan` handling.
+  - Enforced centralized scalar type certification, ICU-header-free PG 16/17/18 collation validation (`pg_database`/`pg_collation` syscache), `PG_CATALOG_NAMESPACE` operator and default B-tree sortop verification, `ONLY`/`INHERITS`/`securityQuals`/`checkAsUser` RLS checks, `j2date`/`timestamp2tm` ISO-8601 date/timestamp literals, 3-valued `T_BooleanTest` `COALESCE` rewrites, `PG_TRY`-guarded immutable constant folding, and PG 18 `RTE_GROUP`-aware constant integer `GROUP BY`/`ORDER BY` decline.
+- **Wave 5: Build Hardening, Adversarial Test Suite, Expanded 8-Job CI, & Fair 3-Arch Benchmarks (`Makefile`, `.github/workflows/ci.yml`, `tests/test_v0_5_redteam_hardening.py`, `bench/{run_warpjit_bench,run_tpch_22_bench,run_incremental_bench,generate_benchmark_card}.py`, `results/v0_5_*.json`, `docs/pg_warp_v0_5_benchmarks.{svg,png}`, `docs/V0_5_VERDICT.md`):**
+  - Hardened `Makefile` (`-fstack-protector-strong`, `-Wl,-z,relro,-z,now`, distro-preserving `_FORTIFY_SOURCE`, `SANITIZE=1` ASan+UBSan mode, `DESTDIR` staging, `.d` header tracking) and pinned `.github/workflows/ci.yml` (`permissions: { contents: read }`, SHA-pinned actions, `warpcc v0.3.1` commit pin, `WarpDB v2.1.2` SHA256 verification, 8 jobs including `linux-x86_64-pg18-asan-ubsan` and `linux-arm64` PG 16/17/18).
+  - Added `tests/test_v0_5_redteam_hardening.py` (4 adversarial suites), removed superseded legacy benchmark scripts (`run_pg_warp_tpch_bench.py`, `run_v0_3_{tpch_22,incremental}_bench.py`), and locked clean fair 3-arch `results/v0_5_*.json` benchmarks with zero version mixing on `docs/pg_warp_v0_5_benchmarks.{svg,png}`.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added and Improved

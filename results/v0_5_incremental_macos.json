@@ -1,0 +1,339 @@
+{
+  "version": "0.5.0",
+  "benchmark": "incremental_vs_full_sync_1m",
+  "methodology": {
+    "symmetric_persistent_session": true,
+    "default_compact_wal_rows": 8192,
+    "oltp_trigger_overhead_measured": true,
+    "primary_durability": "fsync=on, synchronous_commit=on"
+  },
+  "platform": "macos_arm64",
+  "arch": "arm64",
+  "os": "Darwin",
+  "cpu_count": 18,
+  "table_rows": 1000000,
+  "durable": {
+    "replica_pk_mode": {
+      "full_resync_ms": 215.48,
+      "full_resync_runs_ms": [
+        232.02,
+        213.07,
+        215.48
+      ],
+      "insert_100": {
+        "median_ms": 2.31,
+        "runs_ms": [
+          10.22,
+          2.31,
+          1.91
+        ],
+        "speedup_vs_full": 93.28,
+        "oltp_dml_baseline_ms": 0.24,
+        "oltp_dml_mirrored_ms": 0.84,
+        "oltp_trigger_overhead_ms": 0.6
+      },
+      "update_100": {
+        "median_ms": 14.37,
+        "runs_ms": [
+          31.11,
+          12.98,
+          14.37
+        ],
+        "speedup_vs_full": 15.0,
+        "oltp_dml_baseline_ms": 0.41,
+        "oltp_dml_mirrored_ms": 0.92,
+        "oltp_trigger_overhead_ms": 0.51
+      },
+      "delete_100": {
+        "median_ms": 11.41,
+        "runs_ms": [
+          24.35,
+          11.41,
+          10.53
+        ],
+        "speedup_vs_full": 18.89,
+        "oltp_dml_baseline_ms": 0.14,
+        "oltp_dml_mirrored_ms": 0.66,
+        "oltp_trigger_overhead_ms": 0.52
+      },
+      "insert_1000": {
+        "median_ms": 5.6,
+        "runs_ms": [
+          5.6,
+          4.87,
+          5.65
+        ],
+        "speedup_vs_full": 38.48,
+        "oltp_dml_baseline_ms": 1.94,
+        "oltp_dml_mirrored_ms": 2.95,
+        "oltp_trigger_overhead_ms": 1.01
+      },
+      "update_1000": {
+        "median_ms": 18.04,
+        "runs_ms": [
+          31.73,
+          18.04,
+          16.82
+        ],
+        "speedup_vs_full": 11.94,
+        "oltp_dml_baseline_ms": 2.2,
+        "oltp_dml_mirrored_ms": 5.13,
+        "oltp_trigger_overhead_ms": 2.93
+      },
+      "delete_1000": {
+        "median_ms": 12.53,
+        "runs_ms": [
+          24.12,
+          12.53,
+          11.76
+        ],
+        "speedup_vs_full": 17.2,
+        "oltp_dml_baseline_ms": 0.34,
+        "oltp_dml_mirrored_ms": 2.0,
+        "oltp_trigger_overhead_ms": 1.66
+      }
+    },
+    "logical_wal_mode": {
+      "full_resync_ms": 250.21,
+      "full_resync_runs_ms": [
+        250.21,
+        278.23,
+        228.74
+      ],
+      "insert_100": {
+        "median_ms": 2.39,
+        "runs_ms": [
+          11.24,
+          2.39,
+          2.25
+        ],
+        "speedup_vs_full": 104.69,
+        "oltp_dml_baseline_ms": 0.37,
+        "oltp_dml_mirrored_ms": 0.42,
+        "oltp_trigger_overhead_ms": 0.05
+      },
+      "update_100": {
+        "median_ms": 19.67,
+        "runs_ms": [
+          72.21,
+          18.16,
+          19.67
+        ],
+        "speedup_vs_full": 12.72,
+        "oltp_dml_baseline_ms": 0.35,
+        "oltp_dml_mirrored_ms": 3.09,
+        "oltp_trigger_overhead_ms": 2.74
+      },
+      "delete_100": {
+        "median_ms": 11.59,
+        "runs_ms": [
+          21.7,
+          11.59,
+          9.98
+        ],
+        "speedup_vs_full": 21.59,
+        "oltp_dml_baseline_ms": 0.16,
+        "oltp_dml_mirrored_ms": 0.3,
+        "oltp_trigger_overhead_ms": 0.14
+      },
+      "insert_1000": {
+        "median_ms": 8.17,
+        "runs_ms": [
+          8.17,
+          7.55,
+          9.81
+        ],
+        "speedup_vs_full": 30.63,
+        "oltp_dml_baseline_ms": 1.8,
+        "oltp_dml_mirrored_ms": 1.33,
+        "oltp_trigger_overhead_ms": -0.47
+      },
+      "update_1000": {
+        "median_ms": 21.56,
+        "runs_ms": [
+          33.28,
+          19.58,
+          21.56
+        ],
+        "speedup_vs_full": 11.61,
+        "oltp_dml_baseline_ms": 8.39,
+        "oltp_dml_mirrored_ms": 2.41,
+        "oltp_trigger_overhead_ms": -5.98
+      },
+      "delete_1000": {
+        "median_ms": 15.22,
+        "runs_ms": [
+          28.64,
+          15.22,
+          14.4
+        ],
+        "speedup_vs_full": 16.44,
+        "oltp_dml_baseline_ms": 0.53,
+        "oltp_dml_mirrored_ms": 0.52,
+        "oltp_trigger_overhead_ms": -0.01
+      }
+    }
+  },
+  "async": {
+    "replica_pk_mode": {
+      "full_resync_ms": 242.73,
+      "full_resync_runs_ms": [
+        297.23,
+        219.73,
+        242.73
+      ],
+      "insert_100": {
+        "median_ms": 1.94,
+        "runs_ms": [
+          11.11,
+          1.94,
+          1.76
+        ],
+        "speedup_vs_full": 125.12,
+        "oltp_dml_baseline_ms": 0.27,
+        "oltp_dml_mirrored_ms": 0.64,
+        "oltp_trigger_overhead_ms": 0.37
+      },
+      "update_100": {
+        "median_ms": 12.65,
+        "runs_ms": [
+          46.95,
+          12.65,
+          12.61
+        ],
+        "speedup_vs_full": 19.19,
+        "oltp_dml_baseline_ms": 0.28,
+        "oltp_dml_mirrored_ms": 0.9,
+        "oltp_trigger_overhead_ms": 0.62
+      },
+      "delete_100": {
+        "median_ms": 11.54,
+        "runs_ms": [
+          20.93,
+          11.54,
+          10.76
+        ],
+        "speedup_vs_full": 21.03,
+        "oltp_dml_baseline_ms": 5.96,
+        "oltp_dml_mirrored_ms": 0.51,
+        "oltp_trigger_overhead_ms": -5.45
+      },
+      "insert_1000": {
+        "median_ms": 5.65,
+        "runs_ms": [
+          6.41,
+          5.04,
+          5.65
+        ],
+        "speedup_vs_full": 42.96,
+        "oltp_dml_baseline_ms": 8.84,
+        "oltp_dml_mirrored_ms": 2.53,
+        "oltp_trigger_overhead_ms": -6.31
+      },
+      "update_1000": {
+        "median_ms": 17.37,
+        "runs_ms": [
+          40.92,
+          17.08,
+          17.37
+        ],
+        "speedup_vs_full": 13.97,
+        "oltp_dml_baseline_ms": 2.22,
+        "oltp_dml_mirrored_ms": 4.61,
+        "oltp_trigger_overhead_ms": 2.39
+      },
+      "delete_1000": {
+        "median_ms": 11.82,
+        "runs_ms": [
+          24.27,
+          11.04,
+          11.82
+        ],
+        "speedup_vs_full": 20.54,
+        "oltp_dml_baseline_ms": 0.27,
+        "oltp_dml_mirrored_ms": 1.79,
+        "oltp_trigger_overhead_ms": 1.52
+      }
+    },
+    "logical_wal_mode": {
+      "full_resync_ms": 215.21,
+      "full_resync_runs_ms": [
+        215.21,
+        194.06,
+        222.75
+      ],
+      "insert_100": {
+        "median_ms": 2.74,
+        "runs_ms": [
+          11.61,
+          2.74,
+          2.6
+        ],
+        "speedup_vs_full": 78.54,
+        "oltp_dml_baseline_ms": 0.23,
+        "oltp_dml_mirrored_ms": 0.49,
+        "oltp_trigger_overhead_ms": 0.26
+      },
+      "update_100": {
+        "median_ms": 16.89,
+        "runs_ms": [
+          46.6,
+          13.62,
+          16.89
+        ],
+        "speedup_vs_full": 12.74,
+        "oltp_dml_baseline_ms": 0.25,
+        "oltp_dml_mirrored_ms": 0.57,
+        "oltp_trigger_overhead_ms": 0.32
+      },
+      "delete_100": {
+        "median_ms": 14.39,
+        "runs_ms": [
+          23.33,
+          10.63,
+          14.39
+        ],
+        "speedup_vs_full": 14.96,
+        "oltp_dml_baseline_ms": 0.17,
+        "oltp_dml_mirrored_ms": 0.29,
+        "oltp_trigger_overhead_ms": 0.12
+      },
+      "insert_1000": {
+        "median_ms": 8.49,
+        "runs_ms": [
+          8.83,
+          7.63,
+          8.49
+        ],
+        "speedup_vs_full": 25.35,
+        "oltp_dml_baseline_ms": 1.7,
+        "oltp_dml_mirrored_ms": 1.15,
+        "oltp_trigger_overhead_ms": -0.55
+      },
+      "update_1000": {
+        "median_ms": 20.08,
+        "runs_ms": [
+          30.35,
+          18.73,
+          20.08
+        ],
+        "speedup_vs_full": 10.72,
+        "oltp_dml_baseline_ms": 1.94,
+        "oltp_dml_mirrored_ms": 1.93,
+        "oltp_trigger_overhead_ms": -0.01
+      },
+      "delete_1000": {
+        "median_ms": 15.82,
+        "runs_ms": [
+          30.67,
+          15.82,
+          13.44
+        ],
+        "speedup_vs_full": 13.6,
+        "oltp_dml_baseline_ms": 0.36,
+        "oltp_dml_mirrored_ms": 0.4,
+        "oltp_trigger_overhead_ms": 0.04
+      }
+    }
+  }
+}
