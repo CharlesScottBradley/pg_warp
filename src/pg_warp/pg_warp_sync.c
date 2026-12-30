@@ -1776,11 +1776,13 @@ pg_warp_drain_logical_slot(Oid filter_relid, bool blocking_lock)
 
         uint64 ref_next_fxid = U64FromFullTransactionId(ReadNextFullTransactionId());
         uint64 new_fxid = ref_next_fxid;
+        uint64 decoded_fxid = 0;
         if (TransactionIdIsValid(collector.max_xid))
         {
             TransactionId next_after = collector.max_xid;
             TransactionIdAdvance(next_after);
             uint64 cand_fxid = pg_warp_xid_to_full_u64(next_after, ref_next_fxid);
+            decoded_fxid = cand_fxid;
             if (cand_fxid > new_fxid)
                 new_fxid = cand_fxid;
         }
@@ -1837,10 +1839,31 @@ pg_warp_drain_logical_slot(Oid filter_relid, bool blocking_lock)
                     SPI_finish();
                 }
 
+                /* Advance target_epoch ONLY to dirty_epoch if confirmed_lsn actually covers
+                 * cur_sh.last_dml_lsn; a commit arriving between WAL decode and lock acquire
+                 * has last_dml_lsn > confirmed_lsn and must keep the mirror dirty for the next tick. */
                 PgWarpMirrorInfo cur_sh;
-                int64            target_epoch = mi.dirty_epoch;
+                int64            target_epoch = mi.synced_epoch;
+                bool             caught_up = false;
                 if (pg_warp_shmem_lookup_mirror(MyDatabaseId, relid, &cur_sh))
-                    target_epoch = cur_sh.dirty_epoch;
+                {
+                    if (confirmed_lsn != InvalidXLogRecPtr &&
+                        cur_sh.last_dml_lsn <= confirmed_lsn)
+                    {
+                        target_epoch = cur_sh.dirty_epoch;
+                        caught_up = true;
+                    }
+                    else
+                    {
+                        target_epoch = cur_sh.synced_epoch;
+                    }
+                }
+                else if (confirmed_lsn != InvalidXLogRecPtr &&
+                         mi.last_dml_lsn <= confirmed_lsn)
+                {
+                    target_epoch = mi.dirty_epoch;
+                    caught_up = true;
+                }
 
                 Relation rel = try_relation_open(relid, AccessShareLock);
                 if (!rel)
@@ -2287,12 +2310,14 @@ pg_warp_drain_logical_slot(Oid filter_relid, bool blocking_lock)
                     upd.row_count = total_rows;
                     upd.schema_hash = live_hash;
                     upd.synced_lsn = max_lsn;
-                    upd.synced_fxid = new_fxid;
+                    upd.synced_fxid = caught_up ? new_fxid : decoded_fxid;
                     upd.synced_at_us = (int64) GetCurrentTimestamp();
                     upd.wal_rows = wal_rows;
                     upd.deleted_rows = del_rows;
                     upd.flags = PG_WARP_FLAG_LOGICAL | (batch_all_ascii ? PG_WARP_FLAG_ALL_ASCII : 0);
                     (void) pg_warp_shmem_upsert_mirror(MyDatabaseId, &upd, true, false);
+                    if (!caught_up)
+                        pg_warp_shmem_wake_sync_worker(MyDatabaseId);
 
                     pg_warp_invalidate_relcache_if_exists(relid);
                     total_rows_applied += rel_events;

@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Charles Scott Bradley
  * Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
  *
- * Internal declarations for the pg_warp PostgreSQL extension (v0.6.1):
+ * Internal declarations for the pg_warp PostgreSQL extension (v0.6.2):
  *   - optional shared pg_warp_zygote BackgroundWorker (libwarpcc)
  *   - shared-memory mirror freshness registry and sync-worker coordination
  *   - native PG 16/17/18 logical decoding plugin + PK-delta incremental sync
@@ -159,6 +159,7 @@ typedef struct WarpdbApi
     int32_t           (*set_allow_local_io_fn)(warpdb_session_t *, int32_t);
     int32_t           (*set_memory_limit_fn)(warpdb_session_t *, uint64_t);
     int32_t           (*set_temp_dir_fn)(warpdb_session_t *, const char *);
+    int32_t           (*set_warpcc_paths_fn)(warpdb_session_t *, const char *, const char *);
     const char       *(*default_backend_fn)(warpdb_session_t *);
     int32_t           (*register_table_fn)(warpdb_session_t *, const char *, const char *);
     int32_t           (*register_arrow_fn)(warpdb_session_t *, const char *, struct ArrowSchema *, struct ArrowArray *);

@@ -20,9 +20,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  WARPCC_TAG: v0.3.1
-  WARPCC_COMMIT: cb28456fddf8ead224bce1bb77dd13791e34258d
-  WARPDB_VERSION: v2.2.1
   DUCKDB_PIP_VERSION: "2.0.1"
 
 jobs:
@@ -36,45 +33,38 @@ jobs:
         include:
           - name: linux-x86_64-pg16
             os: ubuntu-24.04
+            os_arch: linux-x86_64
             pg_ver: "16"
-            warpdb_tar: warpdb-v2.2.1-linux-x86_64.tar.gz
-            warpdb_sha256: e8dd1f4f25b513d3f559c4be6e56977117e1c07fbb709714d6667e538a1100b9
             lib_ext: so
           - name: linux-x86_64-pg17
             os: ubuntu-24.04
+            os_arch: linux-x86_64
             pg_ver: "17"
-            warpdb_tar: warpdb-v2.2.1-linux-x86_64.tar.gz
-            warpdb_sha256: e8dd1f4f25b513d3f559c4be6e56977117e1c07fbb709714d6667e538a1100b9
             lib_ext: so
           - name: linux-x86_64-pg18
             os: ubuntu-24.04
+            os_arch: linux-x86_64
             pg_ver: "18"
-            warpdb_tar: warpdb-v2.2.1-linux-x86_64.tar.gz
-            warpdb_sha256: e8dd1f4f25b513d3f559c4be6e56977117e1c07fbb709714d6667e538a1100b9
             lib_ext: so
           - name: linux-arm64-pg16
             os: ubuntu-24.04-arm
+            os_arch: linux-aarch64
             pg_ver: "16"
-            warpdb_tar: warpdb-v2.2.1-linux-aarch64.tar.gz
-            warpdb_sha256: fa64f62615a2638777e15bcc6f38b05d0e0c9649da0a4c71690d1e8842f96e53
             lib_ext: so
           - name: linux-arm64-pg17
             os: ubuntu-24.04-arm
+            os_arch: linux-aarch64
             pg_ver: "17"
-            warpdb_tar: warpdb-v2.2.1-linux-aarch64.tar.gz
-            warpdb_sha256: fa64f62615a2638777e15bcc6f38b05d0e0c9649da0a4c71690d1e8842f96e53
             lib_ext: so
           - name: linux-arm64-pg18
             os: ubuntu-24.04-arm
+            os_arch: linux-aarch64
             pg_ver: "18"
-            warpdb_tar: warpdb-v2.2.1-linux-aarch64.tar.gz
-            warpdb_sha256: fa64f62615a2638777e15bcc6f38b05d0e0c9649da0a4c71690d1e8842f96e53
             lib_ext: so
           - name: macos-arm64-pg18
             os: macos-15
+            os_arch: darwin-arm64
             pg_ver: "18"
-            warpdb_tar: warpdb-v2.2.1-darwin-arm64.tar.gz
-            warpdb_sha256: 5a41a1f60a5dcf80de1408aaac4f03b9090cfab00a3c31938d1ac5a71b1a1c5f
             lib_ext: dylib
 
     steps:
@@ -103,33 +93,15 @@ jobs:
           PG_PREFIX="$(brew --prefix postgresql@18)"
           echo "PG_BIN_DIR=${PG_PREFIX}/bin" >> "$GITHUB_ENV"
 
-      - name: Build pinned warpcc v0.3.1 & verify WarpDB v2.2.1 runtime SHA256
+      - name: Fetch and SHA-256-verify pinned warpcc & WarpDB runtimes (deps.env)
         shell: bash
         run: |
           set -euo pipefail
+          ./scripts/fetch_runtimes.sh --arch "${{ matrix.os_arch }}" --out-dir /tmp/runtimes
           mkdir -p "$HOME/.ftlc/bin" "$HOME/.ftlc/lib"
-
-          git clone --depth 1 --branch "${WARPCC_TAG}" https://github.com/CharlesScottBradley/warpcc.git /tmp/warpcc
-          ACTUAL_SHA="$(git -C /tmp/warpcc rev-parse HEAD)"
-          if [ "${ACTUAL_SHA}" != "${WARPCC_COMMIT}" ]; then
-            echo "ERROR: warpcc commit mismatch: ${ACTUAL_SHA} != ${WARPCC_COMMIT}" >&2
-            exit 1
-          fi
-          NPROC="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
-          make -C /tmp/warpcc -j"${NPROC}" host libjit
-          cp /tmp/warpcc/build/warpcc "$HOME/.ftlc/bin/warpcc"
-          cp /tmp/warpcc/build/ftlc-bootstrap "$HOME/.ftlc/bin/ftlc"
-          cp "/tmp/warpcc/build/libwarpcc.${{ matrix.lib_ext }}" "$HOME/.ftlc/lib/"
-
-          curl -fsSL "https://github.com/CharlesScottBradley/warpdb/releases/download/${WARPDB_VERSION}/${{ matrix.warpdb_tar }}" -o /tmp/warpdb.tar.gz
-          if command -v sha256sum >/dev/null 2>&1; then
-            echo "${{ matrix.warpdb_sha256 }}  /tmp/warpdb.tar.gz" | sha256sum -c -
-          else
-            echo "${{ matrix.warpdb_sha256 }}  /tmp/warpdb.tar.gz" | shasum -a 256 -c -
-          fi
-          mkdir -p /tmp/warpdb_unpack
-          tar -xzf /tmp/warpdb.tar.gz -C /tmp/warpdb_unpack
-          cp /tmp/warpdb_unpack/warpdb-*/lib/"libwarpdb.${{ matrix.lib_ext }}" "$HOME/.ftlc/lib/"
+          install -m 755 /tmp/runtimes/warpcc/bin/warpcc "$HOME/.ftlc/bin/warpcc"
+          install -m 755 "/tmp/runtimes/warpcc/lib/libwarpcc.${{ matrix.lib_ext }}" "$HOME/.ftlc/lib/"
+          install -m 755 "/tmp/runtimes/warpdb/lib/libwarpdb.${{ matrix.lib_ext }}" "$HOME/.ftlc/lib/"
 
           echo "$HOME/.ftlc/bin" >> "$GITHUB_PATH"
           echo "WARPCC_BIN=$HOME/.ftlc/bin/warpcc" >> "$GITHUB_ENV"
@@ -157,10 +129,9 @@ jobs:
           test -f "${STAGE}${PKGLIB}/warpjit.${{ matrix.lib_ext }}"
           test -f "${STAGE}${PKGLIB}/pg_warp.${{ matrix.lib_ext }}"
           test -f "${STAGE}${SHAREDIR}/extension/pg_warp.control"
-          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.6.sql"
-          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.5--0.6.sql"
           test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.6.1.sql"
-          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.6--0.6.1.sql"
+          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.6.2.sql"
+          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.6.1--0.6.2.sql"
           make PG_CONFIG="${PG_BIN_DIR}/pg_config" DESTDIR="${STAGE}" uninstall
           test ! -f "${STAGE}${PKGLIB}/pg_warp.${{ matrix.lib_ext }}"
 
@@ -197,7 +168,7 @@ jobs:
       - name: Checkout pg_warp
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
-      - name: Install PostgreSQL 18 & pinned runtimes
+      - name: Install PostgreSQL 18 & SHA-256-verified runtimes (deps.env)
         shell: bash
         run: |
           set -euo pipefail
@@ -208,19 +179,11 @@ jobs:
           sudo systemctl stop postgresql || true
           echo "PG_BIN_DIR=/usr/lib/postgresql/18/bin" >> "$GITHUB_ENV"
 
+          ./scripts/fetch_runtimes.sh --arch linux-x86_64 --out-dir /tmp/runtimes
           mkdir -p "$HOME/.ftlc/bin" "$HOME/.ftlc/lib"
-          git clone --depth 1 --branch "${WARPCC_TAG}" https://github.com/CharlesScottBradley/warpcc.git /tmp/warpcc
-          test "$(git -C /tmp/warpcc rev-parse HEAD)" = "${WARPCC_COMMIT}"
-          make -C /tmp/warpcc -j"$(nproc)" host libjit
-          cp /tmp/warpcc/build/warpcc "$HOME/.ftlc/bin/warpcc"
-          cp /tmp/warpcc/build/ftlc-bootstrap "$HOME/.ftlc/bin/ftlc"
-          cp /tmp/warpcc/build/libwarpcc.so "$HOME/.ftlc/lib/"
-
-          curl -fsSL "https://github.com/CharlesScottBradley/warpdb/releases/download/${WARPDB_VERSION}/warpdb-v2.2.1-linux-x86_64.tar.gz" -o /tmp/warpdb.tar.gz
-          echo "e8dd1f4f25b513d3f559c4be6e56977117e1c07fbb709714d6667e538a1100b9  /tmp/warpdb.tar.gz" | sha256sum -c -
-          mkdir -p /tmp/warpdb_unpack
-          tar -xzf /tmp/warpdb.tar.gz -C /tmp/warpdb_unpack
-          cp /tmp/warpdb_unpack/warpdb-*/lib/libwarpdb.so "$HOME/.ftlc/lib/"
+          install -m 755 /tmp/runtimes/warpcc/bin/warpcc "$HOME/.ftlc/bin/warpcc"
+          install -m 755 /tmp/runtimes/warpcc/lib/libwarpcc.so "$HOME/.ftlc/lib/"
+          install -m 755 /tmp/runtimes/warpdb/lib/libwarpdb.so "$HOME/.ftlc/lib/"
 
           echo "$HOME/.ftlc/bin" >> "$GITHUB_PATH"
           echo "WARPCC_BIN=$HOME/.ftlc/bin/warpcc" >> "$GITHUB_ENV"
@@ -252,7 +215,7 @@ jobs:
       - name: Checkout pg_warp
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
-      - name: Install PostgreSQL 18 (PGDG) & pinned runtimes
+      - name: Install PostgreSQL 18 (PGDG) & SHA-256-verified runtimes (deps.env)
         shell: bash
         run: |
           set -euo pipefail
@@ -264,19 +227,11 @@ jobs:
           echo "PG_BIN_DIR=/usr/lib/postgresql/18/bin" >> "$GITHUB_ENV"
           ls -la "$(/usr/lib/postgresql/18/bin/pg_config --pkglibdir)/llvmjit.so" || true
 
+          ./scripts/fetch_runtimes.sh --arch linux-x86_64 --out-dir /tmp/runtimes
           mkdir -p "$HOME/.ftlc/bin" "$HOME/.ftlc/lib"
-          git clone --depth 1 --branch "${WARPCC_TAG}" https://github.com/CharlesScottBradley/warpcc.git /tmp/warpcc
-          test "$(git -C /tmp/warpcc rev-parse HEAD)" = "${WARPCC_COMMIT}"
-          make -C /tmp/warpcc -j"$(nproc)" host libjit
-          cp /tmp/warpcc/build/warpcc "$HOME/.ftlc/bin/warpcc"
-          cp /tmp/warpcc/build/ftlc-bootstrap "$HOME/.ftlc/bin/ftlc"
-          cp /tmp/warpcc/build/libwarpcc.so "$HOME/.ftlc/lib/"
-
-          curl -fsSL "https://github.com/CharlesScottBradley/warpdb/releases/download/${WARPDB_VERSION}/warpdb-v2.2.1-linux-x86_64.tar.gz" -o /tmp/warpdb.tar.gz
-          echo "e8dd1f4f25b513d3f559c4be6e56977117e1c07fbb709714d6667e538a1100b9  /tmp/warpdb.tar.gz" | sha256sum -c -
-          mkdir -p /tmp/warpdb_unpack
-          tar -xzf /tmp/warpdb.tar.gz -C /tmp/warpdb_unpack
-          cp /tmp/warpdb_unpack/warpdb-*/lib/libwarpdb.so "$HOME/.ftlc/lib/"
+          install -m 755 /tmp/runtimes/warpcc/bin/warpcc "$HOME/.ftlc/bin/warpcc"
+          install -m 755 /tmp/runtimes/warpcc/lib/libwarpcc.so "$HOME/.ftlc/lib/"
+          install -m 755 /tmp/runtimes/warpdb/lib/libwarpdb.so "$HOME/.ftlc/lib/"
 
           echo "$HOME/.ftlc/bin" >> "$GITHUB_PATH"
           echo "WARPCC_BIN=$HOME/.ftlc/bin/warpcc" >> "$GITHUB_ENV"
@@ -293,21 +248,21 @@ jobs:
           set -euo pipefail
           make -j"$(nproc)" PG_CONFIG="${PG_BIN_DIR}/pg_config" all
 
-      - name: Run fair native x86_64 Linux PG 18 v0.6.0 benchmarks
+      - name: Run fair native x86_64 Linux PG 18 benchmarks
         shell: bash
         run: |
           set -euo pipefail
           PY=/tmp/pgwarp_venv/bin/python
           mkdir -p bench-out /tmp/tpch_sf1
           "$PY" bench/export_tpch_sf1_data.py --out-dir /tmp/tpch_sf1
-          "$PY" bench/run_warpjit_bench.py --out bench-out/v0_6_warpjit_linux_x64.json --version 0.6.0
-          "$PY" bench/run_tpch_22_bench.py --data-dir /tmp/tpch_sf1 --out-json bench-out/v0_6_tpch_linux_x64.json --label linux_x86_64 --version 0.6.0
-          "$PY" bench/run_incremental_bench.py --out-json bench-out/v0_6_incremental_linux_x64.json --label linux_x86_64 --version 0.6.0
+          "$PY" bench/run_warpjit_bench.py --out bench-out/v0_6_warpjit_linux_x64.json --version 0.6.2
+          "$PY" bench/run_tpch_22_bench.py --data-dir /tmp/tpch_sf1 --out-json bench-out/v0_6_tpch_linux_x64.json --label linux_x86_64 --version 0.6.2
+          "$PY" bench/run_incremental_bench.py --out-json bench-out/v0_6_incremental_linux_x64.json --label linux_x86_64 --version 0.6.2
           ls -lh bench-out/
 
-      - name: Upload native x86_64 v0.6.0 benchmark artifacts
+      - name: Upload native x86_64 benchmark artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: v0_6_bench_linux_x64
+          name: v0_6_2_bench_linux_x64
           path: bench-out/v0_6_*_linux_x64.json
           retention-days: 14

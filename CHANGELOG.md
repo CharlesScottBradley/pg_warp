@@ -2,6 +2,22 @@
 
 All notable changes to `pg_warp` are documented in this file.
 
+## [0.6.2] - 2026-12-30
+
+### FTLC 0.5.6 Suite Alignment, Thread-Safe `warpcc` Path Configuration, & Unified SHA-256 Runtime Manifest
+- **Runtime Alignment & Zero-`setenv()` Session Configuration (`include/{warpcc_jit,warpdb_c}.h`, `src/pg_warp/{pg_warp_internal.h,pg_warp_catalog.c,pg_warp_init.c}`, `src/warpjit/warpjit_provider.c`, `src/pg_warp/pg_warp_zygote.c`):**
+  - Synced `include/warpcc_jit.h` to `warpcc v0.3.3` (FTLC `0.5.6` base, MIT License) and `include/warpdb_c.h` to `WarpDB v2.2.2` (`MITNC-1.0`).
+  - Deleted the thread-unsafe `setenv("WARPCC_BIN", ...)` / `setenv("WARPCC_JIT_LIB", ...)` workaround in `pg_warp_catalog.c`; `pg_warp_get_session()` now resolves the additive `warpdb_set_warpcc_paths()` C ABI v2 symbol via optional `dlsym` and configures per-session `warpcc` and `libwarpcc` paths without mutating process environment variables.
+  - Replaced the duplicated hand-rolled `dladdr()` path search in `pg_warp_get_warpdb_api()` with the shared `pg_warp_sibling_path()` (`realpath()` + raw fallback) helper from `include/warpcc_resolve.h`.
+  - Tightened `warpjit_provider.c` and `pg_warp_zygote.c` to require `warpcc_jit_abi_version() == WARPCC_JIT_ABI_VERSION` (failing closed if an older pre-v0.3.1 `libwarpcc` lacks the ABI version symbol).
+  - Fixed a logical-sync epoch race in `pg_warp_drain_logical_slot()` (`src/pg_warp/pg_warp_sync.c`) where a DML commit landing between WAL decode completion (`confirmed_lsn`) and mirror epoch update could advance `synced_epoch` past `last_dml_lsn`; `synced_epoch` and `synced_fxid` now advance only when `cur_sh.last_dml_lsn <= confirmed_lsn`, waking `pg_warp_sync` immediately when newer commits are pending.
+- **Single-Source-of-Truth `deps.env` & Docker / CI / Release Hardening (`deps.env`, `scripts/fetch_runtimes.sh`, `docker/Dockerfile`, `.github/workflows/{ci,release}.yml`, `README.md`):**
+  - Eliminated 16 duplicated version and SHA-256 pins across `ci.yml`, `release.yml`, and `docker/Dockerfile` by introducing `deps.env` and `scripts/fetch_runtimes.sh` to fetch and SHA-256-verify prebuilt `warpcc v0.3.3` and `WarpDB v2.2.2` archives across `darwin-arm64`, `linux-aarch64`, and `linux-x86_64` (removing redundant source rebuilds of `warpcc` and dead `ftlc-bootstrap` copies in `ci.yml`).
+  - Pinned `ARG PG_TAG_SUFFIX=-trixie` in `docker/Dockerfile`, installed `libstdc++6` explicitly in the runtime stage, and added build-time `warpcc --version` and `ldd` hygiene checks.
+  - Updated `README.md` Linux binary compatibility documentation accurately to Ubuntu 24.04 and Debian 13 Trixie (`glibc >= 2.38`, `GLIBCXX_3.4.31+`).
+- **Extension Upgrade Chain (`pg_warp.control`, `sql/pg_warp--{0.6.2,0.6.1--0.6.2}.sql`):**
+  - Added clean `0.6.1 -> 0.6.2` upgrade script and verified the full `0.1 -> 0.2 -> 0.3 -> 0.4 -> 0.5 -> 0.6 -> 0.6.1 -> 0.6.2` upgrade chain across PostgreSQL 16, 17, and 18.
+
 ## [0.6.1] - 2026-12-30
 
 ### Security, Correctness, and Packaging Hardening

@@ -2,9 +2,10 @@
 # Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
 #
 # Multi-arch (linux/amd64, linux/arm64) PostgreSQL 16/17/18 container with
-# warpjit + pg_warp + warpcc v0.3.1 + WarpDB v2.2.1 preinstalled.
+# warpjit + pg_warp + warpcc (FTLC 0.5.6 base) + WarpDB preinstalled from
+# SHA-256-verified release archives pinned in deps.env.
 #
-# Build (official Debian 13 Trixie postgres:{16,17,18} images; prebuilt libwarpdb requires glibc >= 2.38):
+# Build (official Debian 13 Trixie postgres:{16,17,18}-trixie images; glibc >= 2.38, GLIBCXX_3.4.31+):
 #   docker build -f docker/Dockerfile -t pg_warp:18 .
 #   docker build -f docker/Dockerfile --build-arg PG_MAJOR=16 -t pg_warp:16 .
 # Run 30-second side-by-side demo:
@@ -13,56 +14,41 @@
 #   docker run --rm -p 5432:5432 --shm-size=2g -e POSTGRES_PASSWORD=postgres pg_warp:18
 
 ARG PG_MAJOR=18
-ARG PG_TAG_SUFFIX=
+ARG PG_TAG_SUFFIX=-trixie
 FROM postgres:${PG_MAJOR}${PG_TAG_SUFFIX} AS builder
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 ARG PG_MAJOR=18
-ARG DIST_VERSION=v0.6.1
-ARG WARPCC_TAG=v0.3.1
-ARG WARPCC_COMMIT=cb28456fddf8ead224bce1bb77dd13791e34258d
-ARG WARPDB_VERSION=v2.2.1
+ARG DIST_VERSION=v0.6.2
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      build-essential ca-certificates curl git \
+      build-essential ca-certificates curl \
       "postgresql-server-dev-${PG_MAJOR}" \
     && rm -rf /var/lib/apt/lists/*
-
-# Build pinned warpcc v0.3.1 (MIT)
-RUN set -euo pipefail \
-    && git clone --depth 1 --branch "${WARPCC_TAG}" https://github.com/CharlesScottBradley/warpcc.git /tmp/warpcc \
-    && test "$(git -C /tmp/warpcc rev-parse HEAD)" = "${WARPCC_COMMIT}" \
-    && make -C /tmp/warpcc -j"$(nproc)" host libjit
-
-# Download and SHA256-verify WarpDB v2.2.1 runtime (MITNC-1.0)
-RUN set -euo pipefail \
-    && ARCH="$(dpkg --print-architecture)" \
-    && case "${ARCH}" in \
-         amd64) TAR="warpdb-${WARPDB_VERSION}-linux-x86_64.tar.gz"; SHA="e8dd1f4f25b513d3f559c4be6e56977117e1c07fbb709714d6667e538a1100b9" ;; \
-         arm64) TAR="warpdb-${WARPDB_VERSION}-linux-aarch64.tar.gz"; SHA="fa64f62615a2638777e15bcc6f38b05d0e0c9649da0a4c71690d1e8842f96e53" ;; \
-         *) echo "Unsupported arch: ${ARCH}" >&2; exit 1 ;; \
-       esac \
-    && curl -fsSL "https://github.com/CharlesScottBradley/warpdb/releases/download/${WARPDB_VERSION}/${TAR}" -o /tmp/warpdb.tar.gz \
-    && echo "${SHA}  /tmp/warpdb.tar.gz" | sha256sum -c - \
-    && mkdir -p /tmp/warpdb_unpack \
-    && tar -xzf /tmp/warpdb.tar.gz -C /tmp/warpdb_unpack
 
 WORKDIR /src
 COPY . /src
 
+# Download and SHA-256-verify pinned warpcc (MIT) and WarpDB (MITNC-1.0) archives from deps.env
 RUN set -euo pipefail \
-    && WARPDB_DIR="$(find /tmp/warpdb_unpack -maxdepth 1 -mindepth 1 -type d | head -n 1)" \
+    && ARCH="$(dpkg --print-architecture)" \
+    && case "${ARCH}" in \
+         amd64) OS_ARCH="linux-x86_64" ;; \
+         arm64) OS_ARCH="linux-aarch64" ;; \
+         *) echo "Unsupported arch: ${ARCH}" >&2; exit 1 ;; \
+       esac \
+    && /src/scripts/fetch_runtimes.sh --arch "${OS_ARCH}" --out-dir /tmp/runtimes --env-file /src/deps.env \
     && make PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config" clean \
     && make -j"$(nproc)" PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config" all \
     && make PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config" \
          DIST_VERSION="${DIST_VERSION}" \
          DIST_DIR="/tmp/dist" \
-         WARPCC_BIN="/tmp/warpcc/build/warpcc" \
-         WARPCC_JIT_LIB="/tmp/warpcc/build/libwarpcc.so" \
-         WARPCC_LICENSE="/tmp/warpcc/LICENSE" \
-         WARPDB_LIB_PATH="${WARPDB_DIR}/lib/libwarpdb.so" \
-         WARPDB_LICENSE="${WARPDB_DIR}/LICENSE" \
+         WARPCC_BIN="/tmp/runtimes/warpcc/bin/warpcc" \
+         WARPCC_JIT_LIB="/tmp/runtimes/warpcc/lib/libwarpcc.so" \
+         WARPCC_LICENSE="/tmp/runtimes/warpcc/LICENSE" \
+         WARPDB_LIB_PATH="/tmp/runtimes/warpdb/lib/libwarpdb.so" \
+         WARPDB_LICENSE="/tmp/runtimes/warpdb/LICENSE" \
          dist \
     && mkdir -p /tmp/bundle \
     && tar -xzf /tmp/dist/*.tar.gz -C /tmp/bundle --strip-components=1
@@ -72,13 +58,19 @@ FROM postgres:${PG_MAJOR}${PG_TAG_SUFFIX}
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 ARG PG_MAJOR=18
-RUN apt-get update && apt-get install -y --no-install-recommends python3 \
+RUN apt-get update && apt-get install -y --no-install-recommends python3 libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /tmp/bundle /opt/pg_warp
 COPY scripts/demo.py /opt/pg_warp/demo.py
 
 RUN /opt/pg_warp/install.sh --pg-config "/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config" \
+    && PKGLIB="$("/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config" --pkglibdir)" \
+    && BINDIR="$("/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config" --bindir)" \
+    && "${BINDIR}/warpcc" --version \
+    && ldd "${PKGLIB}/libwarpcc.so" "${PKGLIB}/libwarpdb.so" \
+    && ! ldd "${PKGLIB}/libwarpcc.so" "${PKGLIB}/libwarpdb.so" | grep -q "not found" \
+    && ! ldd "${PKGLIB}/warpjit.so" "${PKGLIB}/pg_warp.so" | grep -E "libwarpcc|libwarpdb" \
     && mkdir -p /docker-entrypoint-initdb.d \
     && printf '%s\n' \
          '#!/usr/bin/env bash' \

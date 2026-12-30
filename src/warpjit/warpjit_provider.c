@@ -339,10 +339,10 @@ warpjit_try_dlopen_path(const char *path)
         return false;
     }
 
-    if (abi_ver && abi_ver() != WARPCC_JIT_ABI_VERSION)
+    if (!abi_ver || abi_ver() != WARPCC_JIT_ABI_VERSION)
     {
-        elog(WARNING, "warpjit: libwarpcc ABI version mismatch (%u != %u) at %s",
-             (unsigned) abi_ver(), (unsigned) WARPCC_JIT_ABI_VERSION, path);
+        elog(WARNING, "warpjit: libwarpcc missing or incompatible ABI version (%u != %u) at %s",
+             abi_ver ? (unsigned) abi_ver() : 0u, (unsigned) WARPCC_JIT_ABI_VERSION, path);
         dlclose(h);
         return false;
     }

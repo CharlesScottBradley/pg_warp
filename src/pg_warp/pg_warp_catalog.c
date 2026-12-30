@@ -856,6 +856,8 @@ try_dlopen_warpdb(const char *path)
         dlsym(h, "warpdb_set_memory_limit");
     tmp.set_temp_dir_fn = (int32_t (*)(warpdb_session_t *, const char *))
         dlsym(h, "warpdb_set_temp_dir");
+    tmp.set_warpcc_paths_fn = (int32_t (*)(warpdb_session_t *, const char *, const char *))
+        dlsym(h, "warpdb_set_warpcc_paths");
     tmp.default_backend_fn = (const char *(*)(warpdb_session_t *))
         dlsym(h, "warpdb_default_backend");
     tmp.register_table_fn = (int32_t (*)(warpdb_session_t *, const char *, const char *))
@@ -924,25 +926,15 @@ pg_warp_get_warpdb_api(void)
     if (env_lib && env_lib[0] && try_dlopen_warpdb(env_lib))
         return &g_wdb_api;
 
-    /* Search relative to pg_warp shared library directory */
-    Dl_info dli;
-    if (dladdr((void *) (uintptr_t) pg_warp_get_warpdb_api, &dli) != 0 && dli.dli_fname)
+    /* Search relative to pg_warp shared library directory (realpath + raw fallback) */
     {
-        char        dir[MAXPGPATH];
-        const char *slash = strrchr(dli.dli_fname, '/');
-        if (slash)
-        {
-            size_t dlen = (size_t) (slash - dli.dli_fname);
-            if (dlen < sizeof(dir) - 64)
-            {
-                char cand[MAXPGPATH];
-                memcpy(dir, dli.dli_fname, dlen);
-                dir[dlen] = '\0';
-                int n = snprintf(cand, sizeof(cand), "%s/%s", dir, libname);
-                if (n > 0 && (size_t) n < sizeof(cand) && try_dlopen_warpdb(cand))
-                    return &g_wdb_api;
-            }
-        }
+        char sib_buf[MAXPGPATH];
+        if (pg_warp_sibling_path((const void *) (uintptr_t) pg_warp_get_warpdb_api,
+                                 libname,
+                                 sib_buf,
+                                 sizeof(sib_buf)) &&
+            try_dlopen_warpdb(sib_buf))
+            return &g_wdb_api;
     }
 
     const char *home = getenv("HOME");
@@ -1176,41 +1168,6 @@ pg_warp_get_session(bool require_available)
         return NULL;
     }
 
-    /* If WARPCC_BIN / WARPCC_JIT_LIB are unset and no watcher thread is active yet,
-     * propagate our sibling-resolved warpcc binary and libwarpcc library so libwarpdb
-     * uses in-process warpcc-jit out of the box even under --no-symlinks. */
-    if (!g_cancel_thread_started)
-    {
-        if (!getenv("WARPCC_BIN") && !getenv("WARPCC"))
-        {
-            char        wcc_buf[MAXPGPATH];
-            const char *wcc = pg_warp_resolve_warpcc_bin(
-                (const void *) (uintptr_t) pg_warp_get_session, my_exec_path, wcc_buf, sizeof(wcc_buf));
-            if (wcc && wcc[0])
-                (void) setenv("WARPCC_BIN", wcc, 0);
-        }
-        if (getenv("WARPCC_JIT_LIB") == NULL)
-        {
-#ifdef __APPLE__
-            const char *wcc_libname = "libwarpcc.dylib";
-#else
-            const char *wcc_libname = "libwarpcc.so";
-#endif
-            char lib_buf[MAXPGPATH];
-            if (pg_warp_guc_warpcc_lib_path && pg_warp_guc_warpcc_lib_path[0] &&
-                access(pg_warp_guc_warpcc_lib_path, R_OK) == 0)
-            {
-                (void) setenv("WARPCC_JIT_LIB", pg_warp_guc_warpcc_lib_path, 0);
-            }
-            else if (pg_warp_sibling_path((const void *) (uintptr_t) pg_warp_get_session,
-                                          wcc_libname, lib_buf, sizeof(lib_buf)) &&
-                     access(lib_buf, R_OK) == 0)
-            {
-                (void) setenv("WARPCC_JIT_LIB", lib_buf, 0);
-            }
-        }
-    }
-
     g_wdb_sess = api->open_fn(db_dir, want_backend, cache_dir, pg_warp_guc_threads, 0);
     if (!g_wdb_sess)
     {
@@ -1220,6 +1177,50 @@ pg_warp_get_session(bool require_available)
                      errmsg("pg_warp: warpdb_open failed: %s",
                             api->last_error_fn ? api->last_error_fn() : "unknown")));
         return NULL;
+    }
+
+    /* Configure per-session warpcc and libwarpcc paths via WarpDB C ABI v2
+     * (thread-safe, zero process-wide setenv(), works under --no-symlinks). */
+    if (api->set_warpcc_paths_fn)
+    {
+        char        wcc_buf[MAXPGPATH];
+        const char *wcc = pg_warp_resolve_warpcc_bin(
+            (const void *) (uintptr_t) pg_warp_get_session, my_exec_path, wcc_buf, sizeof(wcc_buf));
+
+#ifdef __APPLE__
+        const char *wcc_libname = "libwarpcc.dylib";
+#else
+        const char *wcc_libname = "libwarpcc.so";
+#endif
+        char        lib_buf[MAXPGPATH];
+        const char *wcc_lib = NULL;
+        const char *env_lib = getenv("WARPCC_JIT_LIB");
+        if (pg_warp_guc_warpcc_lib_path && pg_warp_guc_warpcc_lib_path[0] &&
+            access(pg_warp_guc_warpcc_lib_path, R_OK) == 0)
+        {
+            wcc_lib = pg_warp_guc_warpcc_lib_path;
+        }
+        else if (env_lib && env_lib[0] && access(env_lib, R_OK) == 0)
+        {
+            wcc_lib = env_lib;
+        }
+        else if (pg_warp_sibling_path((const void *) (uintptr_t) pg_warp_get_session,
+                                      wcc_libname, lib_buf, sizeof(lib_buf)) &&
+                 access(lib_buf, R_OK) == 0)
+        {
+            wcc_lib = lib_buf;
+        }
+
+        if ((wcc && wcc[0]) || (wcc_lib && wcc_lib[0]))
+        {
+            if (api->set_warpcc_paths_fn(g_wdb_sess,
+                                         (wcc && wcc[0]) ? wcc : NULL,
+                                         (wcc_lib && wcc_lib[0]) ? wcc_lib : NULL) != 0)
+            {
+                elog(DEBUG1, "pg_warp: warpdb_set_warpcc_paths skipped: %s",
+                     api->last_error_fn ? api->last_error_fn() : "unknown");
+            }
+        }
     }
 
     g_wdb_sess_pid = me;
