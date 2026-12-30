@@ -156,7 +156,8 @@ bool warpjit_op_emit_func(
     const char *res_val,
     const char *res_null,
     int         stepno,
-    bool        allow_fallback_fcinfo);
+    bool        allow_fallback_fcinfo,
+    const char *stack_buf_expr);
 bool warpjit_op_can_inline_agg_trans(Oid transfn_oid, bool is_strict_byval, bool is_non_strict_byval);
 bool warpjit_op_emit_agg_trans(
     WarpJitBuf *b,

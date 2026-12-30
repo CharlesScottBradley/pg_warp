@@ -2,7 +2,7 @@
   "name": "pg_warp",
   "abstract": "FTLC-powered drop-in JIT provider (warpjit) and columnar HTAP accelerator for PostgreSQL 16-18",
   "description": "pg_warp pairs warpjit (a standalone drop-in PostgreSQL jit_provider powered by libwarpcc) with a PostgreSQL 16/17/18 extension providing incremental columnar mirrors, Apache Arrow streaming into WarpDB, and cost-based CustomScan acceleration. Source-available under MITNC-1.0 (SPDX LicenseRef-MITNC-1.0).",
-  "version": "0.6.1",
+  "version": "0.7.1",
   "maintainer": [
     "Charles Scott Bradley <194036460+CharlesScottBradley@users.noreply.github.com>"
   ],
@@ -12,9 +12,9 @@
   "provides": {
     "pg_warp": {
       "abstract": "Columnar mirror, logical WAL sync, Arrow bridge, and CustomScan (WarpDB) extension",
-      "file": "sql/pg_warp--0.6.1.sql",
+      "file": "sql/pg_warp--0.7.1.sql",
       "docfile": "README.md",
-      "version": "0.6.1"
+      "version": "0.7.1"
     }
   },
   "prereqs": {

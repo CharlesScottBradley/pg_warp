@@ -1,0 +1,45 @@
+{
+  "benchmark": "pg_warp_v0_7_1_same_cluster_ab",
+  "version": "0.7.1",
+  "baseline_version": "0.7.0",
+  "platform": "darwin_arm64",
+  "postgresql": "18.6",
+  "scale_rows": 5000000,
+  "shared_buffers": "2GB",
+  "max_parallel_workers_per_gather": 0,
+  "jit_mode": "forced_warm_l1",
+  "warmup_runs": 2,
+  "measured_trials": 5,
+  "results": {
+    "jit_off": {
+      "arith_filter_agg": {"exec_ms": 356.706, "jit_total_ms": 0.0, "run_only_ms": 356.706, "jit_functions": 0},
+      "wide_deform_agg": {"exec_ms": 290.64, "jit_total_ms": 0.0, "run_only_ms": 290.64, "jit_functions": 0},
+      "hash_group_agg": {"exec_ms": 489.435, "jit_total_ms": 0.0, "run_only_ms": 489.435, "jit_functions": 0},
+      "case_branch_eval": {"exec_ms": 292.208, "jit_total_ms": 0.0, "run_only_ms": 292.208, "jit_functions": 0},
+      "nullable_text_filter_agg": {"exec_ms": 327.852, "jit_total_ms": 0.0, "run_only_ms": 327.852, "jit_functions": 0},
+      "short_numeric_agg": {"exec_ms": 578.913, "jit_total_ms": 0.0, "run_only_ms": 578.913, "jit_functions": 0},
+      "date_ts_agg": {"exec_ms": 268.194, "jit_total_ms": 0.0, "run_only_ms": 268.194, "jit_functions": 0},
+      "text_c_extrema": {"exec_ms": 283.154, "jit_total_ms": 0.0, "run_only_ms": 283.154, "jit_functions": 0}
+    },
+    "v0_7_0": {
+      "arith_filter_agg": {"exec_ms": 237.889, "jit_total_ms": 0.0, "run_only_ms": 237.889, "jit_functions": 3},
+      "wide_deform_agg": {"exec_ms": 234.631, "jit_total_ms": 0.0, "run_only_ms": 234.631, "jit_functions": 3},
+      "hash_group_agg": {"exec_ms": 348.234, "jit_total_ms": 0.0, "run_only_ms": 348.234, "jit_functions": 6},
+      "case_branch_eval": {"exec_ms": 233.161, "jit_total_ms": 0.0, "run_only_ms": 233.161, "jit_functions": 2},
+      "nullable_text_filter_agg": {"exec_ms": 247.326, "jit_total_ms": 0.0, "run_only_ms": 247.326, "jit_functions": 5},
+      "short_numeric_agg": {"exec_ms": 385.944, "jit_total_ms": 0.0, "run_only_ms": 385.944, "jit_functions": 3},
+      "date_ts_agg": {"exec_ms": 201.4, "jit_total_ms": 0.0, "run_only_ms": 201.4, "jit_functions": 3},
+      "text_c_extrema": {"exec_ms": 211.385, "jit_total_ms": 0.0, "run_only_ms": 211.385, "jit_functions": 3}
+    },
+    "v0_7_1": {
+      "arith_filter_agg": {"exec_ms": 230.311, "jit_total_ms": 0.0, "run_only_ms": 230.311, "jit_functions": 3},
+      "wide_deform_agg": {"exec_ms": 240.057, "jit_total_ms": 0.0, "run_only_ms": 240.057, "jit_functions": 3},
+      "hash_group_agg": {"exec_ms": 349.535, "jit_total_ms": 0.0, "run_only_ms": 349.535, "jit_functions": 6},
+      "case_branch_eval": {"exec_ms": 226.164, "jit_total_ms": 0.0, "run_only_ms": 226.164, "jit_functions": 2},
+      "nullable_text_filter_agg": {"exec_ms": 242.881, "jit_total_ms": 0.0, "run_only_ms": 242.881, "jit_functions": 5},
+      "short_numeric_agg": {"exec_ms": 319.437, "jit_total_ms": 0.0, "run_only_ms": 319.437, "jit_functions": 3},
+      "date_ts_agg": {"exec_ms": 204.146, "jit_total_ms": 0.0, "run_only_ms": 204.146, "jit_functions": 3},
+      "text_c_extrema": {"exec_ms": 211.538, "jit_total_ms": 0.0, "run_only_ms": 211.538, "jit_functions": 3}
+    }
+  }
+}

@@ -2,6 +2,22 @@
 
 All notable changes to `pg_warp` are documented in this file.
 
+## [0.7.1] - 2026-12-30
+
+### Public-ABI `warpjit` Track 5A/5B (`short_numeric_agg` & Inline `CurrentMemoryContext`) + `warpcc v0.3.5` / `WarpDB v2.3.1` Alignment
+- **Track 5A: Inline `CurrentMemoryContext` Switching (`src/warpjit/{warpjit_host.c,warpjit_provider.c,warpjit_expr.c}`):**
+  - Replaced per-row external `warpjit_mcxt_switch_tmp()` and `warpjit_mcxt_restore()` calls inside `EEOP_AGG_DESERIALIZE` and `EEOP_AGG_PLAIN_TRANS_*` with a one-time per-module `wj_bind_host((void **)&CurrentMemoryContext)` binding invoked after `load_blob()`, emitting an inline `*wj_cmc_ptr` swap using `OFF_EC_PER_TUPLE_MEM`.
+- **Track 5B: Unified 2-Slot Short-`NUMERIC` Adder & Non-Escaping Stack Buffers (`src/warpjit/{warpjit_abi.h,warpjit_host.c,warpjit_ops.c,warpjit_expr.c}`):**
+  - Expanded `wj_num_short_add_fast()` to a unified 2-slot `(w_hi, w_hi - 1)` same-sign base-10000 adder covering mixed weights (`|wa - wb| <= 1`) and mixed 1/2-digit operands with canonical trailing-zero stripping and exact `dscale = max(dsa, dsb)` preservation.
+  - Folded `wj_num_short_keep_extrema()` into a single `wj_num_unpack()` pass with odd-length and leading/trailing zero-digit guards.
+  - Added static escape, alias, and forward-CFG dominance/post-dominance analysis in `warpjit_build_plan()` (`stack_numeric_buf` + `clear_arg1_after`, mixed into `warpjit_hash_plan()` with structural salt `0x00070100U`). Non-escaping `F_NUMERIC_{ADD,SUB,MUL}` results feeding inlined numeric ops or `F_NUMERIC_ACCUM`/`F_NUMERIC_AVG_ACCUM` allocate into an aligned 16-byte stack buffer (`u64 nbuf_<i>[2]`, zero `warpjit_palloc()` calls) and clear `fc_j->args[1].value = 0` immediately after the aggregate transition step, while escaping projections and `DISTINCT`/ordered aggregates allocate on the heap via `(u8*)0`.
+- **Runtime Alignment & Extension Upgrade (`deps.env`, `pg_warp.control`, `META.json`, `sql/pg_warp--{0.7.0--0.7.1,0.7.1}.sql`, `Makefile`, `scripts/{install.sh,demo.py}`, `.github/workflows/{ci,release}.yml`):**
+  - Rolled `deps.env` programmatically to `warpcc v0.3.5` (fixing ARM64 Linux `-march=native` LSE atomics with `AT_HWCAP` validation and portable `/proc/self/auxv` detection) and `WarpDB v2.3.1` across all 6 verified SHA-256 digests.
+  - Added `0.7.0 -> 0.7.1` extension upgrade script and aligned `META.json` to `0.7.1`.
+- **Verification & Locked Same-Cluster A/B Benchmarks (`tests/test_v0_7_perf_tracks.py`, `results/v0_7_1_ab_{linux_a64,macos}.json`, `docs/V0_7_1_VERDICT.md`):**
+  - Expanded `tests/test_v0_7_perf_tracks.py` with Track 5A/5B positive/negative codegen gates, exhaustive short-`NUMERIC` `::text` parity, and post-error `CurrentMemoryContext` recovery across PostgreSQL 16, 17, 18, and UBSan/ASan.
+  - Controlled 5M-row same-cluster A/B (`shared_buffers = 2GB`): `short_numeric_agg` improved `+14.54%` on ARM64 Linux (`589.27 -> 503.58 ms`, `1.61x` vs. `jit = off`, `1.54x` vs. `llvmjit` run-only) and `+17.23%` on Apple M5 Max (`385.94 -> 319.44 ms`, `1.81x` vs. `jit = off`), with `nullable_text_filter_agg` improving `+2.34%` / `+1.80%` and 8-query totals improving `+2.39%` / `+3.61%`.
+
 ## [0.7.0] - 2026-12-30
 
 ### FTLC 0.5.7 `warpjit` Performance Tracks & `WarpDB v2.3.0` Roll-Forward

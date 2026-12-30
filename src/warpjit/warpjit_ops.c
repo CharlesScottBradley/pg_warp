@@ -581,7 +581,8 @@ warpjit_op_emit_func(
     const char *res_val,
     const char *res_null,
     int         stepno,
-    bool        allow_fallback_fcinfo)
+    bool        allow_fallback_fcinfo,
+    const char *stack_buf_expr)
 {
     if (nargs == 1)
     {
@@ -1093,11 +1094,12 @@ warpjit_op_emit_func(
             const char *helper = (fn_oid == F_NUMERIC_ADD) ? "wj_num_short_add_fast"
                                : ((fn_oid == F_NUMERIC_SUB) ? "wj_num_short_sub_fast"
                                                             : "wj_num_short_mul_fast");
+            const char *sbuf = (stack_buf_expr && stack_buf_expr[0]) ? stack_buf_expr : "(u8*)0";
             if (!allow_fallback_fcinfo)
                 return false;
             warpjit_buf_printf(b,
                 "  { Datum na_%d = %s; Datum nb_%d = %s; Datum nr_%d = 0;\n"
-                "    if (__builtin_expect(%s(na_%d, nb_%d, &nr_%d), 1)) {\n"
+                "    if (__builtin_expect(%s(na_%d, nb_%d, %s, &nr_%d), 1)) {\n"
                 "      %s = nr_%d; %s = 0;\n"
                 "    } else {\n"
                 "      u8* ffc_%d = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
@@ -1111,7 +1113,7 @@ warpjit_op_emit_func(
                 "    }\n"
                 "  }\n",
                 stepno, a0_val, stepno, a1_val, stepno,
-                helper, stepno, stepno, stepno,
+                helper, stepno, stepno, sbuf, stepno,
                 res_val, stepno, res_null,
                 stepno, stepno,
                 stepno, stepno,
@@ -1251,7 +1253,7 @@ warpjit_op_emit_agg_trans(
             snprintf(a1, sizeof(a1), "RD(Datum, fc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL)", stepno);
             snprintf(rv, sizeof(rv), "RD(Datum, pg_%d, OFF_PG_TVAL)", stepno);
             snprintf(rn, sizeof(rn), "RD(u8, pg_%d, OFF_PG_TNULL)", stepno);
-            return warpjit_op_emit_func(b, transfn_oid, 2, a0, a1, rv, rn, stepno, false);
+            return warpjit_op_emit_func(b, transfn_oid, 2, a0, a1, rv, rn, stepno, false, NULL);
         }
         default:
             return false;

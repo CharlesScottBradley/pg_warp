@@ -1,0 +1,55 @@
+{
+  "benchmark": "pg_warp_v0_7_1_same_cluster_ab",
+  "version": "0.7.1",
+  "baseline_version": "0.7.0",
+  "platform": "linux_aarch64",
+  "postgresql": "18.7",
+  "scale_rows": 5000000,
+  "shared_buffers": "2GB",
+  "max_parallel_workers_per_gather": 0,
+  "jit_mode": "forced_warm_l1",
+  "warmup_runs": 2,
+  "measured_trials": 5,
+  "results": {
+    "jit_off": {
+      "arith_filter_agg": {"exec_ms": 619.676, "jit_total_ms": 0.0, "run_only_ms": 619.676, "jit_functions": 0},
+      "wide_deform_agg": {"exec_ms": 565.069, "jit_total_ms": 0.0, "run_only_ms": 565.069, "jit_functions": 0},
+      "hash_group_agg": {"exec_ms": 810.678, "jit_total_ms": 0.0, "run_only_ms": 810.678, "jit_functions": 0},
+      "case_branch_eval": {"exec_ms": 551.335, "jit_total_ms": 0.0, "run_only_ms": 551.335, "jit_functions": 0},
+      "nullable_text_filter_agg": {"exec_ms": 378.248, "jit_total_ms": 0.0, "run_only_ms": 378.248, "jit_functions": 0},
+      "short_numeric_agg": {"exec_ms": 811.126, "jit_total_ms": 0.0, "run_only_ms": 811.126, "jit_functions": 0},
+      "date_ts_agg": {"exec_ms": 513.265, "jit_total_ms": 0.0, "run_only_ms": 513.265, "jit_functions": 0},
+      "text_c_extrema": {"exec_ms": 519.313, "jit_total_ms": 0.0, "run_only_ms": 519.313, "jit_functions": 0}
+    },
+    "llvmjit": {
+      "arith_filter_agg": {"exec_ms": 629.012, "jit_total_ms": 38.766, "jit_gen_ms": 0.392, "jit_inlining_ms": 4.508, "jit_opt_ms": 16.903, "jit_em_ms": 16.965, "run_only_ms": 590.322, "jit_functions": 5},
+      "wide_deform_agg": {"exec_ms": 558.744, "jit_total_ms": 36.247, "jit_gen_ms": 0.313, "jit_inlining_ms": 4.73, "jit_opt_ms": 16.218, "jit_em_ms": 14.932, "run_only_ms": 522.432, "jit_functions": 5},
+      "hash_group_agg": {"exec_ms": 769.101, "jit_total_ms": 31.466, "jit_gen_ms": 0.372, "jit_inlining_ms": 4.485, "jit_opt_ms": 12.813, "jit_em_ms": 13.786, "run_only_ms": 737.539, "jit_functions": 11},
+      "case_branch_eval": {"exec_ms": 554.403, "jit_total_ms": 29.789, "jit_gen_ms": 0.275, "jit_inlining_ms": 4.308, "jit_opt_ms": 13.689, "jit_em_ms": 11.463, "run_only_ms": 524.546, "jit_functions": 3},
+      "nullable_text_filter_agg": {"exec_ms": 388.272, "jit_total_ms": 41.415, "jit_gen_ms": 0.381, "jit_inlining_ms": 6.082, "jit_opt_ms": 20.777, "jit_em_ms": 14.194, "run_only_ms": 346.912, "jit_functions": 11},
+      "short_numeric_agg": {"exec_ms": 813.345, "jit_total_ms": 39.248, "jit_gen_ms": 0.29, "jit_inlining_ms": 6.314, "jit_opt_ms": 18.814, "jit_em_ms": 13.782, "run_only_ms": 774.223, "jit_functions": 5},
+      "date_ts_agg": {"exec_ms": 481.734, "jit_total_ms": 25.91, "jit_gen_ms": 0.245, "jit_inlining_ms": 4.117, "jit_opt_ms": 10.463, "jit_em_ms": 11.075, "run_only_ms": 455.743, "jit_functions": 5},
+      "text_c_extrema": {"exec_ms": 503.908, "jit_total_ms": 31.732, "jit_gen_ms": 0.24, "jit_inlining_ms": 6.097, "jit_opt_ms": 15.004, "jit_em_ms": 10.395, "run_only_ms": 472.109, "jit_functions": 5}
+    },
+    "v0_7_0": {
+      "arith_filter_agg": {"exec_ms": 435.721, "jit_total_ms": 0.0, "run_only_ms": 435.721, "jit_functions": 3},
+      "wide_deform_agg": {"exec_ms": 432.045, "jit_total_ms": 0.0, "run_only_ms": 432.045, "jit_functions": 3},
+      "hash_group_agg": {"exec_ms": 619.454, "jit_total_ms": 0.0, "run_only_ms": 619.454, "jit_functions": 6},
+      "case_branch_eval": {"exec_ms": 452.012, "jit_total_ms": 0.0, "run_only_ms": 452.012, "jit_functions": 2},
+      "nullable_text_filter_agg": {"exec_ms": 293.544, "jit_total_ms": 0.0, "run_only_ms": 293.544, "jit_functions": 5},
+      "short_numeric_agg": {"exec_ms": 589.267, "jit_total_ms": 0.0, "run_only_ms": 589.267, "jit_functions": 3},
+      "date_ts_agg": {"exec_ms": 394.976, "jit_total_ms": 0.0, "run_only_ms": 394.976, "jit_functions": 3},
+      "text_c_extrema": {"exec_ms": 445.659, "jit_total_ms": 0.0, "run_only_ms": 445.659, "jit_functions": 3}
+    },
+    "v0_7_1": {
+      "arith_filter_agg": {"exec_ms": 438.432, "jit_total_ms": 0.0, "run_only_ms": 438.432, "jit_functions": 3},
+      "wide_deform_agg": {"exec_ms": 438.489, "jit_total_ms": 0.0, "run_only_ms": 438.489, "jit_functions": 3},
+      "hash_group_agg": {"exec_ms": 619.603, "jit_total_ms": 0.0, "run_only_ms": 619.603, "jit_functions": 6},
+      "case_branch_eval": {"exec_ms": 453.98, "jit_total_ms": 0.0, "run_only_ms": 453.98, "jit_functions": 2},
+      "nullable_text_filter_agg": {"exec_ms": 286.672, "jit_total_ms": 0.0, "run_only_ms": 286.672, "jit_functions": 5},
+      "short_numeric_agg": {"exec_ms": 503.582, "jit_total_ms": 0.0, "run_only_ms": 503.582, "jit_functions": 3},
+      "date_ts_agg": {"exec_ms": 410.3, "jit_total_ms": 0.0, "run_only_ms": 410.3, "jit_functions": 3},
+      "text_c_extrema": {"exec_ms": 423.955, "jit_total_ms": 0.0, "run_only_ms": 423.955, "jit_functions": 3}
+    }
+  }
+}

@@ -92,7 +92,7 @@ def test_upgrade_htap_groupby_partitions_cancel_replica(root: Path, libwarpdb: s
         ext_ver = pg.query_rows("SELECT extversion FROM pg_extension WHERE extname = 'pg_warp';")
         assert ext_ver == ["0.6"], f"Expected extversion 0.6, got {ext_ver}"
         st = json.loads(pg.query_rows("SELECT warp.status();")[0])
-        assert st["version"] == "0.7.0", f"Expected version 0.7.0, got {st}"
+        assert st["version"] == "0.7.1", f"Expected version 0.7.1, got {st}"
         assert abs(float(st["min_cost"]) - 100.0) < 1e-6, f"Expected default min_cost=100.0, got {st}"
         print("  [PASS] ALTER EXTENSION pg_warp UPDATE 0.3 -> 0.4 -> 0.5 -> 0.6 + default status (version=0.6.0, min_cost=100.0)")
 

@@ -81,7 +81,7 @@ def test_suite_1_lakehouse_security_and_guardrails(root: Path, libwarpdb: str) -
         ) as pg:
             pg.psql("CREATE EXTENSION pg_warp;")
             st = json.loads(pg.query_rows("SELECT warp.status();")[0])
-            assert st["version"] == "0.7.0", f"Expected 0.7.0 status: {st}"
+            assert st["version"] == "0.7.1", f"Expected 0.7.1 status: {st}"
             assert st["warpdb_abi_version"] >= 2
 
             pg.psql("""

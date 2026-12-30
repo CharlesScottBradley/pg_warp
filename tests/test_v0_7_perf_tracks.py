@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-pg_warp v0.7.0 FTLC 0.5.7 Performance Architecture Verification Suite
+pg_warp v0.7.1 FTLC 0.5.7 Performance Architecture Verification Suite
 (Standalone warpjit Tracks 3A, 3B, 4A, and 4B).
 
 Covers:
@@ -117,6 +117,7 @@ def test_gate_1_codegen_and_arm64_assembly(root: Path) -> None:
                 dt date NOT NULL,
                 ts timestamp NOT NULL,
                 num numeric(12, 2) NOT NULL,
+                tax numeric(8, 2) NOT NULL,
                 txt text NOT NULL
             );
             INSERT INTO t_asm
@@ -132,6 +133,7 @@ def test_gate_1_codegen_and_arm64_assembly(root: Path) -> None:
                 DATE '2020-01-01' + (g % 365),
                 TIMESTAMP '2020-01-01 00:00:00' + (g || ' seconds')::interval,
                 (g * 1.25)::numeric(12, 2),
+                (((g % 20) + 1) * 0.15)::numeric(8, 2),
                 CASE g % 3 WHEN 0 THEN 'alpha' WHEN 1 THEN 'Beta' ELSE 'gamma' END
             FROM generate_series(1, 200) g;
             ANALYZE t_asm;
@@ -181,8 +183,6 @@ def test_gate_1_codegen_and_arm64_assembly(root: Path) -> None:
                 "_Noreturn void warpjit_err_float_underflow(void){__builtin_trap();}\n"
                 "void warpjit_slot_getsomeattrs(void* a, int b){(void)a;(void)b;}\n"
                 "Datum warpjit_make_ro(Datum d){return d;}\n"
-                "void* warpjit_mcxt_switch_tmp(void* a){return a;}\n"
-                "void warpjit_mcxt_restore(void* a){(void)a;}\n"
                 "Datum warpjit_call_pgfn(void* a, void* b){(void)a;(void)b;return 0;}\n"
                 "void ExecAggInitGroup(void* a, void* b, void* c, void* d){(void)a;(void)b;(void)c;(void)d;}\n"
                 "Datum ExecAggCopyTransValue(void* a, void* b, Datum c, u8 d, Datum e, u8 f){(void)a;(void)b;(void)d;(void)e;(void)f;return c;}\n"
@@ -258,6 +258,68 @@ def test_gate_1_codegen_and_arm64_assembly(root: Path) -> None:
                     f"Track 4B BUG: wj_text_cmp_fast emitted for non-C collation {cname}!\n{fn}"
                 )
             print(f"  [Non-C collation guard] Verified wj_text_cmp_fast skipped for {cname}.")
+
+        # 5) Track 5A & 5B: Inline CurrentMemoryContext swap + non-escaping stack NUMERIC buffer
+        log_pos_5 = Path(pg.logfile).stat().st_size
+        assert_parity(
+            pg,
+            "asm-track5-short-num-agg",
+            "SELECT count(*), sum(num + tax)::text, avg(num + tax)::text, min(num)::text, max(num)::text "
+            "FROM t_asm WHERE num >= 10.00;",
+        )
+        units_5 = extract_logged_c23_units(Path(pg.logfile).read_text(errors="replace")[log_pos_5:])
+        src_5 = "\n".join(units_5)
+        assert units_5, "Expected logged C23 unit for Track 5 short_numeric_agg"
+        assert "warpjit_mcxt_switch_tmp" not in src_5, "Track 5A: stale warpjit_mcxt_switch_tmp emitted"
+        assert "warpjit_mcxt_restore" not in src_5, "Track 5A: stale warpjit_mcxt_restore emitted"
+        assert "void wj_bind_host(void** cmc)" in src_5, "Track 5A: missing wj_bind_host binding"
+        assert "*wj_cmc_ptr" in src_5, "Track 5A: missing inline *wj_cmc_ptr swap"
+        assert "u64 nbuf_" in src_5, "Track 5B: missing stack buffer nbuf_ for sum(num + tax)"
+        assert re.search(r"wj_num_short_add_fast\([^;]+,\s*\(u8\*\)nbuf_\d+,", src_5), (
+            "Track 5B: expected (u8*)nbuf_ passed to wj_num_short_add_fast"
+        )
+        assert "OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL) = 0;" in src_5, (
+            "Track 5B: missing post-agg args[1].value = 0 clear"
+        )
+
+        # Track 5B nested non-escaping chain: (num + tax) * 1.10 feeding SUM
+        log_pos_5n = Path(pg.logfile).stat().st_size
+        assert_parity(
+            pg,
+            "asm-track5-nested-num-agg",
+            "SELECT sum((num + tax) * 1.10)::text FROM t_asm WHERE (num + tax) > 20.00;",
+        )
+        src_5n = "\n".join(extract_logged_c23_units(Path(pg.logfile).read_text(errors="replace")[log_pos_5n:]))
+        assert re.search(r"wj_num_short_add_fast\([^;]+,\s*\(u8\*\)nbuf_\d+,", src_5n), (
+            "Track 5B: expected stack nbuf_ on inner (num + tax)"
+        )
+        assert re.search(r"wj_num_short_mul_fast\([^;]+,\s*\(u8\*\)nbuf_\d+,", src_5n), (
+            "Track 5B: expected stack nbuf_ on outer * 1.10 feeding SUM"
+        )
+
+        # Track 5B escaping negative gate: SELECT num + tax MUST NOT use nbuf_
+        log_pos_5e = Path(pg.logfile).stat().st_size
+        assert_parity(
+            pg,
+            "asm-track5-escaping-proj",
+            "SELECT (num + tax)::text FROM t_asm WHERE c2 <= 10 ORDER BY c2;",
+        )
+        src_5e = "\n".join(extract_logged_c23_units(Path(pg.logfile).read_text(errors="replace")[log_pos_5e:]))
+        assert "u64 nbuf_" not in src_5e, "Track 5B BUG: stack buffer emitted for escaping projection!"
+        assert re.search(r"wj_num_short_add_fast\([^;]+,\s*\(u8\*\)0,", src_5e), (
+            "Track 5B: expected heap fallback (u8*)0 for escaping projection"
+        )
+
+        # Track 5B DISTINCT/ordered agg negative gate: MUST NOT use nbuf_
+        log_pos_5d = Path(pg.logfile).stat().st_size
+        assert_parity(
+            pg,
+            "asm-track5-distinct-agg",
+            "SELECT sum(DISTINCT num + tax)::text FROM t_asm;",
+        )
+        src_5d = "\n".join(extract_logged_c23_units(Path(pg.logfile).read_text(errors="replace")[log_pos_5d:]))
+        assert "u64 nbuf_" not in src_5d, "Track 5B BUG: stack buffer emitted for DISTINCT aggregate!"
+        print("  [Track 5A/5B codegen] Inline *wj_cmc_ptr, non-escaping nbuf_, clear_arg1, and escaping/DISTINCT guards verified.")
 
     print("  PASS: Gate 1 codegen + ARM64 assembly checks passed.")
 
@@ -533,12 +595,131 @@ def test_gate_2_track4_agg_extrema(root: Path) -> None:
     print("  PASS: Gate 2B Track 4 aggregate extrema parity passed.")
 
 
+def test_gate_2_track5_short_numeric_and_mcxt(root: Path) -> None:
+    print("Running v0.7.1 Gate 2C: Track 5A/5B unified short-NUMERIC add, stack buffers, and inline mcxt...")
+    with EphemeralPG(str(root / "build"), jit_provider="warpjit") as pg:
+        pg.psql("""
+            CREATE TABLE t_num_add (
+                id  int4 NOT NULL,
+                grp int4 NOT NULL,
+                a   numeric,
+                b   numeric
+            );
+            INSERT INTO t_num_add VALUES
+                -- Same weight 1-digit + carry fallback
+                (1,  1, '12'::numeric,         '34'::numeric),
+                (2,  1, '9999'::numeric,       '1'::numeric),
+                -- Same weight 2-digit + trailing-zero canonicalization (.25 + .75 = 1.00)
+                (3,  1, '12.25'::numeric,      '34.50'::numeric),
+                (4,  1, '12.25'::numeric,      '34.75'::numeric),
+                (5,  1, '9999.99'::numeric,    '0.01'::numeric),
+                -- Mixed weights dw = +1 (price weight=0, tax weight=-1)
+                (6,  2, '12.25'::numeric,      '0.15'::numeric),
+                (7,  2, '12.25'::numeric,      '0.75'::numeric),
+                (8,  2, '12'::numeric,         '0.15'::numeric),
+                (9,  2, '9999.50'::numeric,    '0.50'::numeric),
+                -- Mixed weights dw = -1 (reversed operands)
+                (10, 2, '0.15'::numeric,       '12.25'::numeric),
+                (11, 2, '0.75'::numeric,       '12.25'::numeric),
+                (12, 2, '0.15'::numeric,       '12'::numeric),
+                (13, 2, '0.25'::numeric,       '0.75'::numeric),
+                -- Mixed dscales (exact trailing-zero scale preservation!)
+                (14, 3, '12.5'::numeric,       '0.125'::numeric),
+                (15, 3, '12.500'::numeric,     '0.5'::numeric),
+                (16, 3, '0.15'::numeric,       '10'::numeric),
+                (17, 3, '10.000'::numeric,     '0.005'::numeric),
+                -- Negative + negative (same sign)
+                (18, 4, '-12.25'::numeric,     '-0.75'::numeric),
+                (19, 4, '-0.15'::numeric,      '-10.00'::numeric),
+                (20, 4, '-0.25'::numeric,      '-0.75'::numeric),
+                (21, 4, '-9999.99'::numeric,   '-0.01'::numeric),
+                -- Opposite signs (fallback path)
+                (22, 5, '12.25'::numeric,      '-0.75'::numeric),
+                (23, 5, '-12.25'::numeric,     '0.75'::numeric),
+                (24, 5, '0.15'::numeric,       '-0.15'::numeric),
+                -- Zeros & |dw| > 1 & 2-digit lower weight (la=6 with wa < w_hi)
+                (25, 6, '0.00'::numeric,       '0.15'::numeric),
+                (26, 6, '12.25'::numeric,      '0'::numeric),
+                (27, 6, '0'::numeric,          '0.00'::numeric),
+                (28, 6, '10000.00'::numeric,   '0.15'::numeric),
+                (29, 6, '12.25'::numeric,      '0.00005'::numeric),
+                (30, 6, '0.150001'::numeric,   '12.00'::numeric),
+                (31, 6, '12.00'::numeric,      '0.150001'::numeric),
+                -- Long >2-digit + NULLs
+                (32, 7, '123456789.123456789'::numeric, '0.15'::numeric),
+                (33, 7, NULL,                  '1.25'::numeric),
+                (34, 7, '1.25'::numeric,       NULL),
+                (35, 7, NULL,                  NULL),
+                -- Special values (isolated in grp 8 so finite groups test clean sums)
+                (36, 8, 'Infinity'::numeric,   '1.00'::numeric),
+                (37, 8, '-Infinity'::numeric,  '-1.00'::numeric),
+                (38, 8, 'NaN'::numeric,        '2.50'::numeric);
+            ANALYZE t_num_add;
+        """)
+
+        queries = [
+            # Escaping projection (exact ::text preserves dscale!)
+            ("num-add-proj-exact",
+             "SELECT id, (a + b)::text, (b + a)::text, (a - b)::text, (a * b)::text "
+             "FROM t_num_add ORDER BY id;"),
+            # Non-escaping SUM + AVG + MIN/MAX in various orders (including strict agg before SUM!)
+            ("num-add-sum-avg-finite",
+             "SELECT count(*), sum(a + b)::text, avg(a + b)::text, sum(a - b)::text, sum(a * b)::text "
+             "FROM t_num_add WHERE grp <= 7;"),
+            ("num-add-min-before-sum",
+             "SELECT min(a)::text, sum(a + b)::text, max(b)::text, avg(a + b)::text "
+             "FROM t_num_add WHERE grp <= 7;"),
+            ("num-add-groupby",
+             "SELECT grp, count(*), sum(a + b)::text, avg(a + b)::text, min(a)::text, max(b)::text "
+             "FROM t_num_add GROUP BY grp ORDER BY grp;"),
+            ("num-add-chained-stack",
+             "SELECT grp, sum((a + b) * 1.10)::text, avg((a + b) + 0.50)::text "
+             "FROM t_num_add WHERE grp <= 6 AND (a + b) > -50000.00 GROUP BY grp ORDER BY grp;"),
+            ("num-add-rollup",
+             "SELECT grp, sum(a + b)::text FROM t_num_add WHERE grp <= 6 GROUP BY ROLLUP(grp) ORDER BY grp NULLS LAST;"),
+            ("num-add-distinct",
+             "SELECT sum(DISTINCT a + b)::text FROM t_num_add WHERE grp <= 6;"),
+            ("num-add-special-sum",
+             "SELECT id, (a + b)::text FROM t_num_add WHERE grp = 8 ORDER BY id;"),
+        ]
+        for lbl, sql in queries:
+            assert_parity(pg, lbl, sql)
+
+        # Inline CurrentMemoryContext error recovery test inside same session:
+        # trigger division-by-zero during JIT'd aggregate, then run normal JIT'd aggregate.
+        err_sess = (
+            JIT_ON + "\n"
+            "DO $$\n"
+            "DECLARE v numeric;\n"
+            "BEGIN\n"
+            "  BEGIN\n"
+            "    SELECT sum((a + b) / (CASE WHEN id = 5 THEN 0 ELSE 1 END)) INTO v FROM t_num_add WHERE grp <= 6;\n"
+            "    RAISE EXCEPTION 'expected division by zero';\n"
+            "  EXCEPTION WHEN division_by_zero THEN\n"
+            "    NULL;\n"
+            "  END;\n"
+            "END $$;\n"
+        )
+        got = pg.query_rows(
+            "SELECT count(*), sum(a + b)::text, min(a)::text, max(b)::text FROM t_num_add WHERE grp <= 6;",
+            setup_sql=err_sess,
+        )
+        ref = pg.query_rows(
+            "SELECT count(*), sum(a + b)::text, min(a)::text, max(b)::text FROM t_num_add WHERE grp <= 6;",
+            setup_sql=JIT_OFF,
+        )
+        assert got == ref, f"[track5-mcxt-error-recovery] mismatch: {got} vs {ref}"
+
+    print("  PASS: Gate 2C Track 5A/5B short-NUMERIC + inline mcxt parity passed.")
+
+
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
     test_gate_1_codegen_and_arm64_assembly(root)
     test_gate_2_track3_deform_and_slot_hoisting(root)
     test_gate_2_track4_agg_extrema(root)
-    print("PASS: All v0.7.0 Track 3 & Track 4 performance architecture tests passed.")
+    test_gate_2_track5_short_numeric_and_mcxt(root)
+    print("PASS: All v0.7.1 Track 3, Track 4, & Track 5 performance architecture tests passed.")
     return 0
 
 

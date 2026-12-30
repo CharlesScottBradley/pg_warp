@@ -10,18 +10,21 @@
 #include "warpjit_abi.h"
 
 #include "miscadmin.h"
+#include "utils/fmgroids.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* Per-step def-use metadata for register promotion */
+/* Per-step def-use metadata for register promotion and stack-buffer escape analysis */
 typedef struct WarpJitStepPlan
 {
     ExprEvalOp opcode;
     bool       inlined_func;
     bool       inlined_agg;
     bool       inlined_byref_extrema;
+    bool       stack_numeric_buf;
+    bool       clear_arg1_after;
     bool       is_jump_target;
     /* If >= 0, this step writes directly into local register rv_<i>/rn_<i>
      * consumed exclusively by consumer_step's inlined argument consumer_arg */
@@ -239,6 +242,105 @@ warpjit_is_strict_func_op(ExprEvalOp op)
 }
 
 static bool
+warpjit_is_short_numeric_arith(Oid fn_oid)
+{
+    return (fn_oid == F_NUMERIC_ADD ||
+            fn_oid == F_NUMERIC_SUB ||
+            fn_oid == F_NUMERIC_MUL);
+}
+
+static bool
+warpjit_is_nonretaining_numeric_fn(Oid fn_oid)
+{
+    switch (fn_oid)
+    {
+        case F_NUMERIC_EQ:
+        case F_NUMERIC_NE:
+        case F_NUMERIC_LT:
+        case F_NUMERIC_LE:
+        case F_NUMERIC_GT:
+        case F_NUMERIC_GE:
+        case F_NUMERIC_CMP:
+        case F_NUMERIC_ADD:
+        case F_NUMERIC_SUB:
+        case F_NUMERIC_MUL:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool
+warpjit_is_nonretaining_numeric_agg(Oid transfn_oid)
+{
+    return (transfn_oid == F_NUMERIC_ACCUM ||
+            transfn_oid == F_NUMERIC_AVG_ACCUM);
+}
+
+static void
+warpjit_step_jumps(const ExprEvalStep *op, ExprEvalOp code, int *tgt1, int *tgt2)
+{
+    *tgt1 = -1;
+    *tgt2 = -1;
+
+    switch (code)
+    {
+        case EEOP_BOOL_AND_STEP_FIRST:
+        case EEOP_BOOL_AND_STEP:
+        case EEOP_BOOL_OR_STEP_FIRST:
+        case EEOP_BOOL_OR_STEP:
+            *tgt1 = op->d.boolexpr.jumpdone;
+            break;
+        case EEOP_QUAL:
+            *tgt1 = op->d.qualexpr.jumpdone;
+            break;
+        case EEOP_JUMP:
+        case EEOP_JUMP_IF_NULL:
+        case EEOP_JUMP_IF_NOT_NULL:
+        case EEOP_JUMP_IF_NOT_TRUE:
+            *tgt1 = op->d.jump.jumpdone;
+            break;
+#if WARPJIT_HAS_OLD_NEW_SLOTS
+        case EEOP_RETURNINGEXPR:
+            *tgt1 = op->d.returningexpr.jumpdone;
+            break;
+#endif
+        case EEOP_ROWCOMPARE_STEP:
+            *tgt1 = op->d.rowcompare_step.jumpnull;
+            *tgt2 = op->d.rowcompare_step.jumpdone;
+            break;
+        case EEOP_SBSREF_SUBSCRIPTS:
+            *tgt1 = op->d.sbsref_subscript.jumpdone;
+            break;
+#if WARPJIT_HAS_HASHDATUM
+        case EEOP_HASHDATUM_FIRST_STRICT:
+        case EEOP_HASHDATUM_NEXT32_STRICT:
+            *tgt1 = op->d.hashdatum.jumpdone;
+            break;
+#endif
+        case EEOP_AGG_STRICT_DESERIALIZE:
+            *tgt1 = op->d.agg_deserialize.jumpnull;
+            break;
+        case EEOP_AGG_STRICT_INPUT_CHECK_ARGS:
+#if WARPJIT_HAS_AGG_STRICT_ARGS_1
+        case EEOP_AGG_STRICT_INPUT_CHECK_ARGS_1:
+#endif
+        case EEOP_AGG_STRICT_INPUT_CHECK_NULLS:
+            *tgt1 = op->d.agg_strict_input_check.jumpnull;
+            break;
+        case EEOP_AGG_PLAIN_PERGROUP_NULLCHECK:
+            *tgt1 = op->d.agg_plain_pergroup_nullcheck.jumpnull;
+            break;
+        case EEOP_AGG_PRESORTED_DISTINCT_SINGLE:
+        case EEOP_AGG_PRESORTED_DISTINCT_MULTI:
+            *tgt1 = op->d.agg_presorted_distinctcheck.jumpdistinct;
+            break;
+        default:
+            break;
+    }
+}
+
+static bool
 step_may_alias_arg(
     const ExprEvalStep *st,
     ExprEvalOp          oc,
@@ -342,6 +444,22 @@ step_may_alias_arg(
                     arg_n >= st->d.agg_strict_input_check.nulls &&
                     arg_n < st->d.agg_strict_input_check.nulls + st->d.agg_strict_input_check.nargs);
 
+        case EEOP_AGG_PLAIN_TRANS_INIT_STRICT_BYVAL:
+        case EEOP_AGG_PLAIN_TRANS_STRICT_BYVAL:
+        case EEOP_AGG_PLAIN_TRANS_BYVAL:
+        case EEOP_AGG_PLAIN_TRANS_INIT_STRICT_BYREF:
+        case EEOP_AGG_PLAIN_TRANS_STRICT_BYREF:
+        case EEOP_AGG_PLAIN_TRANS_BYREF:
+        case EEOP_AGG_ORDERED_TRANS_DATUM:
+        case EEOP_AGG_ORDERED_TRANS_TUPLE:
+            return (st->d.agg_trans.pertrans != NULL &&
+                    st->d.agg_trans.pertrans->transfn_fcinfo == cons_fc);
+
+        case EEOP_AGG_PRESORTED_DISTINCT_SINGLE:
+        case EEOP_AGG_PRESORTED_DISTINCT_MULTI:
+            return (st->d.agg_presorted_distinctcheck.pertrans != NULL &&
+                    st->d.agg_presorted_distinctcheck.pertrans->transfn_fcinfo == cons_fc);
+
         default:
             return false;
     }
@@ -368,6 +486,8 @@ warpjit_build_plan(ExprState *state, int jit_flags, WarpJitStepPlan *plans)
         plans[i].inlined_func = false;
         plans[i].inlined_agg = false;
         plans[i].inlined_byref_extrema = false;
+        plans[i].stack_numeric_buf = false;
+        plans[i].clear_arg1_after = false;
         plans[i].is_jump_target = false;
         plans[i].promoted_to_step = -1;
         plans[i].promoted_to_arg = -1;
@@ -412,72 +532,26 @@ warpjit_build_plan(ExprState *state, int jit_flags, WarpJitStepPlan *plans)
         }
     }
 
-    /* Mark jump targets */
+    /* Mark jump targets and verify forward-only CFG */
+    bool all_jumps_forward = true;
     for (int i = 0; i < n; i++)
     {
-        ExprEvalStep *op = &state->steps[i];
-        int           tgt = -1;
-        int           tgt2 = -1;
+        int tgt = -1;
+        int tgt2 = -1;
 
-        switch (plans[i].opcode)
-        {
-            case EEOP_BOOL_AND_STEP_FIRST:
-            case EEOP_BOOL_AND_STEP:
-            case EEOP_BOOL_OR_STEP_FIRST:
-            case EEOP_BOOL_OR_STEP:
-                tgt = op->d.boolexpr.jumpdone;
-                break;
-            case EEOP_QUAL:
-                tgt = op->d.qualexpr.jumpdone;
-                break;
-            case EEOP_JUMP:
-            case EEOP_JUMP_IF_NULL:
-            case EEOP_JUMP_IF_NOT_NULL:
-            case EEOP_JUMP_IF_NOT_TRUE:
-                tgt = op->d.jump.jumpdone;
-                break;
-#if WARPJIT_HAS_OLD_NEW_SLOTS
-            case EEOP_RETURNINGEXPR:
-                tgt = op->d.returningexpr.jumpdone;
-                break;
-#endif
-            case EEOP_ROWCOMPARE_STEP:
-                tgt = op->d.rowcompare_step.jumpnull;
-                tgt2 = op->d.rowcompare_step.jumpdone;
-                break;
-            case EEOP_SBSREF_SUBSCRIPTS:
-                tgt = op->d.sbsref_subscript.jumpdone;
-                break;
-#if WARPJIT_HAS_HASHDATUM
-            case EEOP_HASHDATUM_FIRST_STRICT:
-            case EEOP_HASHDATUM_NEXT32_STRICT:
-                tgt = op->d.hashdatum.jumpdone;
-                break;
-#endif
-            case EEOP_AGG_STRICT_DESERIALIZE:
-                tgt = op->d.agg_deserialize.jumpnull;
-                break;
-            case EEOP_AGG_STRICT_INPUT_CHECK_ARGS:
-#if WARPJIT_HAS_AGG_STRICT_ARGS_1
-            case EEOP_AGG_STRICT_INPUT_CHECK_ARGS_1:
-#endif
-            case EEOP_AGG_STRICT_INPUT_CHECK_NULLS:
-                tgt = op->d.agg_strict_input_check.jumpnull;
-                break;
-            case EEOP_AGG_PLAIN_PERGROUP_NULLCHECK:
-                tgt = op->d.agg_plain_pergroup_nullcheck.jumpnull;
-                break;
-            case EEOP_AGG_PRESORTED_DISTINCT_SINGLE:
-            case EEOP_AGG_PRESORTED_DISTINCT_MULTI:
-                tgt = op->d.agg_presorted_distinctcheck.jumpdistinct;
-                break;
-            default:
-                break;
-        }
+        warpjit_step_jumps(&state->steps[i], plans[i].opcode, &tgt, &tgt2);
         if (tgt >= 0 && tgt < n)
+        {
             plans[tgt].is_jump_target = true;
+            if (tgt <= i)
+                all_jumps_forward = false;
+        }
         if (tgt2 >= 0 && tgt2 < n)
+        {
             plans[tgt2].is_jump_target = true;
+            if (tgt2 <= i)
+                all_jumps_forward = false;
+        }
     }
 
     /* Static def-use register promotion for single-writer / single-reader chains
@@ -553,6 +627,111 @@ warpjit_build_plan(ExprState *state, int jit_flags, WarpJitStepPlan *plans)
         }
     }
 
+    /* Non-escaping short-NUMERIC stack-buffer analysis:
+     * Short-numeric add/sub/mul write at most 12 bytes into a 16-byte aligned
+     * local buffer (u64 nbuf_<i>[2]), avoiding warpjit_palloc() whenever the
+     * Datum is proven to feed only a non-retaining numeric op or
+     * numeric_accum/numeric_avg_accum without escaping the function. */
+    for (int i = 0; i < n; i++)
+    {
+        ExprEvalStep *op = &state->steps[i];
+        if (!plans[i].inlined_func || op->d.func.finfo == NULL ||
+            !warpjit_is_short_numeric_arith(op->d.func.finfo->fn_oid))
+            continue;
+
+        if (plans[i].promoted_to_step >= 0)
+        {
+            int           j = plans[i].promoted_to_step;
+            ExprEvalStep *cons = &state->steps[j];
+            if (plans[j].inlined_func && cons->d.func.finfo != NULL &&
+                warpjit_is_nonretaining_numeric_fn(cons->d.func.finfo->fn_oid))
+            {
+                plans[i].stack_numeric_buf = true;
+            }
+            continue;
+        }
+
+        if (!all_jumps_forward ||
+            op->resvalue == NULL || op->resnull == NULL ||
+            op->resvalue == &state->resvalue || op->resnull == &state->resnull)
+            continue;
+
+        int              cons_step = -1;
+        int              cons_cnt = 0;
+        FunctionCallInfo cons_fc = NULL;
+
+        for (int k = i + 1; k < n; k++)
+        {
+            ExprEvalStep *sk = &state->steps[k];
+            if (plans[k].opcode == EEOP_AGG_PLAIN_TRANS_BYVAL &&
+                sk->d.agg_trans.pertrans != NULL &&
+                sk->d.agg_trans.pertrans->transfn_fcinfo != NULL &&
+                sk->d.agg_trans.pertrans->transfn_fcinfo->nargs >= 2 &&
+                warpjit_is_nonretaining_numeric_agg(sk->d.agg_trans.pertrans->transfn_oid))
+            {
+                FunctionCallInfo afc = sk->d.agg_trans.pertrans->transfn_fcinfo;
+                if (&afc->args[1].value == op->resvalue &&
+                    &afc->args[1].isnull == op->resnull)
+                {
+                    cons_step = k;
+                    cons_fc = afc;
+                    cons_cnt++;
+                }
+            }
+        }
+
+        if (cons_cnt != 1 || cons_step < 0 || cons_fc == NULL)
+            continue;
+
+        bool aliased = false;
+        for (int k = 0; k < n; k++)
+        {
+            if (k == i || k == cons_step)
+                continue;
+            if (state->steps[k].resvalue == op->resvalue ||
+                state->steps[k].resnull == op->resnull ||
+                step_may_alias_arg(&state->steps[k], plans[k].opcode,
+                                   cons_fc, op->resvalue, op->resnull))
+            {
+                aliased = true;
+                break;
+            }
+        }
+        if (aliased)
+            continue;
+
+        /* Verify strict dominance (no jump from < i into (i, cons_step]) and
+         * strict post-dominance (no jump from (i, cons_step) past cons_step)
+         * so nbuf_<i> is always live at cons_step and cleared before return. */
+        bool dom_ok = true;
+        for (int s = 0; s < cons_step; s++)
+        {
+            int t1 = -1, t2 = -1;
+            warpjit_step_jumps(&state->steps[s], plans[s].opcode, &t1, &t2);
+            if (s < i)
+            {
+                if ((t1 > i && t1 <= cons_step) || (t2 > i && t2 <= cons_step))
+                {
+                    dom_ok = false;
+                    break;
+                }
+            }
+            else if (s > i)
+            {
+                if (t1 > cons_step || t2 > cons_step)
+                {
+                    dom_ok = false;
+                    break;
+                }
+            }
+        }
+        if (!dom_ok)
+            continue;
+
+        plans[i].stack_numeric_buf = true;
+        plans[cons_step].clear_arg1_after = true;
+    }
+
     return true;
 }
 
@@ -563,6 +742,7 @@ warpjit_hash_plan(ExprState *state, int jit_flags, const WarpJitStepPlan *plans,
 
     warpjit_key_init(key);
     warpjit_key_mix32(key, (uint32_t) PG_VERSION_NUM);
+    warpjit_key_mix32(key, 0x00070100U);
     warpjit_key_mix32(key, (uint32_t) (jit_flags & (PGJIT_OPT3 | PGJIT_INLINE | PGJIT_DEFORM)));
     warpjit_key_mix32(key, (uint32_t) (warpjit_guc_opt_level == 0 ? 0 : 3));
     warpjit_key_mix32(key, (uint32_t) n);
@@ -576,7 +756,9 @@ warpjit_hash_plan(ExprState *state, int jit_flags, const WarpJitStepPlan *plans,
         warpjit_key_mix32(key, (uint32_t) ((pl->inlined_func ? 1U : 0U) |
                                            (pl->inlined_agg ? 2U : 0U) |
                                            (pl->is_jump_target ? 4U : 0U) |
-                                           (pl->inlined_byref_extrema ? 8U : 0U)));
+                                           (pl->inlined_byref_extrema ? 8U : 0U) |
+                                           (pl->stack_numeric_buf ? 16U : 0U) |
+                                           (pl->clear_arg1_after ? 32U : 0U)));
         warpjit_key_mix32(key, (uint32_t) (pl->promoted_to_step + 1));
         warpjit_key_mix32(key, (uint32_t) (pl->arg_producer[0] + 1));
         warpjit_key_mix32(key, (uint32_t) (pl->arg_producer[1] + 1));
@@ -984,11 +1166,13 @@ warpjit_expr_emit_function(
         fn_name);
     emit_hoist_slots(b, &slot_use, true);
 
-    /* Declare promoted local registers */
+    /* Declare promoted local registers and non-escaping short-NUMERIC stack buffers */
     for (int i = 0; i < n; i++)
     {
         if (plans[i].promoted_to_step >= 0)
             warpjit_buf_printf(b, "  Datum rv_%d = 0; u8 rn_%d = 0;\n", i, i);
+        if (plans[i].stack_numeric_buf)
+            warpjit_buf_printf(b, "  u64 nbuf_%d[2];\n", i);
     }
 
     for (int i = 0; i < n; i++)
@@ -1242,8 +1426,13 @@ warpjit_expr_emit_function(
                     else
                         warpjit_buf_printf(b, "    if (__builtin_expect(%s | %s, 0)) { %s = 0; %s = 1; } else {\n", a0n, a1n, rv, rn);
 
+                    char sbuf_expr[32];
+                    if (pl->stack_numeric_buf)
+                        snprintf(sbuf_expr, sizeof(sbuf_expr), "(u8*)nbuf_%d", i);
+                    else
+                        snprintf(sbuf_expr, sizeof(sbuf_expr), "(u8*)0");
                     warpjit_op_emit_func(b, op->d.func.finfo->fn_oid, nargs,
-                                         a0v, (nargs == 2 ? a1v : ""), rv, rn, i, true);
+                                         a0v, (nargs == 2 ? a1v : ""), rv, rn, i, true, sbuf_expr);
                     warpjit_buf_puts(b, "    }\n  }\n");
                 }
                 else
@@ -1843,13 +2032,15 @@ warpjit_expr_emit_function(
                         op->d.agg_deserialize.jumpnull);
                 /* Switch to short-lived per-tuple memory context during deserializefn */
                 warpjit_buf_printf(b,
-                    "    void* oc_%d = warpjit_mcxt_switch_tmp(ec);\n"
+                    "    void* oc_%d = *wj_cmc_ptr;\n"
+                    "    void* tc_%d = RD(void*, ec, OFF_EC_PER_TUPLE_MEM);\n"
+                    "    if (__builtin_expect(tc_%d != (void*)0, 1)) *wj_cmc_ptr = tc_%d;\n"
                     "    RD(u8, fc, OFF_FC_ISNULL) = 0;\n"
                     "    u8* fl = RD(u8*, fc, OFF_FC_FLINFO);\n"
                     "    void* fn = RD(void*, fl, OFF_FL_FNADDR);\n"
                     "    %s = warpjit_call_pgfn(fn, fc); %s = RD(u8, fc, OFF_FC_ISNULL);\n"
-                    "    warpjit_mcxt_restore(oc_%d);\n"
-                    "  }\n", i, rv, rn, i);
+                    "    *wj_cmc_ptr = oc_%d;\n"
+                    "  }\n", i, i, i, i, rv, rn, i);
                 break;
 
 #if WARPJIT_HAS_AGG_STRICT_ARGS_1
@@ -1944,11 +2135,13 @@ warpjit_expr_emit_function(
                             b, op->d.agg_trans.pertrans->transfn_oid, i);
                     }
 
-                    /* Switch CurrentMemoryContext to short-lived per-tuple tmpcontext so
+                    /* Switch CurrentMemoryContext inline to per-tuple tmpcontext so
                      * transfn temporary allocations (NUMERIC/text/JSONB/array) never leak
                      * into ExecutorState across millions of rows. */
                     warpjit_buf_printf(b,
-                        "      void* oc_%d = warpjit_mcxt_switch_tmp(ec);\n"
+                        "      void* oc_%d = *wj_cmc_ptr;\n"
+                        "      void* tc_%d = RD(void*, ec, OFF_EC_PER_TUPLE_MEM);\n"
+                        "      if (__builtin_expect(tc_%d != (void*)0, 1)) *wj_cmc_ptr = tc_%d;\n"
                         "      RD(u8*, agg_%d, OFF_AGG_CURCTX) = RD(u8*, STEP(%d), OFF_ST_AGG_TR_CTX);\n"
                         "      RD(int, agg_%d, OFF_AGG_CURSET) = %d;\n"
                         "      RD(u8*, agg_%d, OFF_AGG_CURPT) = pt_%d;\n"
@@ -1958,7 +2151,7 @@ warpjit_expr_emit_function(
                         "      void* tfn_%d = RD(void*, pt_%d, OFF_PT_TRANSFN_ADDR);\n"
                         "      Datum nv_%d = warpjit_call_pgfn(tfn_%d, fc_%d);\n"
                         "      u8 nn_%d = RD(u8, fc_%d, OFF_FC_ISNULL);\n",
-                        i,
+                        i, i, i, i,
                         i, i, i, op->d.agg_trans.setno, i, i,
                         i, i, i, i, i,
                         i, i, i, i, i, i, i);
@@ -1976,14 +2169,18 @@ warpjit_expr_emit_function(
                     warpjit_buf_printf(b,
                         "      RD(Datum, pg_%d, OFF_PG_TVAL) = nv_%d;\n"
                         "      RD(u8, pg_%d, OFF_PG_TNULL) = nn_%d;\n"
-                        "      warpjit_mcxt_restore(oc_%d);\n",
+                        "      *wj_cmc_ptr = oc_%d;\n",
                         i, i, i, i, i);
 
                     if (has_extrema_guard)
                         warpjit_buf_puts(b, "      }\n");
                 }
 
-                warpjit_buf_puts(b, "    }\n  }\n");
+                warpjit_buf_puts(b, "    }\n");
+                if (pl->clear_arg1_after)
+                    warpjit_buf_printf(b,
+                        "    RD(Datum, fc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL) = 0;\n", i);
+                warpjit_buf_puts(b, "  }\n");
                 break;
             }
 

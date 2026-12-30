@@ -1144,6 +1144,22 @@ warpjit_eval_pending_first(ExprState *state, ExprContext *econtext, bool *isNull
 
                     if (mod)
                     {
+                        void *bind_sym = g_api.sym(mod, "wj_bind_host");
+                        if (!bind_sym)
+                        {
+                            elog(DEBUG1, "warpjit: loaded WJIT module missing wj_bind_host export");
+                            g_api.unload(mod);
+                            mod = NULL;
+                        }
+                        else
+                        {
+                            void (*bind_fn)(void **) = (void (*)(void **)) (uintptr_t) bind_sym;
+                            bind_fn((void **) &CurrentMemoryContext);
+                        }
+                    }
+
+                    if (mod)
+                    {
                         WarpJitModBox *box = (WarpJitModBox *) calloc(1, sizeof(WarpJitModBox));
                         if (!box)
                         {
