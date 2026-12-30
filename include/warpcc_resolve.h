@@ -9,12 +9,34 @@
 #define PG_WARP_WARPCC_RESOLVE_H
 
 #include <dlfcn.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+static inline bool
+pg_warp_sibling_path_from(const char *fname, const char *rel_suffix, char *out, size_t out_sz)
+{
+    if (!fname || !fname[0] || !rel_suffix || !out || out_sz < 16)
+        return false;
+
+    const char *slash = strrchr(fname, '/');
+    if (!slash)
+        return false;
+
+    size_t dlen = (size_t) (slash - fname);
+    size_t slen = strlen(rel_suffix);
+    if (dlen + 1 + slen + 1 > out_sz)
+        return false;
+
+    memcpy(out, fname, dlen);
+    out[dlen] = '/';
+    memcpy(out + dlen + 1, rel_suffix, slen + 1);
+    return true;
+}
 
 static inline bool
 pg_warp_sibling_path(const void *fn_addr, const char *rel_suffix, char *out, size_t out_sz)
@@ -25,19 +47,13 @@ pg_warp_sibling_path(const void *fn_addr, const char *rel_suffix, char *out, siz
     if (dladdr(fn_addr, &dli) == 0 || !dli.dli_fname || !dli.dli_fname[0])
         return false;
 
-    const char *slash = strrchr(dli.dli_fname, '/');
-    if (!slash)
-        return false;
+    char real_buf[PATH_MAX];
+    if (realpath(dli.dli_fname, real_buf) != NULL &&
+        pg_warp_sibling_path_from(real_buf, rel_suffix, out, out_sz) &&
+        access(out, F_OK) == 0)
+        return true;
 
-    size_t dlen = (size_t) (slash - dli.dli_fname);
-    size_t slen = strlen(rel_suffix);
-    if (dlen + 1 + slen + 1 > out_sz)
-        return false;
-
-    memcpy(out, dli.dli_fname, dlen);
-    out[dlen] = '/';
-    memcpy(out + dlen + 1, rel_suffix, slen + 1);
-    return true;
+    return pg_warp_sibling_path_from(dli.dli_fname, rel_suffix, out, out_sz);
 }
 
 static inline const char *
@@ -52,6 +68,9 @@ pg_warp_resolve_warpcc_bin(const void *fn_addr, char *buf, size_t buf_sz)
         return env;
 
     if (pg_warp_sibling_path(fn_addr, "../bin/warpcc", buf, buf_sz) && access(buf, X_OK) == 0)
+        return buf;
+
+    if (pg_warp_sibling_path(fn_addr, "../../bin/warpcc", buf, buf_sz) && access(buf, X_OK) == 0)
         return buf;
 
     if (pg_warp_sibling_path(fn_addr, "warpcc", buf, buf_sz) && access(buf, X_OK) == 0)

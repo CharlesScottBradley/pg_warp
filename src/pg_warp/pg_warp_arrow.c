@@ -499,6 +499,8 @@ typedef struct ColBuilder
     bool     has_out_fn;
     bool     not_null;
     bool     has_non_ascii;
+    bool     soft_fail_unsupported;
+    bool     unsupported_hit;
 
     ByteVec  valid;
     ByteVec  data;
@@ -749,9 +751,16 @@ col_builder_append(ColBuilder *c, int64_t row_idx, Datum val, bool isnull)
             {
                 DateADT pd = DatumGetDateADT(val);
                 if (DATE_NOT_FINITE(pd))
+                {
+                    if (c->soft_fail_unsupported)
+                    {
+                        c->unsupported_hit = true;
+                        return false;
+                    }
                     ereport(ERROR,
                             (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                              errmsg("pg_warp: DATE infinity/-infinity is not supported in columnar mirrors")));
+                }
                 d = (int32_t) pd + PG_WARP_EPOCH_DAYS_OFFSET;
             }
             memcpy(c->data.data + c->data.len, &d, sizeof(int32_t));
@@ -768,9 +777,16 @@ col_builder_append(ColBuilder *c, int64_t row_idx, Datum val, bool isnull)
             {
                 Timestamp pts = DatumGetTimestamp(val);
                 if (TIMESTAMP_NOT_FINITE(pts))
+                {
+                    if (c->soft_fail_unsupported)
+                    {
+                        c->unsupported_hit = true;
+                        return false;
+                    }
                     ereport(ERROR,
                             (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                              errmsg("pg_warp: TIMESTAMP infinity/-infinity is not supported in columnar mirrors")));
+                }
                 ts = (int64_t) pts + PG_WARP_EPOCH_USECS_OFFSET;
             }
             memcpy(c->data.data + c->data.len, &ts, sizeof(int64_t));
@@ -788,9 +804,16 @@ col_builder_append(ColBuilder *c, int64_t row_idx, Datum val, bool isnull)
                 bool  ok = parse_decimal_to_i128(s, c->dec_scale, &v);
                 pfree(s);
                 if (!ok)
+                {
+                    if (c->soft_fail_unsupported)
+                    {
+                        c->unsupported_hit = true;
+                        return false;
+                    }
                     ereport(ERROR,
                             (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                              errmsg("pg_warp: NUMERIC NaN/Infinity or out-of-range decimal is not supported in DECIMAL128 mirrors")));
+                }
             }
             memcpy(c->data.data + c->data.len, &v, sizeof(__int128));
             c->data.len += sizeof(__int128);
@@ -896,6 +919,11 @@ col_builder_append(ColBuilder *c, int64_t row_idx, Datum val, bool isnull)
                 {
                     if (arr_detoasted)
                         pfree(arr);
+                    if (c->soft_fail_unsupported)
+                    {
+                        c->unsupported_hit = true;
+                        return false;
+                    }
                     ereport(ERROR,
                             (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                              errmsg("pg_warp: multi-dimensional or non-1-based arrays are not supported in columnar mirrors")));
@@ -1206,6 +1234,8 @@ struct PgWarpArrowBatchBuilder
     ColBuilder             *cols;
     int64_t                 n_rows;
     bool                    finalized;
+    bool                    soft_fail_unsupported;
+    bool                    unsupported_hit;
     ArrowBuilderCleanupArg *cleanup_arg;
 };
 
@@ -1350,7 +1380,11 @@ pg_warp_arrow_batch_append_values(
     {
         int ai = b->att_map[c];
         if (!col_builder_append(&b->cols[c], b->n_rows, values[ai], isnull[ai]))
+        {
+            if (b->cols[c].unsupported_hit)
+                b->unsupported_hit = true;
             return false;
+        }
     }
     b->n_rows++;
     return true;
@@ -1400,6 +1434,22 @@ int64
 pg_warp_arrow_batch_num_rows(const PgWarpArrowBatchBuilder *b)
 {
     return b ? (int64) b->n_rows : 0;
+}
+
+void
+pg_warp_arrow_batch_set_soft_fail(PgWarpArrowBatchBuilder *b, bool soft_fail)
+{
+    if (!b)
+        return;
+    b->soft_fail_unsupported = soft_fail;
+    for (int i = 0; i < b->n_cols; i++)
+        b->cols[i].soft_fail_unsupported = soft_fail;
+}
+
+bool
+pg_warp_arrow_batch_unsupported_hit(const PgWarpArrowBatchBuilder *b)
+{
+    return b ? b->unsupported_hit : false;
 }
 
 bool
@@ -1939,6 +1989,58 @@ scan_one_projected_leaf(
     return ok;
 }
 
+static bool
+scan_one_projected_child_oid(
+    Oid                      cid,
+    TupleDesc                parent_desc,
+    TupleTableSlot          *parent_slot,
+    Snapshot                 use_snap,
+    PgWarpArrowBatchBuilder *b,
+    int                      max_attnum,
+    int64                    max_rows,
+    int64                   *rows_seen,
+    bool                    *out_exceeded_limit,
+    bool                    *out_unsupported,
+    char                    *err_buf,
+    size_t                   err_sz)
+{
+    /* find_all_inheritors already acquired AccessShareLock on cid */
+    Relation      volatile lr = table_open(cid, NoLock);
+    volatile bool ok = true;
+
+    PG_TRY();
+    {
+        char lrk = lr->rd_rel->relkind;
+        if (lrk == RELKIND_FOREIGN_TABLE)
+        {
+            if (out_unsupported)
+                *out_unsupported = true;
+            ok = false;
+            if (err_buf && err_sz > 0)
+                snprintf(err_buf, err_sz, "foreign table partition unsupported in hybrid scan");
+        }
+        else if (lrk == RELKIND_RELATION)
+        {
+            bool leaf_ok = scan_one_projected_leaf(
+                lr, parent_desc, parent_slot, use_snap, b, max_attnum, max_rows,
+                rows_seen, out_exceeded_limit, err_buf, err_sz);
+            if (!leaf_ok)
+            {
+                if (b && pg_warp_arrow_batch_unsupported_hit(b) && out_unsupported)
+                    *out_unsupported = true;
+                ok = false;
+            }
+        }
+    }
+    PG_FINALLY();
+    {
+        table_close(lr, NoLock);
+    }
+    PG_END_TRY();
+
+    return ok;
+}
+
 bool
 pg_warp_arrow_scan_projected_snapshot(
     Oid                 relid,
@@ -1950,11 +2052,14 @@ pg_warp_arrow_scan_projected_snapshot(
     struct ArrowArray  *out_array,
     int64              *out_rows,
     bool               *out_exceeded_limit,
+    bool               *out_unsupported,
     char               *err_buf,
     size_t              err_sz)
 {
     if (out_exceeded_limit)
         *out_exceeded_limit = false;
+    if (out_unsupported)
+        *out_unsupported = false;
     if (out_rows)
         *out_rows = 0;
 
@@ -1965,112 +2070,111 @@ pg_warp_arrow_scan_projected_snapshot(
         return false;
     }
 
-    Relation          rel = table_open(relid, AccessShareLock);
-    TupleDesc         tupdesc = RelationGetDescr(rel);
-    volatile Snapshot use_snap = snap ? snap : GetActiveSnapshot();
-    char              rk = rel->rd_rel->relkind;
-    volatile bool     ok = true;
-    int64             rows_seen = 0;
-
-    int  *att_indices = NULL;
-    int   max_attnum = 0;
-    if (n_attnums > 0 && attnums_1based != NULL)
-    {
-        att_indices = (int *) palloc((size_t) n_attnums * sizeof(int));
-        for (int k = 0; k < n_attnums; k++)
-        {
-            int a1 = attnums_1based[k];
-            if (a1 <= 0 || a1 > tupdesc->natts)
-            {
-                pfree(att_indices);
-                table_close(rel, NoLock);
-                if (err_buf && err_sz > 0)
-                    snprintf(err_buf, err_sz, "invalid projected attnum %d", a1);
-                return false;
-            }
-            att_indices[k] = a1 - 1;
-            if (a1 > max_attnum)
-                max_attnum = a1;
-        }
-    }
-
-    int64 est_rows = 256;
-    if (rel->rd_rel && rel->rd_rel->reltuples > 0.0f)
-    {
-        double rt = (double) rel->rd_rel->reltuples * 1.05;
-        if (rt > (double) max_rows)
-            rt = (double) max_rows;
-        if (rt > 256.0)
-            est_rows = (int64) rt;
-    }
-
-    PgWarpArrowBatchBuilder *b = NULL;
-    TupleTableSlot          *parent_slot = NULL;
-    if (n_attnums > 0)
-    {
-        b = pg_warp_arrow_batch_create(tupdesc, att_indices, n_attnums, NULL, est_rows, err_buf, err_sz);
-        if (!b)
-        {
-            if (att_indices)
-                pfree(att_indices);
-            table_close(rel, NoLock);
-            return false;
-        }
-        if (rk == RELKIND_PARTITIONED_TABLE)
-            parent_slot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsVirtual);
-    }
+    Relation                 volatile rel = NULL;
+    int                     *volatile att_indices = NULL;
+    PgWarpArrowBatchBuilder *volatile b = NULL;
+    TupleTableSlot          *volatile parent_slot = NULL;
+    volatile Snapshot        use_snap = snap ? snap : GetActiveSnapshot();
+    volatile bool            ok = true;
+    int64                    rows_seen = 0;
 
     PG_TRY();
     {
-        if (rk == RELKIND_PARTITIONED_TABLE)
+        rel = table_open(relid, AccessShareLock);
+        TupleDesc tupdesc = RelationGetDescr(rel);
+        char      rk = rel->rd_rel->relkind;
+
+        if (rk == RELKIND_MATVIEW && !RelationIsPopulated(rel))
         {
-            List     *children = find_all_inheritors(relid, AccessShareLock, NULL);
-            ListCell *lc;
-            foreach(lc, children)
+            if (out_unsupported)
+                *out_unsupported = true;
+            ok = false;
+        }
+
+        int max_attnum = 0;
+        if (ok && n_attnums > 0 && attnums_1based != NULL)
+        {
+            att_indices = (int *) palloc((size_t) n_attnums * sizeof(int));
+            for (int k = 0; k < n_attnums; k++)
             {
-                Oid cid = lfirst_oid(lc);
-                if (cid == relid)
-                    continue;
-                Relation lr = table_open(cid, AccessShareLock);
-                char     lrk = lr->rd_rel->relkind;
-                if (lrk == RELKIND_FOREIGN_TABLE)
+                int a1 = attnums_1based[k];
+                if (a1 <= 0 || a1 > tupdesc->natts)
                 {
-                    table_close(lr, NoLock);
-                    ok = false;
                     if (err_buf && err_sz > 0)
-                        snprintf(err_buf, err_sz, "foreign table partition unsupported in hybrid scan");
+                        snprintf(err_buf, err_sz, "invalid projected attnum %d", a1);
+                    ok = false;
                     break;
                 }
-                if (lrk == RELKIND_RELATION)
+                att_indices[k] = a1 - 1;
+                if (a1 > max_attnum)
+                    max_attnum = a1;
+            }
+        }
+
+        if (ok && n_attnums > 0)
+        {
+            int64 est_rows = 256;
+            if (rel->rd_rel && rel->rd_rel->reltuples > 0.0f)
+            {
+                double rt = (double) rel->rd_rel->reltuples * 1.05;
+                if (rt > (double) max_rows)
+                    rt = (double) max_rows;
+                if (rt > 256.0)
+                    est_rows = (int64) rt;
+            }
+
+            b = pg_warp_arrow_batch_create(tupdesc, att_indices, n_attnums, NULL, est_rows, err_buf, err_sz);
+            if (!b)
+            {
+                ok = false;
+            }
+            else
+            {
+                /* Soft-fail special values (DATE/TIMESTAMP +/-inf, NUMERIC NaN/Inf, multi-dim
+                 * arrays) so hybrid scans fall back silently to native PG instead of raising ERROR. */
+                pg_warp_arrow_batch_set_soft_fail(b, true);
+                if (rk == RELKIND_PARTITIONED_TABLE)
+                    parent_slot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsVirtual);
+            }
+        }
+
+        if (ok)
+        {
+            if (rk == RELKIND_PARTITIONED_TABLE)
+            {
+                List     *children = find_all_inheritors(relid, AccessShareLock, NULL);
+                ListCell *lc;
+                foreach(lc, children)
                 {
-                    bool leaf_ok = scan_one_projected_leaf(
-                        lr, tupdesc, parent_slot, use_snap, b, max_attnum, max_rows,
-                        &rows_seen, out_exceeded_limit, err_buf, err_sz);
-                    table_close(lr, NoLock);
-                    if (!leaf_ok)
+                    Oid cid = lfirst_oid(lc);
+                    if (cid == relid)
+                        continue;
+                    if (!scan_one_projected_child_oid(
+                            cid, tupdesc, parent_slot, use_snap, b, max_attnum, max_rows,
+                            &rows_seen, out_exceeded_limit, out_unsupported, err_buf, err_sz))
                     {
                         ok = false;
                         break;
                     }
                 }
-                else
-                {
-                    table_close(lr, NoLock);
-                }
+                list_free(children);
             }
-            list_free(children);
-        }
-        else if (rk == RELKIND_RELATION || rk == RELKIND_MATVIEW)
-        {
-            ok = scan_one_projected_leaf(
-                rel, tupdesc, NULL, use_snap, b, max_attnum, max_rows,
-                &rows_seen, out_exceeded_limit, err_buf, err_sz);
-        }
-        else
-        {
-            ok = false;
-            if (err_buf && err_sz > 0)
-                snprintf(err_buf, err_sz, "unsupported relation kind for projected Arrow scan");
+            else if (rk == RELKIND_RELATION || rk == RELKIND_MATVIEW)
+            {
+                ok = scan_one_projected_leaf(
+                    rel, tupdesc, NULL, use_snap, b, max_attnum, max_rows,
+                    &rows_seen, out_exceeded_limit, err_buf, err_sz);
+                if (!ok && b && pg_warp_arrow_batch_unsupported_hit(b) && out_unsupported)
+                    *out_unsupported = true;
+            }
+            else
+            {
+                if (out_unsupported)
+                    *out_unsupported = true;
+                ok = false;
+                if (err_buf && err_sz > 0)
+                    snprintf(err_buf, err_sz, "unsupported relation kind for projected Arrow scan");
+            }
         }
 
         if (ok)
@@ -2089,7 +2193,8 @@ pg_warp_arrow_scan_projected_snapshot(
             pg_warp_arrow_batch_destroy(b);
         if (att_indices)
             pfree(att_indices);
-        table_close(rel, NoLock);
+        if (rel)
+            table_close(rel, NoLock);
     }
     PG_END_TRY();
 
@@ -2099,6 +2204,20 @@ pg_warp_arrow_scan_projected_snapshot(
 /* -------------------------------------------------------------------------
  * Arrow -> PostgreSQL TupleTableSlot conversion
  * ------------------------------------------------------------------------- */
+static inline DateADT
+arrow_unix_days_to_pg_date(int32_t unix_days)
+{
+    int64_t pg_d = (int64_t) unix_days - (int64_t) PG_WARP_EPOCH_DAYS_OFFSET;
+    if (pg_d < (int64_t) PG_INT32_MIN || pg_d > (int64_t) PG_INT32_MAX ||
+        DATE_NOT_FINITE((DateADT) pg_d) || !IS_VALID_DATE((DateADT) pg_d))
+    {
+        ereport(ERROR,
+                (errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
+                 errmsg("date out of range")));
+    }
+    return (DateADT) pg_d;
+}
+
 static bool
 arrow_is_null(const struct ArrowArray *a, int64_t idx)
 {
@@ -2397,7 +2516,7 @@ arrow_cell_to_pg_datum(
     if (target_typid == DATEOID && strcmp(fmt, "tdD") == 0 && ca->n_buffers >= 2 && ca->buffers[1])
     {
         int32_t d = ((const int32_t *) ca->buffers[1])[pos];
-        return DateADTGetDatum((DateADT) (d - PG_WARP_EPOCH_DAYS_OFFSET));
+        return DateADTGetDatum(arrow_unix_days_to_pg_date(d));
     }
     if (target_typid == UUIDOID && strcmp(fmt, "w:16") == 0 && ca->n_buffers >= 2 && ca->buffers[1])
     {
@@ -2570,8 +2689,8 @@ arrow_cell_to_pg_datum(
     }
     else if (strcmp(fmt, "tdD") == 0 && ca->n_buffers >= 2 && ca->buffers[1])
     {
-        int32_t d = ((const int32_t *) ca->buffers[1])[pos] - PG_WARP_EPOCH_DAYS_OFFSET;
-        heap_cstr = DatumGetCString(DirectFunctionCall1(date_out, DateADTGetDatum((DateADT) d)));
+        DateADT pd = arrow_unix_days_to_pg_date(((const int32_t *) ca->buffers[1])[pos]);
+        heap_cstr = DatumGetCString(DirectFunctionCall1(date_out, DateADTGetDatum(pd)));
         cstr = heap_cstr;
     }
     else if (strncmp(fmt, "tsu:", 4) == 0 && ca->n_buffers >= 2 && ca->buffers[1])
@@ -2754,8 +2873,8 @@ append_arrow_cell_json(StringInfo buf, const struct ArrowSchema *cs, const struc
     }
     if (strcmp(fmt, "tdD") == 0 && ca->n_buffers >= 2 && ca->buffers[1])
     {
-        int32_t d = ((const int32_t *) ca->buffers[1])[pos] - PG_WARP_EPOCH_DAYS_OFFSET;
-        char   *s = DatumGetCString(DirectFunctionCall1(date_out, DateADTGetDatum((DateADT) d)));
+        DateADT pd = arrow_unix_days_to_pg_date(((const int32_t *) ca->buffers[1])[pos]);
+        char   *s = DatumGetCString(DirectFunctionCall1(date_out, DateADTGetDatum(pd)));
         append_json_escaped_len(buf, s, strlen(s));
         pfree(s);
         return;

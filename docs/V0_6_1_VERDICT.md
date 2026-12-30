@@ -1,0 +1,52 @@
+# pg_warp v0.6.1 Red-Team Remediation Verdict
+
+This document records the security, correctness, lifecycle, and packaging remediation shipped in `WarpDB v2.2.1` and `pg_warp v0.6.1` (source-available under `MITNC-1.0`, SPDX `LicenseRef-MITNC-1.0`, not an OSI-approved open-source license). All prior locked benchmark artifacts (`results/v0_*.json`) and all existing benchmark graphics (`docs/pg_warp_launch_1_warpjit.{svg,png}`, `docs/pg_warp_v0_{1..6}_benchmarks.{svg,png}`) remain untouched.
+
+## Summary of Remediated Findings
+
+### Layer 1: WarpDB v2.2.1 (`libwarpdb` C ABI v2)
+
+All 19 verified findings from the post-v2.2.0 audit were resolved and released as `WarpDB v2.2.1`:
+
+- **Storage, WAL, and DML correctness**: gated `.warpdb` v4 `col_id` name-fallback strictly on legacy segments lacking `col_id` metadata; rejected aggregate, window, SRF, and subquery projections in the `DELETE ... WHERE EXISTS` key-probe fast path; added exact `MappedSegKeyCol` byte-length, `PhysEncoding::RAW` UUID, and validity-bitmap checks; bumped `wal_seq` on `WLD1`/`WLU1` appends for OCC detection; fixed correlated ungrouped-aggregate `EXISTS` handling and null `ParamValue` binding.
+- **Exact `DECIMAL128`, `ROUND_DECIMAL`, `SUM`, and `DATE32`**: removed the `[-18, 18]` `FLOAT64`/`NaN` cliff in `ROUND_DECIMAL`, enforced checked `unsigned __int128` upward-scale and negative-scale carry bounds across eval, JIT, and runtime helpers; added checked overflow trapping on `SUM(DECIMAL128)` accumulation and parallel merges; rejected `DATE32 + DATE32` and unbound `DATE32 - $1` specialization.
+- **First-class `WarpType::UUID` completeness**: fixed `GREATEST`/`LEAST`/`COALESCE`/`CASE` null UUID codegen, parameter specialization, string comparison and `needs_gs_arena` propagation, `UNION`/`INTERSECT`/`EXCEPT` UUID-to-VARCHAR formatting, Python `TableHandle.to_arrow()`, Parquet `LogicalType::UUID` Thrift field ID (`14`) and `DELTA_BYTE_ARRAY` decoding, `pgwire` OID `2950` text/binary parameters, multistage `uses_uuid` propagation, invalid UUID casts, and DDL `DEFAULT` validation.
+- **C ABI v2 guardrails and atomic `warpdb_export_parquet`**: added strictly additive `warpdb_export_parquet()` parsing a single read-only `SELECT`/`WITH` AST (`parse_query` + `Eof`) and writing atomically via `openat(O_CREAT | O_EXCL | O_NOFOLLOW, 0600)`, `fsync`, `fstatat(AT_SYMLINK_NOFOLLOW)`, and `renameat`; prevented `unregister_table()` resurrection and evicted v4/mmap caches; invalidated persistent workers on `memory_limit`/`temp_dir` changes; hardened `temp_dir` validation and spill file creation; enforced `memory_limit_bytes` strictly inside `warpdb_host_malloc`/`realloc` with proportional spill-buffer sizing.
+
+### Layer 2: pg_warp v0.6.1
+
+All 28 verified findings from the post-v0.6.0 audit were resolved at the root cause with zero hard link dependencies on `libwarpcc` or `libwarpdb` and zero warnings under `-Wall -Wextra -Werror`:
+
+- **Lakehouse export, path, and guardrail security (`pg_warp_srf.c`, `pg_warp_catalog.c`, `pg_warp_init.c`)**:
+  - Replaced `COPY (...) TO` interpolation in `warp.export_parquet()` with `pg_warp_execute_cancellable_export()` backed by `WarpDB v2.2.1`'s `warpdb_export_parquet()` C ABI plus a defense-in-depth lexical query validator (`SELECT`/`WITH` prefix, balanced parentheses, zero unquoted semicolons, comments, or dollar quotes). Fails closed on ABI builds lacking `warpdb_export_parquet`.
+  - Hardened `validate_lakehouse_path()` to reject `//`, trailing `/` on writes, control characters, remote URIs (`://`), existing non-regular write targets (symlinks, FIFOs, directories, sockets, devices), symlink reads via `lstat()`, and `$PGDATA` targets via canonical `realpath()` parent checks.
+  - Changed `pg_warp.memory_limit` to `PGC_SUSET`, failed closed on ABI v1 when `memory_limit` or `temp_dir` is set, validated `pg_warp.temp_dir` (`<= 512` bytes, no control chars, no `//`), created default `_spill` with mode `0700`, verified spill directory permissions and ownership via `lstat()` and `access(W_OK | X_OK)`, invalidated cached session `temp_dir` after `warp.warpdb_sql()` and `warp.warpdb_query_json()`, and moved `MakeSingleTupleTableSlot()` and `initStringInfo()` inside `PG_TRY()`.
+- **Preloaded backend lifecycle, concurrency admission, and advisor (`pg_warp_init.c`, `pg_warp_shmem.c`, `pg_warp_planner.c`, `sql/pg_warp--{0.6--0.6.1,0.6.1}.sql`)**:
+  - Moved `before_shmem_exit` and `on_proc_exit` registration out of postmaster `_PG_init()` into per-PID lazy `pg_warp_ensure_backend_exit_hooks()` so `on_exit_reset()` in forked children never wipes cleanup callbacks.
+  - Acquired shmem concurrency slots inside `PG_TRY()` after `registered` allocation, scanned all `active_queries[]` entries matching `MyProcPid` in `pg_warp_shmem_release_my_query_slot()` (also called on `pg_warp_tx_on_abort()`), capped `pg_warp.max_concurrent_queries` at `256` (`PG_WARP_MAX_CONCURRENT_SLOTS`), and added an atomic `live_active_queries` counter for unlimited mode.
+  - Hardened `warp.warpdb_mirrors()` and `warp.recommend_mirrors()` with `SET search_path = pg_catalog, warp`, schema-qualified `pg_catalog.*` references, `relpersistence = 'p'` and `relkind IN ('r', 'm')` filters, recursive partition-leaf rollup to root partitioned parents (excluding leaves with a mirrored ancestor), `pg_catalog.has_table_privilege(c.oid, 'SELECT')`, and `numeric`-clamped `estimated_scan_rows`.
+- **Deparser semantic certification, hybrid fallback, and Arrow readback (`pg_warp_arrow.c`, `pg_warp_deparse.c`, `pg_warp_planner.c`, `pg_warp_sync.c`)**:
+  - Added `soft_fail_unsupported` mode to `PgWarpArrowBatchBuilder` for `pg_warp_arrow_scan_projected_snapshot()` so `DATE`/`TIMESTAMP` infinity, `NUMERIC` `NaN`/`Infinity`, multi-dimensional arrays, and unpopulated materialized views in hybrid or `direct_scan` tables activate silent native PostgreSQL fallback instead of raising `ERROR`. Wrapped all `table_open()` calls in non-nested `PG_TRY`/`PG_FINALLY` helpers and rejected unpopulated materialized views across deparse, hybrid scan, and sync.
+  - Validated `IS_VALID_DATE` at all three `tdD` Arrow readback sites and bounded `DATE +/- int4` / `int4 + DATE` deparsing to constant offsets within `[-365000, 365000]`.
+  - Replaced `is_certified_numeric_subexpr()` with conservative `(precision, scale)` bounds propagation (`derive_certified_numeric_bounds()`), emitted explicit `CAST('...' AS DECIMAL(p, s))` for finite `NUMERIC` constants, declined `EXTRACT` inside `ROUND`, and required `(prec - scale) + max(0, dv) <= 37` for `ROUND(numeric, dv)`.
+  - Enforced post-deparse global ASCII invariance (`used_ascii_only_string_op` vs. `all_mirrors_ascii`), mixed per-column UUID ABI encoding version into `pg_warp_compute_schema_hash()`, guarded `UUIDOID` in `format_certified_pg_type()` and `NULL` constants in `deparse_const_impl()`, excluded system catalogs and internal `warp.*` tables from `direct_scan`, suppressed `pg_warp_planner_hook` during internal SPI, and added a runtime `direct_scan` toggle fallback in `warp_execute_now()`.
+- **Standalone `warpjit`, Docker, `install.sh`, and GHCR multi-arch release (`warpjit_host.c`, `warpcc_resolve.h`, `docker/Dockerfile`, `scripts/{install.sh,demo.py}`, `Makefile`, `.github/workflows/{ci,release}.yml`)**:
+  - Standardized `wj_uuid_cmp_fast` endianness checks on `#ifndef WORDS_BIGENDIAN` and expanded `tests/test_warpjit_correctness.py` to `276/276` tests (adding `NUMERIC MUL` scale/weight overflow and `DATE` `-INT32_MIN` / Julian min-max boundaries).
+  - Updated `docker/Dockerfile` with `SHELL ["/bin/bash", "-o", "pipefail", "-c"]`, dynamic `postgres --describe-config` probing for `output_plugin_libraries`, and root plus non-root `--user postgres` `pg_warp_demo` execution.
+  - Added `realpath()` sibling resolution plus `"../../bin/warpcc"` probing in `include/warpcc_resolve.h` (and `WARPCC_BIN` propagation when unset in `pg_warp_get_session()`), hardened `scripts/install.sh` (PG-major offline bundle validation, dangling `ln -sfn`, `--dry-run` symlink preview, `--uninstall --bin-dir`), probed `extension_control_path` in `scripts/demo.py`, and added `set -e;` plus missing-path fail-fast checks in `Makefile`.
+  - Pinned `WarpDB v2.2.1` SHA-256 digests (`darwin-arm64`, `linux-aarch64`, `linux-x86_64`) across CI, Docker, and Release workflows, and added native multi-arch GHCR Docker builds and OCI manifest publishing (`ghcr.io/charlesscottbradley/pg_warp:{16,17,18,v0.6.1-pg16,v0.6.1-pg17,v0.6.1-pg18,latest}`).
+
+## Verification Matrix
+
+| Target | Build & Link Check | Test & Smoke Results |
+| :--- | :--- | :--- |
+| **WarpDB v2.2.1** (macOS ARM64, ARM64 Linux, x86_64 Linux) | `0` warnings (`ftlc`, `clang++`, `g++`), zero external link deps | `797/797` macOS pytest, `796/797` Linux pytest (1 skipped), `24/24` red-team tests, `72/72` Mac UBSan, `72/72` Linux ASan+UBSan, Rust + Node pass, `6/6` CI green, `4/4` Release green |
+| **pg_warp v0.6.1 macOS ARM64 (PG 18.6)** | `0` warnings (`clang -Werror`), `otool -L` links `libSystem.B.dylib` only | `9/9` suites pass (`276/276` `warpjit`, bridge, incremental, `22/22` TPC-H deparse, v0.4, v0.5, v0.6, v0.6.1 red-team, `demo.py`) |
+| **pg_warp v0.6.1 ARM64 Linux Docker (PG 16, 17, 18)** | `0` warnings (`gcc -Werror`), `ldd` links `libc.so.6` only | `27/27` suites pass (`9/9` each on PG 16, PG 17, and PG 18) |
+| **Dockerfile Local Smoke (ARM64 Linux)** | Official Debian 13 Trixie `postgres:{16,17,18}` images | All 3 PG majors build and pass `pg_warp_demo` as both `root` and `--user postgres` (Debian 12 Bookworm builds cleanly and runs `warpjit`, while prebuilt `libwarpdb.so` requires `glibc >= 2.38`) |
+| **GitHub Actions CI & Release (`v0.6.1`)** | 8 CI jobs (incl. `linux-x86_64-pg18-asan-ubsan`), 7 tarballs + 6 native Docker builds + GHCR OCI manifests | Verified on `main` and tag `v0.6.1` |
+
+## Disclosures
+
+- Prebuilt Linux release archives and GHCR Docker images bundle `WarpDB v2.2.1` binaries built on Ubuntu 24.04 (`glibc >= 2.38`, `GLIBCXX_3.4.31+`), matching Ubuntu 24.04+, Debian 13 Trixie, and official `postgres:{16,17,18}` container images. Older Debian 12 Bookworm hosts (`glibc 2.36`) can install standalone `--warpjit-only` or compile `libwarpdb.so` from source.
+- Both `WarpDB` and `pg_warp` are source-available under `MITNC-1.0` (`LicenseRef-MITNC-1.0`), not OSI-approved open-source licenses. Bundled `warpcc v0.3.1` is MIT licensed and is an independent fork of Rysana's FTLC (`0.5.5`).

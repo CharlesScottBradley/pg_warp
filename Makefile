@@ -161,7 +161,7 @@ install: all
 	install -m 755 "$(WARPJIT_TARGET)" "$(DESTDIR)$(PG_PKGLIBDIR)/warpjit$(DLSUFFIX)"
 	install -m 755 "$(PGWARP_TARGET)" "$(DESTDIR)$(PG_PKGLIBDIR)/pg_warp$(DLSUFFIX)"
 	install -m 644 pg_warp.control "$(DESTDIR)$(PG_SHAREDIR)/extension/pg_warp.control"
-	for f in $(SQL_FILES); do \
+	set -e; for f in $(SQL_FILES); do \
 		install -m 644 "$$f" "$(DESTDIR)$(PG_SHAREDIR)/extension/$$(basename $$f)"; \
 	done
 
@@ -169,7 +169,7 @@ uninstall:
 	rm -f "$(DESTDIR)$(PG_PKGLIBDIR)/warpjit$(DLSUFFIX)" \
 	      "$(DESTDIR)$(PG_PKGLIBDIR)/pg_warp$(DLSUFFIX)" \
 	      "$(DESTDIR)$(PG_SHAREDIR)/extension/pg_warp.control"
-	for f in $(SQL_FILES); do \
+	set -e; for f in $(SQL_FILES); do \
 		rm -f "$(DESTDIR)$(PG_SHAREDIR)/extension/$$(basename $$f)"; \
 	done
 
@@ -179,7 +179,7 @@ ifeq ($(UNAME_S),Darwin)
 else
   DIST_OS_ARCH := linux-$(shell uname -m)
 endif
-DIST_VERSION ?= v0.6.0
+DIST_VERSION ?= v0.6.1
 DIST_DIR     ?= dist
 DIST_NAME    := pg_warp-$(DIST_VERSION)-pg$(PG_MAJOR)-$(DIST_OS_ARCH)
 
@@ -192,25 +192,31 @@ dist: all
 	install -m 755 "$(WARPJIT_TARGET)" "$(DIST_DIR)/$(DIST_NAME)/lib/warpjit$(DLSUFFIX)"
 	install -m 755 "$(PGWARP_TARGET)" "$(DIST_DIR)/$(DIST_NAME)/lib/pg_warp$(DLSUFFIX)"
 	install -m 644 pg_warp.control "$(DIST_DIR)/$(DIST_NAME)/share/extension/pg_warp.control"
-	for f in $(SQL_FILES); do \
+	set -e; for f in $(SQL_FILES); do \
 		install -m 644 "$$f" "$(DIST_DIR)/$(DIST_NAME)/share/extension/$$(basename $$f)"; \
 	done
+	printf '%s\n' "$(PG_MAJOR)" > "$(DIST_DIR)/$(DIST_NAME)/PG_MAJOR"
 	install -m 755 scripts/install.sh "$(DIST_DIR)/$(DIST_NAME)/install.sh"
 	install -m 644 LICENSE "$(DIST_DIR)/$(DIST_NAME)/licenses/LICENSE-pg_warp-MITNC-1.0"
 	install -m 644 README.md "$(DIST_DIR)/$(DIST_NAME)/README.md"
-	@if [ -n "$(WARPCC_JIT_LIB)" ] && [ -f "$(WARPCC_JIT_LIB)" ]; then \
+	@if [ -n "$(WARPCC_JIT_LIB)" ]; then \
+		test -f "$(WARPCC_JIT_LIB)" || { echo "ERROR: WARPCC_JIT_LIB not found: $(WARPCC_JIT_LIB)" >&2; exit 1; }; \
 		install -m 755 "$(WARPCC_JIT_LIB)" "$(DIST_DIR)/$(DIST_NAME)/lib/libwarpcc$(DLSUFFIX)"; \
 	fi
-	@if [ -n "$(WARPCC_BIN)" ] && [ -x "$(WARPCC_BIN)" ]; then \
+	@if [ -n "$(WARPCC_BIN)" ]; then \
+		test -x "$(WARPCC_BIN)" || { echo "ERROR: WARPCC_BIN not executable: $(WARPCC_BIN)" >&2; exit 1; }; \
 		install -m 755 "$(WARPCC_BIN)" "$(DIST_DIR)/$(DIST_NAME)/bin/warpcc"; \
 	fi
-	@if [ -n "$(WARPCC_LICENSE)" ] && [ -f "$(WARPCC_LICENSE)" ]; then \
+	@if [ -n "$(WARPCC_LICENSE)" ]; then \
+		test -f "$(WARPCC_LICENSE)" || { echo "ERROR: WARPCC_LICENSE not found: $(WARPCC_LICENSE)" >&2; exit 1; }; \
 		install -m 644 "$(WARPCC_LICENSE)" "$(DIST_DIR)/$(DIST_NAME)/licenses/LICENSE-warpcc-MIT"; \
 	fi
-	@if [ -n "$(WARPDB_LIB_PATH)" ] && [ -f "$(WARPDB_LIB_PATH)" ]; then \
+	@if [ -n "$(WARPDB_LIB_PATH)" ]; then \
+		test -f "$(WARPDB_LIB_PATH)" || { echo "ERROR: WARPDB_LIB_PATH not found: $(WARPDB_LIB_PATH)" >&2; exit 1; }; \
 		install -m 755 "$(WARPDB_LIB_PATH)" "$(DIST_DIR)/$(DIST_NAME)/lib/libwarpdb$(DLSUFFIX)"; \
 	fi
-	@if [ -n "$(WARPDB_LICENSE)" ] && [ -f "$(WARPDB_LICENSE)" ]; then \
+	@if [ -n "$(WARPDB_LICENSE)" ]; then \
+		test -f "$(WARPDB_LICENSE)" || { echo "ERROR: WARPDB_LICENSE not found: $(WARPDB_LICENSE)" >&2; exit 1; }; \
 		install -m 644 "$(WARPDB_LICENSE)" "$(DIST_DIR)/$(DIST_NAME)/licenses/LICENSE-warpdb-MITNC-1.0"; \
 	fi
 	tar -czf "$(DIST_DIR)/$(DIST_NAME).tar.gz" -C "$(DIST_DIR)" "$(DIST_NAME)"
@@ -225,6 +231,7 @@ test: all
 	python3 tests/test_v0_4_htap_partition_cancel.py
 	python3 tests/test_v0_5_redteam_hardening.py
 	python3 tests/test_v0_6_features.py
+	python3 tests/test_v0_6_1_redteam.py
 
 info:
 	@echo "PG_CONFIG     = $(PG_CONFIG)"

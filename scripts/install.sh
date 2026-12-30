@@ -11,7 +11,7 @@
 #   ./install.sh
 #   ./install.sh --warpjit-only
 #   ./install.sh --pg-config /usr/lib/postgresql/17/bin/pg_config
-#   ./install.sh --version v0.6.0 --dry-run
+#   ./install.sh --version v0.6.1 --dry-run
 #   ./install.sh --uninstall
 
 set -euo pipefail
@@ -174,7 +174,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
       if [ -L "$link_path" ]; then
         target="$(readlink "$link_path" || true)"
         case "$target" in
-          "${PG_BINDIR}/warpcc"|"${PG_PKGLIBDIR}/libwarpcc.${LIB_EXT}")
+          "${TARGET_BINDIR}/warpcc"|"${PG_BINDIR}/warpcc"|"${PG_PKGLIBDIR}/libwarpcc.${LIB_EXT}")
             run_cmd rm -f "$link_path"
             ;;
         esac
@@ -202,6 +202,16 @@ trap cleanup EXIT
 
 if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/lib/warpjit.${LIB_EXT}" ]; then
   BUNDLE_DIR="$SCRIPT_DIR"
+  BUNDLE_PG_MAJOR=""
+  if [ -f "${BUNDLE_DIR}/PG_MAJOR" ]; then
+    BUNDLE_PG_MAJOR="$(tr -d '[:space:]' < "${BUNDLE_DIR}/PG_MAJOR")"
+  else
+    BUNDLE_PG_MAJOR="$(basename "${BUNDLE_DIR}" | sed -n 's/.*-pg\([0-9][0-9]*\)-.*/\1/p')"
+  fi
+  if [ -n "$BUNDLE_PG_MAJOR" ] && [ "$BUNDLE_PG_MAJOR" != "$PG_MAJOR" ]; then
+    echo "ERROR: Offline bundle targets PostgreSQL ${BUNDLE_PG_MAJOR}, but selected pg_config is PostgreSQL ${PG_MAJOR} (${PG_VER_RAW})." >&2
+    exit 1
+  fi
   echo "Using offline bundle: ${BUNDLE_DIR}"
 else
   if ! command -v curl >/dev/null 2>&1; then
@@ -296,7 +306,16 @@ if [ "$WARPJIT_ONLY" -eq 0 ]; then
 fi
 
 # Convenience symlinks so libwarpdb and system shells resolve warpcc + libwarpcc without env vars
-if [ "$NO_SYMLINKS" -eq 0 ] && [ -z "$DESTDIR_VAL" ] && [ -x "${DST_BINDIR}/warpcc" ]; then
+HAVE_WARPCC=0
+if [ -x "${DST_BINDIR}/warpcc" ] || { [ "$DRY_RUN" -eq 1 ] && [ -f "${BUNDLE_DIR}/bin/warpcc" ]; }; then
+  HAVE_WARPCC=1
+fi
+HAVE_LIBWARPCC=0
+if [ -f "${DST_PKGLIB}/libwarpcc.${LIB_EXT}" ] || { [ "$DRY_RUN" -eq 1 ] && [ -f "${BUNDLE_DIR}/lib/libwarpcc.${LIB_EXT}" ]; }; then
+  HAVE_LIBWARPCC=1
+fi
+
+if [ "$NO_SYMLINKS" -eq 0 ] && [ -z "$DESTDIR_VAL" ] && [ "$HAVE_WARPCC" -eq 1 ]; then
   if [ "$OS_ARCH" = "darwin-arm64" ]; then
     SYS_BIN="/opt/homebrew/bin"
     SYS_LIB="/opt/homebrew/lib"
@@ -305,11 +324,16 @@ if [ "$NO_SYMLINKS" -eq 0 ] && [ -z "$DESTDIR_VAL" ] && [ -x "${DST_BINDIR}/warp
     SYS_LIB="/usr/local/lib"
   fi
 
-  if [ -d "$SYS_BIN" ] && [ -w "$SYS_BIN" ] && [ ! -e "${SYS_BIN}/warpcc" ]; then
-    run_cmd ln -s "${DST_BINDIR}/warpcc" "${SYS_BIN}/warpcc"
+  if [ -d "$SYS_BIN" ] && [ -w "$SYS_BIN" ]; then
+    if [ ! -e "${SYS_BIN}/warpcc" ]; then
+      # Also cleanly replace any dangling symlink at ${SYS_BIN}/warpcc
+      run_cmd ln -sfn "${DST_BINDIR}/warpcc" "${SYS_BIN}/warpcc"
+    fi
   fi
-  if [ -f "${DST_PKGLIB}/libwarpcc.${LIB_EXT}" ] && [ -d "$SYS_LIB" ] && [ -w "$SYS_LIB" ] && [ ! -e "${SYS_LIB}/libwarpcc.${LIB_EXT}" ]; then
-    run_cmd ln -s "${DST_PKGLIB}/libwarpcc.${LIB_EXT}" "${SYS_LIB}/libwarpcc.${LIB_EXT}"
+  if [ "$HAVE_LIBWARPCC" -eq 1 ] && [ -d "$SYS_LIB" ] && [ -w "$SYS_LIB" ]; then
+    if [ ! -e "${SYS_LIB}/libwarpcc.${LIB_EXT}" ]; then
+      run_cmd ln -sfn "${DST_PKGLIB}/libwarpcc.${LIB_EXT}" "${SYS_LIB}/libwarpcc.${LIB_EXT}"
+    fi
   fi
 fi
 
@@ -327,7 +351,7 @@ if [ "$WARPJIT_ONLY" -eq 0 ]; then
   # Optional for continuous logical WAL mirror sync:
   # wal_level = logical
   # max_replication_slots = 8
-  # output_plugin_libraries = 'pgoutput, test_decoding, pg_warp'  # PG 18.6+
+  # output_plugin_libraries = 'pgoutput, test_decoding, pg_warp'  # PG 16.15+ / 17.11+ / 18.6+
 
 Then inside psql:
   CREATE EXTENSION pg_warp;

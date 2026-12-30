@@ -17,6 +17,7 @@
 #include "utils/builtins.h"
 #include "utils/jsonb.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -66,6 +67,8 @@ pg_warp_sql_srf(PG_FUNCTION_ARGS)
     pg_warp_sync_all_fresh_mirrors_in_session(sess);
 
     warpdb_result_t *res = pg_warp_execute_cancellable(sess, query, "{}");
+    /* Arbitrary SQL in warpdb_sql() may modify session settings; force temp_dir re-sync next call */
+    pg_warp_invalidate_session_temp_dir();
     if (!res)
     {
         ereport(ERROR,
@@ -88,10 +91,11 @@ pg_warp_sql_srf(PG_FUNCTION_ARGS)
                  errmsg("pg_warp: warpdb_result_export_arrow failed: %s", err)));
     }
 
-    TupleTableSlot *slot = MakeSingleTupleTableSlot(rsinfo->setDesc, &TTSOpsVirtual);
+    TupleTableSlot *volatile slot = NULL;
 
     PG_TRY();
     {
+        slot = MakeSingleTupleTableSlot(rsinfo->setDesc, &TTSOpsVirtual);
         for (int64_t r = 0; r < array.length; r++)
         {
             CHECK_FOR_INTERRUPTS();
@@ -101,7 +105,8 @@ pg_warp_sql_srf(PG_FUNCTION_ARGS)
     }
     PG_FINALLY();
     {
-        ExecDropSingleTupleTableSlot(slot);
+        if (slot)
+            ExecDropSingleTupleTableSlot(slot);
         pg_warp_arrow_release(&schema, &array);
         api->result_free_fn(res);
     }
@@ -129,6 +134,7 @@ pg_warp_query_json(PG_FUNCTION_ARGS)
     pg_warp_sync_all_fresh_mirrors_in_session(sess);
 
     warpdb_result_t *res = pg_warp_execute_cancellable(sess, query, "{}");
+    pg_warp_invalidate_session_temp_dir();
     if (!res)
     {
         ereport(ERROR,
@@ -243,9 +249,11 @@ pg_warp_explain(PG_FUNCTION_ARGS)
     }
 
     StringInfoData out;
-    initStringInfo(&out);
+    out.data = NULL;
+    out.len = 0;
     PG_TRY();
     {
+        initStringInfo(&out);
         if (schema.n_children >= 1 && array.n_children >= 1 &&
             schema.children && array.children &&
             schema.children[0] && array.children[0] &&
@@ -441,6 +449,19 @@ append_sql_single_quoted(StringInfo buf, const char *s)
     appendStringInfoChar(buf, '\'');
 }
 
+static bool
+path_equals_or_inside(const char *path, const char *root)
+{
+    size_t rlen = strlen(root);
+    if (rlen == 0)
+        return false;
+    while (rlen > 1 && root[rlen - 1] == '/')
+        rlen--;
+    if (strncmp(path, root, rlen) != 0)
+        return false;
+    return (path[rlen] == '\0' || path[rlen] == '/');
+}
+
 static void
 validate_lakehouse_path(const char *path, bool is_write, const char *fn_name)
 {
@@ -455,6 +476,12 @@ validate_lakehouse_path(const char *path, bool is_write, const char *fn_name)
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                  errmsg("pg_warp: path must not be empty in warp.%s()", fn_name)));
 
+    size_t plen_total = strlen(path);
+    if (plen_total >= PATH_MAX)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("pg_warp: path exceeds PATH_MAX in warp.%s()", fn_name)));
+
     for (const unsigned char *p = (const unsigned char *) path; *p; p++)
     {
         if (*p < 0x20U || *p == 0x7FU)
@@ -463,56 +490,213 @@ validate_lakehouse_path(const char *path, bool is_write, const char *fn_name)
                      errmsg("pg_warp: control characters are forbidden in path")));
     }
 
+    if (strstr(path, "://") != NULL)
+        ereport(ERROR,
+                (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                 errmsg("pg_warp: remote URIs are not permitted in warp.%s()", fn_name)));
+
+    if (strstr(path, "//") != NULL)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("pg_warp: '//' segments are forbidden in warp.%s()", fn_name)));
+
     if (strstr(path, "/../") != NULL ||
         strcmp(path, "..") == 0 ||
         strncmp(path, "../", 3) == 0 ||
-        (strlen(path) >= 3 && strcmp(path + strlen(path) - 3, "/..") == 0))
+        (plen_total >= 3 && strcmp(path + plen_total - 3, "/..") == 0))
     {
         ereport(ERROR,
                 (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
                  errmsg("pg_warp: '..' path traversal segments are forbidden in warp.%s()", fn_name)));
     }
 
-    bool is_url = (strncmp(path, "http://", 7) == 0 ||
-                   strncmp(path, "https://", 8) == 0 ||
-                   strncmp(path, "s3://", 5) == 0);
+    if (path[0] != '/')
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("pg_warp: warp.%s() requires an absolute local filesystem path", fn_name)));
+
     if (is_write)
     {
-        if (is_url || path[0] != '/')
+        if (path[plen_total - 1] == '/')
             ereport(ERROR,
                     (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                     errmsg("pg_warp: warp.%s() requires an absolute local filesystem path", fn_name)));
+                     errmsg("pg_warp: write path must not end with '/' in warp.%s()", fn_name)));
 
-        /* Reject writing directly onto an existing symlink target */
+        /* Reject existing non-regular write targets (symlinks, FIFOs, dirs, sockets, devices) */
+        struct stat st;
+        if (lstat(path, &st) == 0)
+        {
+            if (S_ISLNK(st.st_mode))
+                ereport(ERROR,
+                        (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                         errmsg("pg_warp: refusing to overwrite symbolic link in warp.%s()", fn_name)));
+            if (!S_ISREG(st.st_mode))
+                ereport(ERROR,
+                        (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                         errmsg("pg_warp: refusing to write to non-regular file target in warp.%s()", fn_name)));
+        }
+        else if (errno != ENOENT)
+        {
+            ereport(ERROR,
+                    (errcode(ERRCODE_IO_ERROR),
+                     errmsg("pg_warp: cannot stat target path in warp.%s(): %m", fn_name)));
+        }
+
+        /* Canonicalize existing parent directory and block writes inside $PGDATA */
+        const char *slash = strrchr(path, '/');
+        char       *parent = NULL;
+        if (!slash || slash == path)
+            parent = pstrdup("/");
+        else
+        {
+            size_t dlen = (size_t) (slash - path);
+            parent = (char *) palloc(dlen + 1);
+            memcpy(parent, path, dlen);
+            parent[dlen] = '\0';
+        }
+
+        char  real_parent[PATH_MAX];
+        char *rp = realpath(parent, real_parent);
+        pfree(parent);
+        if (!rp)
+            ereport(ERROR,
+                    (errcode(ERRCODE_IO_ERROR),
+                     errmsg("pg_warp: parent directory does not exist in warp.%s()", fn_name)));
+
+        struct stat pst;
+        if (stat(real_parent, &pst) != 0 || !S_ISDIR(pst.st_mode))
+            ereport(ERROR,
+                    (errcode(ERRCODE_IO_ERROR),
+                     errmsg("pg_warp: parent path is not a directory in warp.%s()", fn_name)));
+
+        if (DataDir && DataDir[0])
+        {
+            char real_data[PATH_MAX];
+            if (realpath(DataDir, real_data) != NULL &&
+                path_equals_or_inside(real_parent, real_data))
+            {
+                ereport(ERROR,
+                        (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                         errmsg("pg_warp: refusing to write inside PostgreSQL data directory in warp.%s()", fn_name)));
+            }
+        }
+    }
+    else
+    {
         struct stat st;
         if (lstat(path, &st) == 0 && S_ISLNK(st.st_mode))
             ereport(ERROR,
                     (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-                     errmsg("pg_warp: refusing to overwrite symbolic link in warp.%s()", fn_name)));
+                     errmsg("pg_warp: refusing to follow symbolic link in warp.%s()", fn_name)));
+    }
+}
 
-        /* Verify parent directory exists and is not a symlink */
-        const char *slash = strrchr(path, '/');
-        if (slash && slash > path)
+/*
+ * Defense-in-depth lexical check for warp.export_parquet(): ensures the query
+ * begins with SELECT or WITH, has balanced parentheses, and contains no
+ * unquoted semicolons, comments, or dollar-quoted blocks. WarpDB v2.2.1's
+ * warpdb_export_parquet() additionally parses strictly as a single SELECT AST.
+ */
+static void
+validate_export_select_sql(const char *sql)
+{
+    const char *p = sql;
+    while (*p && isspace((unsigned char) *p))
+        p++;
+
+    bool starts_select = (pg_strncasecmp(p, "SELECT", 6) == 0 &&
+                          (p[6] == '\0' || isspace((unsigned char) p[6]) || p[6] == '(' || p[6] == '*'));
+    bool starts_with = (pg_strncasecmp(p, "WITH", 4) == 0 &&
+                        (p[4] == '\0' || isspace((unsigned char) p[4]) || p[4] == '('));
+    if (!starts_select && !starts_with)
+        ereport(ERROR,
+                (errcode(ERRCODE_SYNTAX_ERROR),
+                 errmsg("pg_warp: warp.export_parquet() requires a single read-only SELECT or WITH query")));
+
+    int  paren_depth = 0;
+    bool in_squote = false;
+    bool in_dquote = false;
+    for (; *p; p++)
+    {
+        char c = *p;
+        if (in_squote)
         {
-            size_t plen = (size_t) (slash - path);
-            char  *parent = (char *) palloc(plen + 1);
-            memcpy(parent, path, plen);
-            parent[plen] = '\0';
-            struct stat pst;
-            int         rc = lstat(parent, &pst);
-            pfree(parent);
-            if (rc != 0 || !S_ISDIR(pst.st_mode))
+            if (c == '\'')
+            {
+                if (p[1] == '\'')
+                    p++;
+                else
+                    in_squote = false;
+            }
+            continue;
+        }
+        if (in_dquote)
+        {
+            if (c == '"')
+            {
+                if (p[1] == '"')
+                    p++;
+                else
+                    in_dquote = false;
+            }
+            continue;
+        }
+
+        if (c == '\'')
+        {
+            in_squote = true;
+            continue;
+        }
+        if (c == '"')
+        {
+            in_dquote = true;
+            continue;
+        }
+        if (c == ';')
+            ereport(ERROR,
+                    (errcode(ERRCODE_SYNTAX_ERROR),
+                     errmsg("pg_warp: semicolons are forbidden inside warp.export_parquet() query_sql")));
+        if ((c == '-' && p[1] == '-') || (c == '/' && p[1] == '*') || (c == '*' && p[1] == '/'))
+            ereport(ERROR,
+                    (errcode(ERRCODE_SYNTAX_ERROR),
+                     errmsg("pg_warp: SQL comments are forbidden inside warp.export_parquet() query_sql")));
+        if (c == '$')
+        {
+            if (p[1] == '$')
                 ereport(ERROR,
-                        (errcode(ERRCODE_IO_ERROR),
-                         errmsg("pg_warp: parent directory does not exist or is not a real directory")));
+                        (errcode(ERRCODE_SYNTAX_ERROR),
+                         errmsg("pg_warp: dollar-quoted strings are forbidden in warp.export_parquet()")));
+            if (isalpha((unsigned char) p[1]) || p[1] == '_')
+            {
+                const char *q = p + 2;
+                while (*q && (isalnum((unsigned char) *q) || *q == '_'))
+                    q++;
+                if (*q == '$')
+                    ereport(ERROR,
+                            (errcode(ERRCODE_SYNTAX_ERROR),
+                             errmsg("pg_warp: dollar-quoted strings are forbidden in warp.export_parquet()")));
+            }
+        }
+        if (c == '(')
+            paren_depth++;
+        else if (c == ')')
+        {
+            paren_depth--;
+            if (paren_depth < 0)
+                ereport(ERROR,
+                        (errcode(ERRCODE_SYNTAX_ERROR),
+                         errmsg("pg_warp: unbalanced parentheses in warp.export_parquet() query_sql")));
         }
     }
-    else if (!is_url && path[0] != '/')
-    {
+
+    if (in_squote || in_dquote)
         ereport(ERROR,
-                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                 errmsg("pg_warp: warp.%s() requires an absolute path or URI", fn_name)));
-    }
+                (errcode(ERRCODE_SYNTAX_ERROR),
+                 errmsg("pg_warp: unterminated string or identifier in warp.export_parquet() query_sql")));
+    if (paren_depth != 0)
+        ereport(ERROR,
+                (errcode(ERRCODE_SYNTAX_ERROR),
+                 errmsg("pg_warp: unbalanced parentheses in warp.export_parquet() query_sql")));
 }
 
 static Datum
@@ -564,10 +748,11 @@ pg_warp_lakehouse_scan_common(PG_FUNCTION_ARGS, const char *fn_name, const char 
                  errmsg("pg_warp: Arrow export failed in warp.%s(): %s", fn_name, err)));
     }
 
-    TupleTableSlot *slot = MakeSingleTupleTableSlot(rsinfo->setDesc, &TTSOpsVirtual);
+    TupleTableSlot *volatile slot = NULL;
 
     PG_TRY();
     {
+        slot = MakeSingleTupleTableSlot(rsinfo->setDesc, &TTSOpsVirtual);
         for (int64_t r = 0; r < array.length; r++)
         {
             CHECK_FOR_INTERRUPTS();
@@ -577,7 +762,8 @@ pg_warp_lakehouse_scan_common(PG_FUNCTION_ARGS, const char *fn_name, const char 
     }
     PG_FINALLY();
     {
-        ExecDropSingleTupleTableSlot(slot);
+        if (slot)
+            ExecDropSingleTupleTableSlot(slot);
         pg_warp_arrow_release(&schema, &array);
         api->result_free_fn(res);
     }
@@ -621,35 +807,42 @@ pg_warp_export_parquet(PG_FUNCTION_ARGS)
     char *out_path = text_to_cstring(PG_GETARG_TEXT_PP(1));
     validate_lakehouse_path(out_path, true, "export_parquet");
 
-    /* Strip trailing whitespace/semicolon so COPY (<query>) parses cleanly */
+    /* Strip trailing whitespace and at most one trailing semicolon */
     size_t qlen = strlen(query_sql);
-    while (qlen > 0 && (query_sql[qlen - 1] == ' ' || query_sql[qlen - 1] == '\t' ||
-                        query_sql[qlen - 1] == '\n' || query_sql[qlen - 1] == '\r' ||
-                        query_sql[qlen - 1] == ';'))
+    while (qlen > 0 && isspace((unsigned char) query_sql[qlen - 1]))
+        query_sql[--qlen] = '\0';
+    if (qlen > 0 && query_sql[qlen - 1] == ';')
     {
         query_sql[--qlen] = '\0';
+        while (qlen > 0 && isspace((unsigned char) query_sql[qlen - 1]))
+            query_sql[--qlen] = '\0';
     }
     if (qlen == 0)
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                  errmsg("pg_warp: query_sql must not be empty in warp.export_parquet()")));
 
+    validate_export_select_sql(query_sql);
+
     const WarpdbApi  *api = pg_warp_get_warpdb_api();
     warpdb_session_t *sess = pg_warp_get_session(true);
+    if (!api || !api->export_parquet_fn)
+    {
+        pfree(query_sql);
+        pfree(out_path);
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("pg_warp: warp.export_parquet() requires WarpDB v2.2.1+ (warpdb_export_parquet C ABI)")));
+    }
+
     pg_warp_sync_all_fresh_mirrors_in_session(sess);
 
-    StringInfoData copy_sql;
-    initStringInfo(&copy_sql);
-    appendStringInfo(&copy_sql, "COPY (%s) TO ", query_sql);
-    append_sql_single_quoted(&copy_sql, out_path);
-    appendStringInfoString(&copy_sql, " (FORMAT PARQUET)");
-
-    warpdb_result_t *res = pg_warp_execute_cancellable(sess, copy_sql.data, "{}");
-    pfree(copy_sql.data);
+    int64_t exported_rows = 0;
+    int32_t rc = pg_warp_execute_cancellable_export(sess, query_sql, out_path, &exported_rows);
     pfree(query_sql);
     pfree(out_path);
 
-    if (!res)
+    if (rc != 0)
     {
         ereport(ERROR,
                 (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
@@ -657,70 +850,5 @@ pg_warp_export_parquet(PG_FUNCTION_ARGS)
                         api->last_error_fn ? api->last_error_fn() : "unknown")));
     }
 
-    struct ArrowSchema schema;
-    struct ArrowArray  array;
-    memset(&schema, 0, sizeof(schema));
-    memset(&array, 0, sizeof(array));
-
-    int64 exported_rows = 0;
-    if (api->export_arrow_fn(res, &schema, &array) == 0)
-    {
-        PG_TRY();
-        {
-            if (array.length >= 1 && schema.n_children >= 1 && array.n_children >= 1 &&
-                schema.children && array.children && schema.children[0] && array.children[0] &&
-                schema.children[0]->format && array.children[0]->n_buffers >= 3 &&
-                array.children[0]->buffers && array.children[0]->buffers[1])
-            {
-                const struct ArrowSchema *cs = schema.children[0];
-                const struct ArrowArray  *ca = array.children[0];
-                int64_t                   p = array.offset + ca->offset;
-                const char               *s = NULL;
-                size_t                    sl = 0;
-                if (strcmp(cs->format, "u") == 0)
-                {
-                    const int32_t *offs = (const int32_t *) ca->buffers[1];
-                    const char    *bytes = (const char *) ca->buffers[2];
-                    if (offs[p + 1] > offs[p] && bytes)
-                    {
-                        s = bytes + offs[p];
-                        sl = (size_t) (offs[p + 1] - offs[p]);
-                    }
-                }
-                else if (strcmp(cs->format, "U") == 0)
-                {
-                    const int64_t *offs = (const int64_t *) ca->buffers[1];
-                    const char    *bytes = (const char *) ca->buffers[2];
-                    if (offs[p + 1] > offs[p] && bytes)
-                    {
-                        s = bytes + offs[p];
-                        sl = (size_t) (offs[p + 1] - offs[p]);
-                    }
-                }
-                /* Parse WarpDB status "copied:<N>:parquet" */
-                if (s && sl > 7 && strncmp(s, "copied:", 7) == 0)
-                {
-                    char tmp[64];
-                    size_t copy_n = sl - 7;
-                    if (copy_n >= sizeof(tmp))
-                        copy_n = sizeof(tmp) - 1;
-                    memcpy(tmp, s + 7, copy_n);
-                    tmp[copy_n] = '\0';
-                    exported_rows = (int64) strtoll(tmp, NULL, 10);
-                }
-            }
-        }
-        PG_FINALLY();
-        {
-            pg_warp_arrow_release(&schema, &array);
-            api->result_free_fn(res);
-        }
-        PG_END_TRY();
-    }
-    else
-    {
-        api->result_free_fn(res);
-    }
-
-    PG_RETURN_INT64(exported_rows);
+    PG_RETURN_INT64((int64) exported_rows);
 }

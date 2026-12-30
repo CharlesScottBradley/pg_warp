@@ -591,7 +591,10 @@ def run_short_numeric_parity_tests(pg: EphemeralPG) -> int:
       (33, 1.25,               NULL),
       (34, 42,                 42.000000),
       (35, -42.0001,           -42.0002),
-      (36, 42.0001,            42.0002);
+      (36, 42.0001,            42.0002),
+      (37, 0.000000000000000000000000000000000001, 0.000000000000000000000000000000000001),
+      (38, 1e30::numeric,      1e30::numeric),
+      (39, 9999e40::numeric,   9999e40::numeric);
     """)
     num_queries = [
         ("num_eq", "SELECT id, (a = b) FROM t_num_edge ORDER BY id;"),
@@ -668,6 +671,9 @@ def run_v0_6_uuid_date_abs_parity_tests(pg: EphemeralPG) -> int:
         ("int8_abs_min", "SELECT abs((-9223372036854775808)::int8 + (c3 - c3)) FROM t_dense LIMIT 1;", "bigint out of range"),
         ("date_sub_inf", "SELECT (d1 - d2) FROM t_v06_ops WHERE id = 5;", "cannot subtract infinite dates"),
         ("date_pli_ovf", "SELECT (DATE '2026-01-01' + (c2 - c2)) + 2147000000 FROM t_dense LIMIT 1;", "date out of range"),
+        ("date_mii_int32_min", "SELECT (DATE '2026-01-01' + (c2 - c2)) - (-2147483648)::int4 FROM t_dense LIMIT 1;", "date out of range"),
+        ("date_pli_julian_max", "SELECT (DATE '5874897-12-31' + (c2 - c2)) + 1 FROM t_dense LIMIT 1;", "date out of range"),
+        ("date_mii_julian_min", "SELECT (DATE '4714-11-24 BC' + (c2 - c2)) - 1 FROM t_dense LIMIT 1;", "date out of range"),
     ]
     for name, sql, expected in err_cases:
         e_off = pg.query_expect_error(sql, setup_sql=JIT_OFF_SETUP)

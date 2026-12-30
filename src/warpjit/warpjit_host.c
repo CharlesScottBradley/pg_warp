@@ -650,12 +650,12 @@ warpjit_emit_runtime_preamble(WarpJitBuf *b)
         "  const u8* b = (const u8*)db;\n"
         "  u64 a0, a1, b0, b1;\n"
         "  __builtin_memcpy(&a0, a, 8); __builtin_memcpy(&b0, b, 8);\n"
-#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#ifndef WORDS_BIGENDIAN
         "  a0 = __builtin_bswap64(a0); b0 = __builtin_bswap64(b0);\n"
 #endif
         "  if (a0 != b0) return (a0 < b0) ? -1 : 1;\n"
         "  __builtin_memcpy(&a1, a + 8, 8); __builtin_memcpy(&b1, b + 8, 8);\n"
-#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#ifndef WORDS_BIGENDIAN
         "  a1 = __builtin_bswap64(a1); b1 = __builtin_bswap64(b1);\n"
 #endif
         "  if (a1 != b1) return (a1 < b1) ? -1 : 1;\n"

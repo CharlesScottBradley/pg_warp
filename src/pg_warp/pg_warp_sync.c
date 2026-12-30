@@ -820,6 +820,16 @@ pg_warp_full_sync_mirror(
                  errmsg("pg_warp: warpdb_sync supports ordinary tables, partitioned tables, and materialized views only")));
     }
 
+    if (rel->rd_rel->relkind == RELKIND_MATVIEW && !RelationIsPopulated(rel))
+    {
+        table_close(rel, lockmode);
+        SPI_finish();
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("pg_warp: materialized view \"%s\" has not been populated",
+                        RelationGetRelationName(rel))));
+    }
+
     char mirror_name[NAMEDATALEN];
     {
         const char *src_name = mirror_name_opt ? mirror_name_opt : RelationGetRelationName(rel);

@@ -101,6 +101,18 @@ class DemoPG:
         if self.libdir:
             conf.append(f"dynamic_library_path = '{self.libdir}:$libdir'")
         if self.extdir:
+            desc_cfg = subprocess.run(
+                [f"{self.pg_bin}/postgres", "--describe-config"],
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout
+            if "extension_control_path" not in desc_cfg:
+                raise RuntimeError(
+                    "Running demo.py directly from a source checkout requires PostgreSQL 18+ "
+                    "(extension_control_path GUC). On PostgreSQL 16/17, run 'make install' first "
+                    "and pass '--installed'."
+                )
             ext_stage = os.path.join(self.td.name, "ext")
             ext_sub = os.path.join(ext_stage, "extension")
             os.makedirs(ext_sub, exist_ok=True)
@@ -179,7 +191,7 @@ def main() -> None:
     libdir = "" if args.installed else str(root / "build")
     extdir = "" if args.installed else str(root)
 
-    print("pg_warp v0.6.0 live demo")
+    print("pg_warp v0.6.1 live demo")
     print("=" * 64)
 
     # 1. Standalone warpjit vs llvmjit vs jit=off

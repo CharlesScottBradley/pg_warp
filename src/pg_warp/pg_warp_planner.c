@@ -22,6 +22,8 @@
 #include "pg_warp_internal.h"
 
 #include "access/xact.h"
+#include "catalog/catalog.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_type_d.h"
 #if PG_VERSION_NUM >= 180000
 #include "commands/explain_format.h"
@@ -447,6 +449,16 @@ warp_execute_now(WarpDBScanState *ws)
         }
     }
 
+    /* Runtime direct_scan guard (protects prepared plans if GUC toggled off later) */
+    if (ws->mirror_oids == NIL && ws->n_hybrid > 0 && !pg_warp_guc_direct_scan)
+    {
+        pg_warp_record_decline(PG_WARP_DECLINE_NOT_MIRRORED,
+                               "pg_warp.direct_scan disabled after plan preparation");
+        if (warp_activate_fallback(ws))
+            return;
+        ereport(ERROR, (errmsg("pg_warp: direct_scan disabled with no fallback")));
+    }
+
     char *opts_json = NULL;
     if (!build_warp_options_json(estate->es_param_list_info, ws->n_params, &opts_json))
     {
@@ -456,21 +468,12 @@ warp_execute_now(WarpDBScanState *ws)
         ereport(ERROR, (errmsg("pg_warp: unsupported runtime parameter value")));
     }
 
-    /* Crash-safe shmem concurrency admission control */
-    int qslot = pg_warp_shmem_acquire_query_slot(
-        MyDatabaseId, pg_warp_guc_max_concurrent_queries, pg_warp_guc_queue_timeout_ms);
-    if (qslot == -1)
-    {
-        pfree(opts_json);
-        pg_warp_record_decline(PG_WARP_DECLINE_CONCURRENCY_LIMIT,
-                               "max_concurrent_queries reached");
-        if (warp_activate_fallback(ws))
-            return;
-        ereport(ERROR, (errmsg("pg_warp: concurrency limit reached with no fallback")));
-    }
-
     bool         *registered = NULL;
+    volatile int  qslot = -2;
+    volatile bool live_counted = false;
     volatile bool need_fallback_cap = false;
+    volatile bool need_fallback_unsupported = false;
+    volatile bool need_fallback_concurrency = false;
     volatile bool exec_ok = false;
 
     if (ws->n_hybrid > 0)
@@ -478,14 +481,28 @@ warp_execute_now(WarpDBScanState *ws)
 
     PG_TRY();
     {
+        /* Crash-safe shmem concurrency admission control (acquired inside PG_TRY so OOM never leaks slot) */
+        qslot = pg_warp_shmem_acquire_query_slot(
+            MyDatabaseId, pg_warp_guc_max_concurrent_queries, pg_warp_guc_queue_timeout_ms);
+        if (qslot == -1)
+        {
+            need_fallback_concurrency = true;
+        }
+        else
+        {
+            pg_warp_stats_inc_active();
+            live_counted = true;
+        }
+
         /* Stream bounded MVCC snapshots of projected unmirrored hybrid tables */
-        for (int hi = 0; hi < ws->n_hybrid; hi++)
+        for (int hi = 0; !need_fallback_concurrency && hi < ws->n_hybrid; hi++)
         {
             const WarpHybridPlanEntry *he = &ws->hybrid_entries[hi];
             struct ArrowSchema         hs;
             struct ArrowArray          ha;
             int64                      hrows = 0;
             bool                       exceeded = false;
+            bool                       unsupported = false;
             char                       errbuf[256];
 
             memset(&hs, 0, sizeof(hs));
@@ -501,13 +518,18 @@ warp_execute_now(WarpDBScanState *ws)
             bool scanned = pg_warp_arrow_scan_projected_snapshot(
                 he->relid, he->attnums, he->n_attnums,
                 GetActiveSnapshot(), (int64) pg_warp_guc_hybrid_heap_max_rows,
-                &hs, &ha, &hrows, &exceeded, errbuf, sizeof(errbuf));
+                &hs, &ha, &hrows, &exceeded, &unsupported, errbuf, sizeof(errbuf));
             if (!scanned)
             {
                 pg_warp_arrow_release(&hs, &ha);
                 if (exceeded)
                 {
                     need_fallback_cap = true;
+                    break;
+                }
+                if (unsupported)
+                {
+                    need_fallback_unsupported = true;
                     break;
                 }
                 ereport(ERROR,
@@ -528,7 +550,7 @@ warp_execute_now(WarpDBScanState *ws)
             pg_warp_stats_record_hybrid_scan();
         }
 
-        if (!need_fallback_cap)
+        if (!need_fallback_concurrency && !need_fallback_cap && !need_fallback_unsupported)
         {
             ws->result = pg_warp_execute_cancellable(sess, ws->warp_sql, opts_json);
             if (!ws->result)
@@ -562,10 +584,21 @@ warp_execute_now(WarpDBScanState *ws)
             pfree(registered);
         }
         pfree(opts_json);
+        if (live_counted)
+            pg_warp_stats_dec_active();
         if (qslot >= 0)
             pg_warp_shmem_release_query_slot(qslot);
     }
     PG_END_TRY();
+
+    if (need_fallback_concurrency)
+    {
+        pg_warp_record_decline(PG_WARP_DECLINE_CONCURRENCY_LIMIT,
+                               "max_concurrent_queries reached");
+        if (warp_activate_fallback(ws))
+            return;
+        ereport(ERROR, (errmsg("pg_warp: concurrency limit reached with no fallback")));
+    }
 
     if (need_fallback_cap)
     {
@@ -574,6 +607,15 @@ warp_execute_now(WarpDBScanState *ws)
         if (warp_activate_fallback(ws))
             return;
         ereport(ERROR, (errmsg("pg_warp: hybrid row limit exceeded with no fallback")));
+    }
+
+    if (need_fallback_unsupported)
+    {
+        pg_warp_record_decline(PG_WARP_DECLINE_UNSUPPORTED_TYPE,
+                               "unsupported special value or relation state in hybrid heap scan");
+        if (warp_activate_fallback(ws))
+            return;
+        ereport(ERROR, (errmsg("pg_warp: unsupported hybrid heap scan value with no fallback")));
     }
 
     if (exec_ok)
@@ -829,11 +871,16 @@ query_references_mirrored_rel(Query *parse, int depth)
     bool      allow_direct = (pg_warp_guc_direct_scan && pg_warp_guc_hybrid_heap_max_rows > 0);
     ListCell *lc;
 
+    Oid       warp_ns = get_namespace_oid("warp", true);
     foreach(lc, parse->rtable)
     {
         RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
         if (rte->rtekind == RTE_RELATION && OidIsValid(rte->relid))
         {
+            Oid nsp = get_rel_namespace(rte->relid);
+            if (!OidIsValid(nsp) || IsCatalogNamespace(nsp) || IsToastNamespace(nsp) ||
+                (OidIsValid(warp_ns) && nsp == warp_ns))
+                continue;
             if (allow_direct)
                 return true;
             if (!use_shmem)
@@ -876,6 +923,7 @@ pg_warp_planner_hook(
     ParamListInfo boundParams)
 {
     if (!g_in_planner_hook &&
+        pg_warp_internal_spi_depth == 0 &&
         pg_warp_guc_accelerate &&
         parse != NULL &&
         parse->commandType == CMD_SELECT &&

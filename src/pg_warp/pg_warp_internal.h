@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Charles Scott Bradley
  * Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
  *
- * Internal declarations for the pg_warp PostgreSQL extension (v0.5.0):
+ * Internal declarations for the pg_warp PostgreSQL extension (v0.6.1):
  *   - optional shared pg_warp_zygote BackgroundWorker (libwarpcc)
  *   - shared-memory mirror freshness registry and sync-worker coordination
  *   - native PG 16/17/18 logical decoding plugin + PK-delta incremental sync
@@ -87,6 +87,9 @@ extern int    pg_warp_guc_queue_timeout_ms;
 extern bool   pg_warp_guc_log_declines;
 
 extern planner_hook_type pg_warp_prev_planner_hook;
+extern int               pg_warp_internal_spi_depth;
+
+void pg_warp_ensure_backend_exit_hooks(void);
 
 /* -------------------------------------------------------------------------
  * Structured decline taxonomy & lock-free telemetry snapshot
@@ -163,6 +166,7 @@ typedef struct WarpdbApi
     int32_t           (*register_udf_fn)(warpdb_session_t *, const char *, const char *, const char *, const char *, const char *);
     int32_t           (*register_udaf_fn)(warpdb_session_t *, const char *, const char *, const char *, const char *, const char *);
     warpdb_result_t  *(*execute_fn)(warpdb_session_t *, const char *, const char *);
+    int32_t           (*export_parquet_fn)(warpdb_session_t *, const char *, const char *, int64_t *);
     int32_t           (*export_arrow_fn)(warpdb_result_t *, struct ArrowSchema *, struct ArrowArray *);
     const char       *(*stats_json_fn)(warpdb_result_t *);
     int64_t           (*num_rows_fn)(warpdb_result_t *);
@@ -276,6 +280,8 @@ void pg_warp_record_decline(PgWarpDeclineReason reason, const char *detail);
 void pg_warp_stats_record_accel(uint64 compile_us, uint64 exec_us, uint64 spilled_bytes);
 void pg_warp_stats_record_fallback(void);
 void pg_warp_stats_record_hybrid_scan(void);
+void pg_warp_stats_inc_active(void);
+void pg_warp_stats_dec_active(void);
 void pg_warp_stats_snapshot(PgWarpStatsSnapshot *out);
 void pg_warp_stats_reset_all(void);
 
@@ -289,6 +295,8 @@ const WarpdbApi *pg_warp_get_warpdb_api(void);
 uint32_t pg_warp_warpdb_abi_version(void);
 warpdb_session_t *pg_warp_get_session(bool require_available);
 warpdb_result_t *pg_warp_execute_cancellable(warpdb_session_t *sess, const char *sql, const char *opts_json);
+int32_t pg_warp_execute_cancellable_export(warpdb_session_t *sess, const char *select_sql, const char *out_path, int64_t *out_rows);
+void pg_warp_invalidate_session_temp_dir(void);
 void pg_warp_close_backend_session(void);
 Oid pg_warp_resolve_mirror_relid(Oid relid);
 bool pg_warp_ensure_db_dir(char *db_dir, size_t db_sz, char *cache_dir, size_t cache_sz);
@@ -344,6 +352,8 @@ bool pg_warp_arrow_batch_append_tuple(
     TupleDesc                tupdesc);
 int64 pg_warp_arrow_batch_num_rows(const PgWarpArrowBatchBuilder *b);
 bool  pg_warp_arrow_batch_has_non_ascii(const PgWarpArrowBatchBuilder *b);
+void  pg_warp_arrow_batch_set_soft_fail(PgWarpArrowBatchBuilder *b, bool soft_fail);
+bool  pg_warp_arrow_batch_unsupported_hit(const PgWarpArrowBatchBuilder *b);
 bool pg_warp_arrow_batch_finalize(
     PgWarpArrowBatchBuilder *b,
     struct ArrowSchema      *out_schema,
@@ -391,6 +401,7 @@ bool pg_warp_arrow_scan_projected_snapshot(
     struct ArrowArray  *out_array,
     int64              *out_rows,
     bool               *out_exceeded_limit,
+    bool               *out_unsupported,
     char               *err_buf,
     size_t              err_sz);
 

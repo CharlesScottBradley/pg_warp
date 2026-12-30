@@ -25,6 +25,8 @@
 #include "pg_warp_internal.h"
 
 #include "access/table.h"
+#include "catalog/catalog.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_collation_d.h"
@@ -101,6 +103,7 @@ typedef struct DeparseCtx
     int                 next_cte_id;
     int                 depth;
     bool                all_mirrors_ascii;
+    bool                used_ascii_only_string_op;
     bool                in_join_on;
     PgWarpDeclineReason decline_reason;
     char                decline_detail[256];
@@ -241,7 +244,11 @@ format_certified_pg_type(Oid typid, int32 typmod, char *buf, size_t sz)
         case DATEOID:        snprintf(buf, sz, "DATE"); return true;
         case TIMESTAMPOID:   snprintf(buf, sz, "TIMESTAMP"); return true;
         case TIMESTAMPTZOID: snprintf(buf, sz, "TIMESTAMPTZ"); return true;
-        case UUIDOID:        snprintf(buf, sz, "UUID"); return true;
+        case UUIDOID:
+            if (pg_warp_warpdb_abi_version() < 2u)
+                return false;
+            snprintf(buf, sz, "UUID");
+            return true;
         default:             return false;
     }
 }
@@ -885,10 +892,72 @@ is_safe_certified_cast(Node *arg0, Oid dst_typid, int32 dst_typmod)
  * Expression deparsers
  * ------------------------------------------------------------------------- */
 static bool
+parse_numeric_cstr_bounds(const char *s, int *out_prec, int *out_scale, bool *out_has_dot)
+{
+    if (!s || !s[0] || strcmp(s, "NaN") == 0 || strstr(s, "Infinity") != NULL ||
+        strchr(s, 'e') != NULL || strchr(s, 'E') != NULL)
+        return false;
+
+    const char *p = s;
+    if (*p == '+' || *p == '-')
+        p++;
+    if (!*p)
+        return false;
+
+    int  int_digits = 0;
+    int  frac_digits = 0;
+    bool seen_nonzero_int = false;
+    bool has_dot = false;
+
+    while (*p && *p != '.')
+    {
+        if (!isdigit((unsigned char) *p))
+            return false;
+        if (*p != '0' || seen_nonzero_int)
+        {
+            seen_nonzero_int = true;
+            int_digits++;
+        }
+        p++;
+    }
+    if (*p == '.')
+    {
+        has_dot = true;
+        p++;
+        while (*p)
+        {
+            if (!isdigit((unsigned char) *p))
+                return false;
+            frac_digits++;
+            p++;
+        }
+    }
+
+    int total_prec = (int_digits == 0 && frac_digits == 0) ? 1 : (int_digits + frac_digits);
+    if (total_prec > 38 || frac_digits > 18)
+        return false;
+    if (out_prec)
+        *out_prec = total_prec;
+    if (out_scale)
+        *out_scale = frac_digits;
+    if (out_has_dot)
+        *out_has_dot = has_dot;
+    return true;
+}
+
+static bool
 deparse_const_impl(DeparseCtx *ctx, Const *c, bool prefer_midnight_date)
 {
     if (c->constisnull)
     {
+        /* Reject uncertified NULL types (e.g. ENUM, INTERVAL, UUID under ABI v1) */
+        if (c->consttype != UNKNOWNOID &&
+            !is_certified_scalar_type(c->consttype, c->consttypmod))
+        {
+            deparse_set_decline(ctx, PG_WARP_DECLINE_UNSUPPORTED_TYPE,
+                                "uncertified NULL constant type oid %u", (unsigned) c->consttype);
+            return false;
+        }
         char tbuf[64];
         if (format_certified_pg_type(c->consttype, c->consttypmod, tbuf, sizeof(tbuf)))
             appendStringInfo(&ctx->sql, "CAST(NULL AS %s)", tbuf);
@@ -929,14 +998,17 @@ deparse_const_impl(DeparseCtx *ctx, Const *c, bool prefer_midnight_date)
         }
         case NUMERICOID:
         {
-            /* Allow finite numeric literals (e.g. 0.002, 1.0 - l_discount) while rejecting NaN/Inf */
+            /* Emit exact DECIMAL(p, s) casts for finite numeric literals so WarpDB never
+             * routes integer-valued or decimal NUMERIC constants to INT64 / FLOAT64 ops. */
             char *s = DatumGetCString(DirectFunctionCall1(numeric_out, c->constvalue));
-            if (strcmp(s, "NaN") == 0 || strstr(s, "Infinity") != NULL)
+            int   prec = 0, scale = 0;
+            bool  has_dot = false;
+            if (!parse_numeric_cstr_bounds(s, &prec, &scale, &has_dot))
             {
                 pfree(s);
                 return false;
             }
-            appendStringInfoString(&ctx->sql, s);
+            appendStringInfo(&ctx->sql, "CAST('%s' AS DECIMAL(%d, %d))", s, prec, scale);
             pfree(s);
             return true;
         }
@@ -1142,19 +1214,296 @@ deparse_jsonb_extract_text(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op)
 }
 
 static bool
+derive_certified_numeric_bounds_rec(Node *n, int depth, int *out_prec, int *out_scale)
+{
+    if (!n || depth > 32)
+        return false;
+
+    Oid   nt = exprType(n);
+    int32 ntm = exprTypmod(n);
+
+    if (nt != NUMERICOID)
+        return false;
+
+    /* Explicit bounded NUMERIC(p, s) typmod on Var, Cast, Param, or Const */
+    int tp = 0, ts = 0;
+    if (numeric_typmod_valid(ntm, &tp, &ts))
+    {
+        if (tp > 38 || ts > 18)
+            return false;
+        *out_prec = tp;
+        *out_scale = ts;
+        return true;
+    }
+
+    if (IsA(n, RelabelType))
+        return derive_certified_numeric_bounds_rec((Node *) ((RelabelType *) n)->arg, depth + 1, out_prec, out_scale);
+
+    if (IsA(n, Var) || IsA(n, Param))
+        return false; /* Unconstrained NUMERIC column or param */
+
+    if (IsA(n, Const))
+    {
+        Const *c = (Const *) n;
+        if (c->constisnull)
+            return false;
+        char *s = DatumGetCString(DirectFunctionCall1(numeric_out, c->constvalue));
+        bool  ok = parse_numeric_cstr_bounds(s, out_prec, out_scale, NULL);
+        pfree(s);
+        return ok;
+    }
+
+    if (IsA(n, CoalesceExpr))
+    {
+        CoalesceExpr *ce = (CoalesceExpr *) n;
+        int           max_int = 0, max_scale = 0;
+        bool          any = false;
+        ListCell     *lc;
+        foreach(lc, ce->args)
+        {
+            Node *a = (Node *) lfirst(lc);
+            if (IsA(a, Const) && ((Const *) a)->constisnull)
+                continue;
+            int ap = 0, as = 0;
+            if (!derive_certified_numeric_bounds_rec(a, depth + 1, &ap, &as))
+                return false;
+            if ((ap - as) > max_int)
+                max_int = ap - as;
+            if (as > max_scale)
+                max_scale = as;
+            any = true;
+        }
+        if (!any || max_int + max_scale > 38 || max_scale > 18)
+            return false;
+        *out_prec = (max_int + max_scale) > 0 ? (max_int + max_scale) : 1;
+        *out_scale = max_scale;
+        return true;
+    }
+
+    if (IsA(n, CaseExpr))
+    {
+        CaseExpr *ce = (CaseExpr *) n;
+        int       max_int = 0, max_scale = 0;
+        bool      any = false;
+        ListCell *lc;
+        foreach(lc, ce->args)
+        {
+            CaseWhen *cw = (CaseWhen *) lfirst(lc);
+            Node     *rn = (Node *) cw->result;
+            if (IsA(rn, Const) && ((Const *) rn)->constisnull)
+                continue;
+            int ap = 0, as = 0;
+            if (!derive_certified_numeric_bounds_rec(rn, depth + 1, &ap, &as))
+                return false;
+            if ((ap - as) > max_int)
+                max_int = ap - as;
+            if (as > max_scale)
+                max_scale = as;
+            any = true;
+        }
+        if (ce->defresult && !(IsA(ce->defresult, Const) && ((Const *) ce->defresult)->constisnull))
+        {
+            int ap = 0, as = 0;
+            if (!derive_certified_numeric_bounds_rec((Node *) ce->defresult, depth + 1, &ap, &as))
+                return false;
+            if ((ap - as) > max_int)
+                max_int = ap - as;
+            if (as > max_scale)
+                max_scale = as;
+            any = true;
+        }
+        if (!any || max_int + max_scale > 38 || max_scale > 18)
+            return false;
+        *out_prec = (max_int + max_scale) > 0 ? (max_int + max_scale) : 1;
+        *out_scale = max_scale;
+        return true;
+    }
+
+    if (IsA(n, OpExpr))
+    {
+        OpExpr *op = (OpExpr *) n;
+        char    opname[NAMEDATALEN];
+        if (!is_pg_catalog_op(op->opno, opname, sizeof(opname), NULL, NULL, NULL))
+            return false;
+        int nargs = list_length(op->args);
+        if (nargs == 1 && (strcmp(opname, "+") == 0 || strcmp(opname, "-") == 0))
+            return derive_certified_numeric_bounds_rec((Node *) linitial(op->args), depth + 1, out_prec, out_scale);
+        if (nargs != 2)
+            return false;
+        int p1 = 0, s1 = 0, p2 = 0, s2 = 0;
+        if (!derive_certified_numeric_bounds_rec((Node *) linitial(op->args), depth + 1, &p1, &s1) ||
+            !derive_certified_numeric_bounds_rec((Node *) lsecond(op->args), depth + 1, &p2, &s2))
+            return false;
+        if (strcmp(opname, "+") == 0 || strcmp(opname, "-") == 0)
+        {
+            int sc = (s1 > s2) ? s1 : s2;
+            int id1 = p1 - s1;
+            int id2 = p2 - s2;
+            int id = ((id1 > id2) ? id1 : id2) + 1;
+            int pr = id + sc;
+            if (pr > 38 || sc > 18)
+                return false;
+            *out_prec = pr;
+            *out_scale = sc;
+            return true;
+        }
+        if (strcmp(opname, "*") == 0)
+        {
+            int sc = s1 + s2;
+            int pr = p1 + p2;
+            if (pr > 38 || sc > 18)
+                return false;
+            *out_prec = pr;
+            *out_scale = sc;
+            return true;
+        }
+        return false;
+    }
+
+    if (IsA(n, FuncExpr))
+    {
+        FuncExpr *fn = (FuncExpr *) n;
+        char      fname[NAMEDATALEN];
+        if (!is_pg_catalog_func(fn->funcid, fname, sizeof(fname)))
+            return false;
+
+        /* Implicit/explicit integer -> numeric cast (e.g. ps_availqty in Q11) */
+        if ((fn->funcformat == COERCE_IMPLICIT_CAST || fn->funcformat == COERCE_EXPLICIT_CAST ||
+             strcmp(fname, "numeric") == 0) && list_length(fn->args) >= 1)
+        {
+            Node *a0 = (Node *) linitial(fn->args);
+            Oid   at0 = exprType(a0);
+            if (at0 == INT2OID) { *out_prec = 5;  *out_scale = 0; return true; }
+            if (at0 == INT4OID) { *out_prec = 10; *out_scale = 0; return true; }
+            if (at0 == INT8OID) { *out_prec = 19; *out_scale = 0; return true; }
+            if (at0 == NUMERICOID)
+                return derive_certified_numeric_bounds_rec(a0, depth + 1, out_prec, out_scale);
+            return false;
+        }
+
+        /* Nested ROUND(numeric[, const_int]) */
+        if (strcmp(fname, "round") == 0 && (list_length(fn->args) == 1 || list_length(fn->args) == 2))
+        {
+            int p0 = 0, s0 = 0;
+            if (!derive_certified_numeric_bounds_rec((Node *) linitial(fn->args), depth + 1, &p0, &s0))
+                return false;
+            int32 dv = 0;
+            if (list_length(fn->args) == 2)
+            {
+                Node  *a1 = (Node *) lsecond(fn->args);
+                Const *c1 = IsA(a1, Const) ? (Const *) a1 : try_fold_immutable_const(a1);
+                if (!c1 || c1->consttype != INT4OID)
+                    return false;
+                if (!c1->constisnull)
+                {
+                    dv = DatumGetInt32(c1->constvalue);
+                    if (dv < -18 || dv > 18)
+                        return false;
+                }
+            }
+            int out_s = (dv > 0) ? (int) dv : 0;
+            int int_d = p0 - s0;
+            if (int_d + out_s > 37 || out_s > 18)
+                return false;
+            *out_prec = int_d + 1 + out_s;
+            *out_scale = out_s;
+            return true;
+        }
+
+        /* Intentionally exclude EXTRACT (returns unconstrained numeric) and float/transcendental funcs */
+        return false;
+    }
+
+    if (IsA(n, Aggref))
+    {
+        Aggref *agg = (Aggref *) n;
+        char    aname[NAMEDATALEN];
+        if (!is_pg_catalog_func(agg->aggfnoid, aname, sizeof(aname)) || agg->aggstar ||
+            list_length(agg->args) != 1)
+            return false;
+        TargetEntry *tle = (TargetEntry *) linitial(agg->args);
+        Node        *arg = (Node *) tle->expr;
+        Oid          at = exprType(arg);
+        if (strcmp(aname, "sum") == 0)
+        {
+            if (at == INT8OID)
+            {
+                *out_prec = 28;
+                *out_scale = 0;
+                return true;
+            }
+            int p0 = 0, s0 = 0;
+            if (!derive_certified_numeric_bounds_rec(arg, depth + 1, &p0, &s0))
+                return false;
+            int p_sum = p0 + 6;
+            if (p_sum > 38)
+                p_sum = 38;
+            *out_prec = p_sum;
+            *out_scale = s0;
+            return true;
+        }
+        if (strcmp(aname, "min") == 0 || strcmp(aname, "max") == 0)
+            return derive_certified_numeric_bounds_rec(arg, depth + 1, out_prec, out_scale);
+        return false;
+    }
+
+    if (IsA(n, WindowFunc))
+    {
+        WindowFunc *wf = (WindowFunc *) n;
+        char        wname[NAMEDATALEN];
+        if (!is_pg_catalog_func(wf->winfnoid, wname, sizeof(wname)) || wf->winstar ||
+            list_length(wf->args) < 1)
+            return false;
+        Node *arg = (Node *) linitial(wf->args);
+        Oid   at = exprType(arg);
+        if (strcmp(wname, "sum") == 0)
+        {
+            if (at == INT8OID)
+            {
+                *out_prec = 28;
+                *out_scale = 0;
+                return true;
+            }
+            int p0 = 0, s0 = 0;
+            if (!derive_certified_numeric_bounds_rec(arg, depth + 1, &p0, &s0))
+                return false;
+            int p_sum = p0 + 6;
+            if (p_sum > 38)
+                p_sum = 38;
+            *out_prec = p_sum;
+            *out_scale = s0;
+            return true;
+        }
+        if (strcmp(wname, "min") == 0 || strcmp(wname, "max") == 0 ||
+            strcmp(wname, "lag") == 0 || strcmp(wname, "lead") == 0 ||
+            strcmp(wname, "first_value") == 0 || strcmp(wname, "last_value") == 0 ||
+            strcmp(wname, "nth_value") == 0)
+            return derive_certified_numeric_bounds_rec(arg, depth + 1, out_prec, out_scale);
+        return false;
+    }
+
+    return false;
+}
+
+static bool
+derive_certified_numeric_bounds(Node *n, int *out_prec, int *out_scale)
+{
+    int p = 0, s = 0;
+    if (!derive_certified_numeric_bounds_rec(n, 0, &p, &s))
+        return false;
+    if (p < 1 || p > 38 || s < 0 || s > 18 || s > p)
+        return false;
+    if (out_prec)
+        *out_prec = p;
+    if (out_scale)
+        *out_scale = s;
+    return true;
+}
+
+static bool
 is_certified_numeric_subexpr(Node *n)
 {
-    if (!n)
-        return false;
-    if (exprType(n) != NUMERICOID)
-        return false;
-    if (numeric_typmod_valid(exprTypmod(n), NULL, NULL))
-        return true;
-    /* Allow numeric arithmetic/agg/func/const expressions whose leaf Vars will
-     * each be strictly checked against numeric_typmod_valid() inside deparse_var(). */
-    return (IsA(n, Const) || IsA(n, OpExpr) || IsA(n, FuncExpr) ||
-            IsA(n, Aggref) || IsA(n, WindowFunc) || IsA(n, CaseExpr) ||
-            IsA(n, CoalesceExpr) || is_certified_extract_int_node(n));
+    return derive_certified_numeric_bounds(n, NULL, NULL);
 }
 
 static bool
@@ -1209,15 +1558,31 @@ deparse_opexpr(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op, bool on_and_spi
     int32 ltm = exprTypmod(lhs);
     int32 rtm = exprTypmod(rhs);
 
-    /* Allow finite numeric literals and derived numeric expressions (leaf Vars
-     * are strictly checked for bounded NUMERIC(p, s) inside deparse_var()). */
-    bool lhs_ok = is_certified_scalar_type(lt, ltm) || is_certified_numeric_subexpr(lhs);
-    bool rhs_ok = is_certified_scalar_type(rt, rtm) || is_certified_numeric_subexpr(rhs);
+    /* Allow finite numeric literals, bounded derived numeric expressions, and
+     * integer-valued EXTRACT comparisons (EXTRACT is excluded from ROUND). */
+    bool lhs_ok = is_certified_scalar_type(lt, ltm) ||
+                  is_certified_numeric_subexpr(lhs) ||
+                  is_certified_extract_int_node(lhs);
+    bool rhs_ok = is_certified_scalar_type(rt, rtm) ||
+                  is_certified_numeric_subexpr(rhs) ||
+                  is_certified_extract_int_node(rhs);
     if (!lhs_ok || !rhs_ok)
     {
         deparse_set_decline(ctx, PG_WARP_DECLINE_UNSUPPORTED_TYPE,
                             "uncertified operand type in operator '%s'", opname);
         return false;
+    }
+
+    /* Certify derived numeric precision/scale bounds on arithmetic (+, -, *) */
+    if ((strcmp(opname, "+") == 0 || strcmp(opname, "-") == 0 || strcmp(opname, "*") == 0) &&
+        (lt == NUMERICOID || rt == NUMERICOID))
+    {
+        if (!derive_certified_numeric_bounds((Node *) op, NULL, NULL))
+        {
+            deparse_set_decline(ctx, PG_WARP_DECLINE_UNSUPPORTED_TYPE,
+                                "derived NUMERIC precision/scale exceeds DECIMAL(38, 18) bounds");
+            return false;
+        }
     }
 
     const char *sql_op = NULL;
@@ -1341,11 +1706,32 @@ deparse_opexpr(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op, bool on_and_spi
             return false;
         if (lt == DATEOID || rt == DATEOID)
         {
-            bool ok_date_op = (pg_warp_warpdb_abi_version() >= 2u) &&
-                              (opfunc == F_DATE_PLI || opfunc == F_INTEGER_PL_DATE ||
-                               opfunc == F_DATE_MII || opfunc == F_DATE_MI);
-            if (!ok_date_op)
+            if (pg_warp_warpdb_abi_version() < 2u)
                 return false;
+            if (opfunc == F_DATE_MI)
+            {
+                /* DATE - DATE -> int4: finite dates always fit without overflow */
+            }
+            else if (opfunc == F_DATE_PLI || opfunc == F_INTEGER_PL_DATE || opfunc == F_DATE_MII)
+            {
+                /* Certify DATE +/- int4 strictly for bounded constant offsets (|off| <= 365000 days)
+                 * so unbounded column offsets or extreme constants never silently overflow or
+                 * underflow to DATEVAL_NOBEGIN (-infinity). */
+                Node  *int_arg = (opfunc == F_INTEGER_PL_DATE) ? lhs : rhs;
+                Const *ic = IsA(int_arg, Const) ? (Const *) int_arg : try_fold_immutable_const(int_arg);
+                if (!ic || ic->consttype != INT4OID)
+                    return false;
+                if (!ic->constisnull)
+                {
+                    int32 iv = DatumGetInt32(ic->constvalue);
+                    if (iv < -365000 || iv > 365000)
+                        return false;
+                }
+            }
+            else
+            {
+                return false;
+            }
         }
     }
     else if (strcmp(opname, "||") == 0)
@@ -1384,6 +1770,7 @@ deparse_opexpr(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op, bool on_and_spi
         /* '_' and ILIKE are byte-level in WarpDB: require pure-ASCII mirrors & pattern + C locale */
         if (has_under || is_ilike)
         {
+            ctx->used_ascii_only_string_op = true;
             if (!ctx->all_mirrors_ascii || !pat_ascii || !collation_ok_for_order(op->inputcollid))
                 return false;
         }
@@ -1614,6 +2001,7 @@ deparse_funcexpr(DeparseCtx *ctx, DeparseScope *scope, FuncExpr *fn)
     /* Byte-indexed string functions: certified strictly when all mirrors are pure ASCII */
     if (strcmp(fname, "substr") == 0 || strcmp(fname, "substring") == 0)
     {
+        ctx->used_ascii_only_string_op = true;
         if (!ctx->all_mirrors_ascii)
         {
             deparse_set_decline(ctx, PG_WARP_DECLINE_NON_ASCII_STRING_FN, "%s() on non-ASCII mirror", fname);
@@ -1641,6 +2029,7 @@ deparse_funcexpr(DeparseCtx *ctx, DeparseScope *scope, FuncExpr *fn)
 
     if (strcmp(fname, "left") == 0 || strcmp(fname, "right") == 0)
     {
+        ctx->used_ascii_only_string_op = true;
         if (!ctx->all_mirrors_ascii)
         {
             deparse_set_decline(ctx, PG_WARP_DECLINE_NON_ASCII_STRING_FN, "%s() on non-ASCII mirror", fname);
@@ -1662,6 +2051,7 @@ deparse_funcexpr(DeparseCtx *ctx, DeparseScope *scope, FuncExpr *fn)
 
     if (strcmp(fname, "strpos") == 0)
     {
+        ctx->used_ascii_only_string_op = true;
         if (!ctx->all_mirrors_ascii)
         {
             deparse_set_decline(ctx, PG_WARP_DECLINE_NON_ASCII_STRING_FN, "strpos() on non-ASCII mirror");
@@ -1683,6 +2073,7 @@ deparse_funcexpr(DeparseCtx *ctx, DeparseScope *scope, FuncExpr *fn)
 
     if (strcmp(fname, "lower") == 0 || strcmp(fname, "upper") == 0)
     {
+        ctx->used_ascii_only_string_op = true;
         if (!ctx->all_mirrors_ascii)
         {
             deparse_set_decline(ctx, PG_WARP_DECLINE_NON_ASCII_STRING_FN, "%s() on non-ASCII mirror", fname);
@@ -1703,10 +2094,14 @@ deparse_funcexpr(DeparseCtx *ctx, DeparseScope *scope, FuncExpr *fn)
         pg_warp_warpdb_abi_version() >= 2u)
     {
         Node *a0 = (Node *) linitial(fn->args);
-        if (is_certified_numeric_subexpr(a0))
+        int   p0 = 0, s0 = 0;
+        if (derive_certified_numeric_bounds(a0, &p0, &s0))
         {
+            int int_d = p0 - s0;
             if (nargs == 1)
             {
+                if (int_d > 37)
+                    return false;
                 appendStringInfoString(&ctx->sql, "round(");
                 bool ok = deparse_expr(ctx, scope, a0, false);
                 appendStringInfoString(&ctx->sql, ", 0)");
@@ -1724,7 +2119,8 @@ deparse_funcexpr(DeparseCtx *ctx, DeparseScope *scope, FuncExpr *fn)
                     return ok;
                 }
                 int32 dv = DatumGetInt32(c1->constvalue);
-                if (dv >= -18 && dv <= 18)
+                int   pos_dv = (dv > 0) ? (int) dv : 0;
+                if (dv >= -18 && dv <= 18 && (int_d + pos_dv) <= 37)
                 {
                     appendStringInfoString(&ctx->sql, "round(");
                     bool ok = deparse_expr(ctx, scope, a0, false);
@@ -2953,6 +3349,95 @@ resolve_cte_binding(DeparseScope *scope, const char *ctename, Index ctelevelsup,
     return false;
 }
 
+static bool
+matview_is_populated(Oid relid)
+{
+    Relation      volatile mvrel = table_open(relid, AccessShareLock);
+    volatile bool populated = false;
+    PG_TRY();
+    {
+        populated = RelationIsPopulated(mvrel);
+    }
+    PG_FINALLY();
+    {
+        table_close(mvrel, NoLock);
+    }
+    PG_END_TRY();
+    return populated;
+}
+
+static void
+inspect_partition_child_bounds(Oid cid, double *io_est_tups, bool *io_foreign)
+{
+    Relation volatile kr = table_open(cid, NoLock);
+    PG_TRY();
+    {
+        if (kr->rd_rel->relkind == RELKIND_FOREIGN_TABLE)
+            *io_foreign = true;
+        else if (kr->rd_rel->relkind == RELKIND_RELATION && kr->rd_rel->reltuples > 0.0f)
+            *io_est_tups += (double) kr->rd_rel->reltuples;
+    }
+    PG_FINALLY();
+    {
+        table_close(kr, NoLock);
+    }
+    PG_END_TRY();
+}
+
+static void
+inspect_unmirrored_rel_bounds(
+    Oid     relid,
+    char    rk,
+    double *out_est_tups,
+    bool   *out_foreign,
+    bool   *out_sys_cls,
+    char   *relname_buf,
+    size_t  relname_sz)
+{
+    Relation volatile hrel_pg = table_open(relid, AccessShareLock);
+    double            est_tups = 0.0;
+    bool              has_foreign_part = false;
+    bool              is_sys_cls = false;
+
+    if (relname_buf && relname_sz > 0)
+        relname_buf[0] = '\0';
+
+    PG_TRY();
+    {
+        if (relname_buf && relname_sz > 0)
+            snprintf(relname_buf, relname_sz, "%s", RelationGetRelationName(hrel_pg));
+        if (IsSystemClass(relid, hrel_pg->rd_rel))
+        {
+            is_sys_cls = true;
+        }
+        else if (rk == RELKIND_PARTITIONED_TABLE)
+        {
+            List     *kids = find_all_inheritors(relid, AccessShareLock, NULL);
+            ListCell *klc;
+            foreach(klc, kids)
+            {
+                Oid cid = lfirst_oid(klc);
+                if (cid != relid)
+                    inspect_partition_child_bounds(cid, &est_tups, &has_foreign_part);
+            }
+            list_free(kids);
+        }
+        else if (hrel_pg->rd_rel->reltuples > 0.0f)
+        {
+            est_tups = (double) hrel_pg->rd_rel->reltuples;
+        }
+    }
+    PG_FINALLY();
+    {
+        table_close(hrel_pg, NoLock);
+    }
+    PG_END_TRY();
+
+    *out_est_tups = est_tups;
+    *out_foreign = has_foreign_part;
+    *out_sys_cls = is_sys_cls;
+}
+
 /* -------------------------------------------------------------------------
  * Recursive Query* block deparser
  * ------------------------------------------------------------------------- */
@@ -3129,6 +3614,17 @@ deparse_query_node(
             return false;
         }
 
+        /* Exclude system catalogs, TOAST tables, and pg_warp's own internal catalog tables */
+        Oid rel_nsp = get_rel_namespace(rte->relid);
+        Oid warp_ns = get_namespace_oid("warp", true);
+        if (!OidIsValid(rel_nsp) || IsCatalogNamespace(rel_nsp) || IsToastNamespace(rel_nsp) ||
+            (OidIsValid(warp_ns) && rel_nsp == warp_ns))
+        {
+            deparse_set_decline(ctx, PG_WARP_DECLINE_UNSUPPORTED_SQL, "system or internal catalog relation");
+            ctx->depth--;
+            return false;
+        }
+
         /* Strict inheritance & ONLY semantics (SEM-P0-1) */
         char rk = get_rel_relkind(rte->relid);
         if (rk == RELKIND_PARTITIONED_TABLE)
@@ -3154,6 +3650,14 @@ deparse_query_node(
         else if (rk != RELKIND_MATVIEW)
         {
             deparse_set_decline(ctx, PG_WARP_DECLINE_UNSUPPORTED_SQL, "unsupported relkind");
+            ctx->depth--;
+            return false;
+        }
+
+        /* Decline unpopulated materialized views so PostgreSQL raises its exact error */
+        if (rk == RELKIND_MATVIEW && !matview_is_populated(rte->relid))
+        {
+            deparse_set_decline(ctx, PG_WARP_DECLINE_UNSUPPORTED_SQL, "unpopulated materialized view");
             ctx->depth--;
             return false;
         }
@@ -3208,35 +3712,19 @@ deparse_query_node(
 
             /* O(1) planner pre-filter on reltuples (allow reltuples < 0 for unanalyzed small tables;
              * runtime scan strictly caps actual visible rows at pg_warp.hybrid_heap_max_rows). */
-            Relation hrel_pg = table_open(rte->relid, AccessShareLock);
-            double   est_tups = 0.0;
-            bool     has_foreign_part = false;
-            if (rk == RELKIND_PARTITIONED_TABLE)
-            {
-                List     *kids = find_all_inheritors(rte->relid, AccessShareLock, NULL);
-                ListCell *klc;
-                foreach(klc, kids)
-                {
-                    Oid cid = lfirst_oid(klc);
-                    if (cid == rte->relid)
-                        continue;
-                    Relation kr = table_open(cid, AccessShareLock);
-                    if (kr->rd_rel->relkind == RELKIND_FOREIGN_TABLE)
-                        has_foreign_part = true;
-                    else if (kr->rd_rel->relkind == RELKIND_RELATION && kr->rd_rel->reltuples > 0.0f)
-                        est_tups += (double) kr->rd_rel->reltuples;
-                    table_close(kr, NoLock);
-                }
-                list_free(kids);
-            }
-            else if (hrel_pg->rd_rel->reltuples > 0.0f)
-            {
-                est_tups = (double) hrel_pg->rd_rel->reltuples;
-            }
-            char relname_buf[NAMEDATALEN];
-            snprintf(relname_buf, sizeof(relname_buf), "%s", RelationGetRelationName(hrel_pg));
-            table_close(hrel_pg, NoLock);
+            double est_tups = 0.0;
+            bool   has_foreign_part = false;
+            bool   is_sys_cls = false;
+            char   relname_buf[NAMEDATALEN];
+            inspect_unmirrored_rel_bounds(rte->relid, rk, &est_tups, &has_foreign_part,
+                                          &is_sys_cls, relname_buf, sizeof(relname_buf));
 
+            if (is_sys_cls)
+            {
+                deparse_set_decline(ctx, PG_WARP_DECLINE_UNSUPPORTED_SQL, "system catalog relation");
+                ctx->depth--;
+                return false;
+            }
             if (has_foreign_part)
             {
                 deparse_set_decline(ctx, PG_WARP_DECLINE_UNSUPPORTED_SQL,
@@ -3479,6 +3967,18 @@ pg_warp_deparse_query(Query *parse, PgWarpDeparsedQuery *out)
                                   ? ctx.decline_reason
                                   : PG_WARP_DECLINE_UNSUPPORTED_SQL;
         snprintf(out->decline_detail, sizeof(out->decline_detail), "%s", ctx.decline_detail);
+        pfree(ctx.sql.data);
+        pfree(ctx.mirrors_csv.data);
+        return false;
+    }
+
+    /* Post-deparse global ASCII invariant: catches outer ASCII-only string ops whose
+     * nested subquery/CTE/hybrid table cleared all_mirrors_ascii later in the tree. */
+    if (ctx.used_ascii_only_string_op && !ctx.all_mirrors_ascii)
+    {
+        out->decline_reason = PG_WARP_DECLINE_NON_ASCII_STRING_FN;
+        snprintf(out->decline_detail, sizeof(out->decline_detail),
+                 "ASCII-only string operation combined with non-ASCII or unmirrored relation");
         pfree(ctx.sql.data);
         pfree(ctx.mirrors_csv.data);
         return false;

@@ -22,7 +22,7 @@ concurrency:
 env:
   WARPCC_TAG: v0.3.1
   WARPCC_COMMIT: cb28456fddf8ead224bce1bb77dd13791e34258d
-  WARPDB_VERSION: v2.2.0
+  WARPDB_VERSION: v2.2.1
   DUCKDB_PIP_VERSION: "2.0.1"
 
 jobs:
@@ -37,44 +37,44 @@ jobs:
           - name: linux-x86_64-pg16
             os: ubuntu-24.04
             pg_ver: "16"
-            warpdb_tar: warpdb-v2.2.0-linux-x86_64.tar.gz
-            warpdb_sha256: 660773344c46717f55b34d204b98ba880b707fc5deaba74a05d7ce75c918c343
+            warpdb_tar: warpdb-v2.2.1-linux-x86_64.tar.gz
+            warpdb_sha256: e8dd1f4f25b513d3f559c4be6e56977117e1c07fbb709714d6667e538a1100b9
             lib_ext: so
           - name: linux-x86_64-pg17
             os: ubuntu-24.04
             pg_ver: "17"
-            warpdb_tar: warpdb-v2.2.0-linux-x86_64.tar.gz
-            warpdb_sha256: 660773344c46717f55b34d204b98ba880b707fc5deaba74a05d7ce75c918c343
+            warpdb_tar: warpdb-v2.2.1-linux-x86_64.tar.gz
+            warpdb_sha256: e8dd1f4f25b513d3f559c4be6e56977117e1c07fbb709714d6667e538a1100b9
             lib_ext: so
           - name: linux-x86_64-pg18
             os: ubuntu-24.04
             pg_ver: "18"
-            warpdb_tar: warpdb-v2.2.0-linux-x86_64.tar.gz
-            warpdb_sha256: 660773344c46717f55b34d204b98ba880b707fc5deaba74a05d7ce75c918c343
+            warpdb_tar: warpdb-v2.2.1-linux-x86_64.tar.gz
+            warpdb_sha256: e8dd1f4f25b513d3f559c4be6e56977117e1c07fbb709714d6667e538a1100b9
             lib_ext: so
           - name: linux-arm64-pg16
             os: ubuntu-24.04-arm
             pg_ver: "16"
-            warpdb_tar: warpdb-v2.2.0-linux-aarch64.tar.gz
-            warpdb_sha256: 38ddacbd2e33b9298c7075076b23f16fa7a876caeff08acf52ad07d5b1922c46
+            warpdb_tar: warpdb-v2.2.1-linux-aarch64.tar.gz
+            warpdb_sha256: fa64f62615a2638777e15bcc6f38b05d0e0c9649da0a4c71690d1e8842f96e53
             lib_ext: so
           - name: linux-arm64-pg17
             os: ubuntu-24.04-arm
             pg_ver: "17"
-            warpdb_tar: warpdb-v2.2.0-linux-aarch64.tar.gz
-            warpdb_sha256: 38ddacbd2e33b9298c7075076b23f16fa7a876caeff08acf52ad07d5b1922c46
+            warpdb_tar: warpdb-v2.2.1-linux-aarch64.tar.gz
+            warpdb_sha256: fa64f62615a2638777e15bcc6f38b05d0e0c9649da0a4c71690d1e8842f96e53
             lib_ext: so
           - name: linux-arm64-pg18
             os: ubuntu-24.04-arm
             pg_ver: "18"
-            warpdb_tar: warpdb-v2.2.0-linux-aarch64.tar.gz
-            warpdb_sha256: 38ddacbd2e33b9298c7075076b23f16fa7a876caeff08acf52ad07d5b1922c46
+            warpdb_tar: warpdb-v2.2.1-linux-aarch64.tar.gz
+            warpdb_sha256: fa64f62615a2638777e15bcc6f38b05d0e0c9649da0a4c71690d1e8842f96e53
             lib_ext: so
           - name: macos-arm64-pg18
             os: macos-15
             pg_ver: "18"
-            warpdb_tar: warpdb-v2.2.0-darwin-arm64.tar.gz
-            warpdb_sha256: 4cd93f084accea3723336d2004548b5fc15caff01098d3798cd8068f20eb5f1d
+            warpdb_tar: warpdb-v2.2.1-darwin-arm64.tar.gz
+            warpdb_sha256: 5a41a1f60a5dcf80de1408aaac4f03b9090cfab00a3c31938d1ac5a71b1a1c5f
             lib_ext: dylib
 
     steps:
@@ -103,7 +103,7 @@ jobs:
           PG_PREFIX="$(brew --prefix postgresql@18)"
           echo "PG_BIN_DIR=${PG_PREFIX}/bin" >> "$GITHUB_ENV"
 
-      - name: Build pinned warpcc v0.3.1 & verify WarpDB v2.2.0 runtime SHA256
+      - name: Build pinned warpcc v0.3.1 & verify WarpDB v2.2.1 runtime SHA256
         shell: bash
         run: |
           set -euo pipefail
@@ -159,6 +159,8 @@ jobs:
           test -f "${STAGE}${SHAREDIR}/extension/pg_warp.control"
           test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.6.sql"
           test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.5--0.6.sql"
+          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.6.1.sql"
+          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.6--0.6.1.sql"
           make PG_CONFIG="${PG_BIN_DIR}/pg_config" DESTDIR="${STAGE}" uninstall
           test ! -f "${STAGE}${PKGLIB}/pg_warp.${{ matrix.lib_ext }}"
 
@@ -173,7 +175,7 @@ jobs:
             ! otool -L build/warpjit.dylib build/pg_warp.dylib | grep -E "libwarpdb|libwarpcc"
           fi
 
-      - name: Run all 7 test suites (including v0.5 hardening & v0.6 features)
+      - name: Run all 8 test suites (including v0.5 hardening, v0.6 features, & v0.6.1 red-team)
         shell: bash
         run: |
           set -euo pipefail
@@ -185,6 +187,7 @@ jobs:
           "$PY" tests/test_v0_4_htap_partition_cancel.py
           "$PY" tests/test_v0_5_redteam_hardening.py
           "$PY" tests/test_v0_6_features.py
+          "$PY" tests/test_v0_6_1_redteam.py
 
   linux-x86_64-pg18-asan-ubsan:
     name: linux-x86_64-pg18-asan-ubsan
@@ -213,8 +216,8 @@ jobs:
           cp /tmp/warpcc/build/ftlc-bootstrap "$HOME/.ftlc/bin/ftlc"
           cp /tmp/warpcc/build/libwarpcc.so "$HOME/.ftlc/lib/"
 
-          curl -fsSL "https://github.com/CharlesScottBradley/warpdb/releases/download/${WARPDB_VERSION}/warpdb-v2.2.0-linux-x86_64.tar.gz" -o /tmp/warpdb.tar.gz
-          echo "660773344c46717f55b34d204b98ba880b707fc5deaba74a05d7ce75c918c343  /tmp/warpdb.tar.gz" | sha256sum -c -
+          curl -fsSL "https://github.com/CharlesScottBradley/warpdb/releases/download/${WARPDB_VERSION}/warpdb-v2.2.1-linux-x86_64.tar.gz" -o /tmp/warpdb.tar.gz
+          echo "e8dd1f4f25b513d3f559c4be6e56977117e1c07fbb709714d6667e538a1100b9  /tmp/warpdb.tar.gz" | sha256sum -c -
           mkdir -p /tmp/warpdb_unpack
           tar -xzf /tmp/warpdb.tar.gz -C /tmp/warpdb_unpack
           cp /tmp/warpdb_unpack/warpdb-*/lib/libwarpdb.so "$HOME/.ftlc/lib/"
@@ -238,6 +241,7 @@ jobs:
           python3 tests/test_pg_warp_bridge.py
           python3 tests/test_v0_5_redteam_hardening.py
           python3 tests/test_v0_6_features.py
+          python3 tests/test_v0_6_1_redteam.py
 
   bench-linux-x86_64:
     name: bench-linux-x86_64-pg18
@@ -268,8 +272,8 @@ jobs:
           cp /tmp/warpcc/build/ftlc-bootstrap "$HOME/.ftlc/bin/ftlc"
           cp /tmp/warpcc/build/libwarpcc.so "$HOME/.ftlc/lib/"
 
-          curl -fsSL "https://github.com/CharlesScottBradley/warpdb/releases/download/${WARPDB_VERSION}/warpdb-v2.2.0-linux-x86_64.tar.gz" -o /tmp/warpdb.tar.gz
-          echo "660773344c46717f55b34d204b98ba880b707fc5deaba74a05d7ce75c918c343  /tmp/warpdb.tar.gz" | sha256sum -c -
+          curl -fsSL "https://github.com/CharlesScottBradley/warpdb/releases/download/${WARPDB_VERSION}/warpdb-v2.2.1-linux-x86_64.tar.gz" -o /tmp/warpdb.tar.gz
+          echo "e8dd1f4f25b513d3f559c4be6e56977117e1c07fbb709714d6667e538a1100b9  /tmp/warpdb.tar.gz" | sha256sum -c -
           mkdir -p /tmp/warpdb_unpack
           tar -xzf /tmp/warpdb.tar.gz -C /tmp/warpdb_unpack
           cp /tmp/warpdb_unpack/warpdb-*/lib/libwarpdb.so "$HOME/.ftlc/lib/"

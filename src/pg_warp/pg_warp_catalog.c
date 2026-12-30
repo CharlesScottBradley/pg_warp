@@ -11,6 +11,7 @@
  */
 
 #include "pg_warp_internal.h"
+#include "warpcc_resolve.h"
 
 #include "access/htup_details.h"
 #include "access/relation.h"
@@ -71,6 +72,7 @@ pg_warp_sec_ctx_push(PgWarpSecCtx *ctx)
     SetUserIdAndSecContext(
         BOOTSTRAP_SUPERUSERID,
         ctx->saved_sec_ctx | SECURITY_LOCAL_USERID_CHANGE | SECURITY_RESTRICTED_OPERATION);
+    pg_warp_internal_spi_depth++;
     ctx->active = true;
 }
 
@@ -79,6 +81,8 @@ pg_warp_sec_ctx_pop(PgWarpSecCtx *ctx)
 {
     if (ctx && ctx->active)
     {
+        if (pg_warp_internal_spi_depth > 0)
+            pg_warp_internal_spi_depth--;
         SetUserIdAndSecContext(ctx->saved_uid, ctx->saved_sec_ctx);
         ctx->active = false;
     }
@@ -461,6 +465,10 @@ pg_warp_tx_on_commit(void)
 void
 pg_warp_tx_on_abort(void)
 {
+    /* Release any shmem concurrency slot owned by this backend on abort/error */
+    pg_warp_shmem_release_my_query_slot();
+    pg_warp_internal_spi_depth = 0;
+
     /* Rolled-back transactions never bump shared-memory dirty_epoch or drop live mirrors */
     g_tx_dirty_cnt = 0;
     g_tx_pending_drops_cnt = 0;
@@ -656,6 +664,7 @@ pg_warp_ensure_cancel_watcher(void)
     if (!IsUnderPostmaster)
         return;
 
+    pg_warp_ensure_backend_exit_hooks();
     (void) pthread_once(&g_cancel_atfork_once, cancel_register_atfork);
 
     pid_t me = getpid();
@@ -755,6 +764,56 @@ pg_warp_execute_cancellable(warpdb_session_t *sess, const char *sql, const char 
     return res;
 }
 
+int32_t
+pg_warp_execute_cancellable_export(
+    warpdb_session_t *sess,
+    const char       *select_sql,
+    const char       *out_path,
+    int64_t          *out_rows)
+{
+    const WarpdbApi *api = pg_warp_get_warpdb_api();
+    if (!sess || !api || !api->export_parquet_fn)
+        return -1;
+
+    CHECK_FOR_INTERRUPTS();
+    pg_warp_ensure_cancel_watcher();
+
+    bool             watching = (g_cancel_thread_started && g_cancel_thread_pid == getpid() && api->cancel_fn != NULL);
+    volatile int32_t rc = -1;
+
+    if (watching)
+    {
+        pthread_mutex_lock(&g_cancel_mu);
+        g_cancel_sess = sess;
+        g_cancel_sent = false;
+        g_cancel_active = true;
+        pthread_cond_signal(&g_cancel_cv);
+        pthread_mutex_unlock(&g_cancel_mu);
+    }
+
+    PG_TRY();
+    {
+        rc = api->export_parquet_fn(sess, select_sql, out_path, out_rows);
+    }
+    PG_FINALLY();
+    {
+        if (watching)
+        {
+            pthread_mutex_lock(&g_cancel_mu);
+            g_cancel_active = false;
+            g_cancel_sess = NULL;
+            g_cancel_sent = false;
+            pthread_mutex_unlock(&g_cancel_mu);
+        }
+    }
+    PG_END_TRY();
+
+    if (QueryCancelPending || ProcDiePending)
+        CHECK_FOR_INTERRUPTS();
+
+    return rc;
+}
+
 /* -------------------------------------------------------------------------
  * Optional runtime-dlopen libwarpdb loader & role/DB-isolated session
  * ------------------------------------------------------------------------- */
@@ -811,6 +870,8 @@ try_dlopen_warpdb(const char *path)
         dlsym(h, "warpdb_register_udaf");
     tmp.execute_fn = (warpdb_result_t *(*)(warpdb_session_t *, const char *, const char *))
         dlsym(h, "warpdb_execute");
+    tmp.export_parquet_fn = (int32_t (*)(warpdb_session_t *, const char *, const char *, int64_t *))
+        dlsym(h, "warpdb_export_parquet");
     tmp.export_arrow_fn = (int32_t (*)(warpdb_result_t *, struct ArrowSchema *, struct ArrowArray *))
         dlsym(h, "warpdb_result_export_arrow");
     tmp.stats_json_fn = (const char *(*)(warpdb_result_t *))
@@ -939,6 +1000,12 @@ pg_warp_ensure_db_dir(char *db_dir, size_t db_sz, char *cache_dir, size_t cache_
 
 static char g_wdb_sess_temp_dir[MAXPGPATH] = "";
 
+void
+pg_warp_invalidate_session_temp_dir(void)
+{
+    g_wdb_sess_temp_dir[0] = '\0';
+}
+
 static void
 enforce_session_policies(const WarpdbApi *api, warpdb_session_t *sess)
 {
@@ -957,6 +1024,17 @@ enforce_session_policies(const WarpdbApi *api, warpdb_session_t *sess)
         ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
                         errmsg("pg_warp: failed to enforce WarpDB UDF policy")));
 
+    /* Fail closed when resource guardrails are configured on an ABI v1 libwarpdb */
+    if (pg_warp_guc_memory_limit_kb > 0 && !api->set_memory_limit_fn)
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("pg_warp: pg_warp.memory_limit requires WarpDB C ABI v2+ (libwarpdb v2.2+)")));
+
+    if (pg_warp_guc_temp_dir && pg_warp_guc_temp_dir[0] && !api->set_temp_dir_fn)
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("pg_warp: pg_warp.temp_dir requires WarpDB C ABI v2+ (libwarpdb v2.2+)")));
+
     /* Enforce per-session WarpDB memory_limit and spill directory (C ABI v2+) */
     if (api->set_memory_limit_fn)
     {
@@ -971,21 +1049,80 @@ enforce_session_policies(const WarpdbApi *api, warpdb_session_t *sess)
     if (api->set_temp_dir_fn)
     {
         char eff_dir[MAXPGPATH];
+        bool is_default_spill = !(pg_warp_guc_temp_dir && pg_warp_guc_temp_dir[0]);
         eff_dir[0] = '\0';
-        if (pg_warp_guc_temp_dir && pg_warp_guc_temp_dir[0])
+        if (!is_default_spill)
         {
-            snprintf(eff_dir, sizeof(eff_dir), "%s", pg_warp_guc_temp_dir);
+            int n = snprintf(eff_dir, sizeof(eff_dir), "%s", pg_warp_guc_temp_dir);
+            if (n <= 0 || (size_t) n >= sizeof(eff_dir))
+                ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                                errmsg("pg_warp: pg_warp.temp_dir exceeds maximum path length")));
         }
         else if (DataDir && DataDir[0] && OidIsValid(MyDatabaseId))
         {
-            snprintf(eff_dir, sizeof(eff_dir), "%s/pg_warpdb/db_%u/_spill",
-                     DataDir, (unsigned) MyDatabaseId);
+            char db_dir[MAXPGPATH];
+            char cache_dir[MAXPGPATH];
+            if (!pg_warp_ensure_db_dir(db_dir, sizeof(db_dir), cache_dir, sizeof(cache_dir)))
+                ereport(ERROR, (errcode(ERRCODE_IO_ERROR),
+                                errmsg("pg_warp: failed to prepare database mirror directory for spill")));
+            int n = snprintf(eff_dir, sizeof(eff_dir), "%s/_spill", db_dir);
+            if (n <= 0 || (size_t) n >= sizeof(eff_dir))
+                ereport(ERROR, (errcode(ERRCODE_IO_ERROR),
+                                errmsg("pg_warp: default spill directory path too long")));
         }
+
         if (eff_dir[0] && strcmp(g_wdb_sess_temp_dir, eff_dir) != 0)
         {
+            if (is_default_spill)
+            {
+                if (mkdir(eff_dir, 0700) != 0 && errno != EEXIST)
+                    ereport(ERROR,
+                            (errcode(ERRCODE_IO_ERROR),
+                             errmsg("pg_warp: failed to create default spill directory '%s': %m", eff_dir)));
+            }
+
+            struct stat st;
+            if (lstat(eff_dir, &st) != 0)
+                ereport(ERROR,
+                        (errcode(ERRCODE_IO_ERROR),
+                         errmsg("pg_warp: temp_dir '%s' does not exist or cannot be accessed: %m", eff_dir)));
+            if (S_ISLNK(st.st_mode))
+                ereport(ERROR,
+                        (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                         errmsg("pg_warp: temp_dir '%s' must not be a symbolic link", eff_dir)));
+            if (!S_ISDIR(st.st_mode))
+                ereport(ERROR,
+                        (errcode(ERRCODE_IO_ERROR),
+                         errmsg("pg_warp: temp_dir '%s' is not a directory", eff_dir)));
+
+            if (is_default_spill)
+            {
+                if ((st.st_mode & 0077) != 0)
+                {
+                    if (chmod(eff_dir, 0700) != 0 || lstat(eff_dir, &st) != 0 || (st.st_mode & 0077) != 0)
+                        ereport(ERROR,
+                                (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                                 errmsg("pg_warp: default spill directory '%s' must have mode 0700", eff_dir)));
+                }
+            }
+            else if ((st.st_mode & (S_IWGRP | S_IWOTH | S_IROTH)) != 0)
+            {
+                ereport(ERROR,
+                        (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                         errmsg("pg_warp: temp_dir '%s' must not be group/world-writable or world-readable", eff_dir),
+                         errhint("Tighten permissions with chmod 0700 '%s'.", eff_dir)));
+            }
+
+            if (access(eff_dir, W_OK | X_OK) != 0)
+                ereport(ERROR,
+                        (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                         errmsg("pg_warp: temp_dir '%s' is not writable by PostgreSQL backend", eff_dir)));
+
             if (api->set_temp_dir_fn(sess, eff_dir) != 0)
-                ereport(ERROR, (errcode(ERRCODE_IO_ERROR),
-                                errmsg("pg_warp: failed to configure WarpDB temp_dir '%s'", eff_dir)));
+                ereport(ERROR,
+                        (errcode(ERRCODE_IO_ERROR),
+                         errmsg("pg_warp: failed to configure WarpDB temp_dir '%s': %s",
+                                eff_dir, api->last_error_fn ? api->last_error_fn() : "unknown")));
             snprintf(g_wdb_sess_temp_dir, sizeof(g_wdb_sess_temp_dir), "%s", eff_dir);
         }
     }
@@ -1004,6 +1141,8 @@ pg_warp_get_session(bool require_available)
                      errhint("Set WARPDB_LIB_PATH or pg_warp.warpdb_lib_path, or install libwarpdb into ~/.ftlc/lib.")));
         return NULL;
     }
+
+    pg_warp_ensure_backend_exit_hooks();
 
     pid_t       me = getpid();
     Oid         cur_db = MyDatabaseId;
@@ -1035,6 +1174,17 @@ pg_warp_get_session(bool require_available)
             ereport(ERROR, (errcode(ERRCODE_IO_ERROR),
                             errmsg("pg_warp: failed to prepare database mirror directory under DataDir")));
         return NULL;
+    }
+
+    /* If WARPCC_BIN is unset and no watcher thread is active yet, propagate our
+     * sibling-resolved warpcc binary so libwarpdb/libwarpcc find it under --no-symlinks. */
+    if (!g_cancel_thread_started && !getenv("WARPCC_BIN") && !getenv("WARPCC"))
+    {
+        char        wcc_buf[MAXPGPATH];
+        const char *wcc = pg_warp_resolve_warpcc_bin(
+            (const void *) (uintptr_t) pg_warp_get_session, wcc_buf, sizeof(wcc_buf));
+        if (wcc && wcc[0])
+            (void) setenv("WARPCC_BIN", wcc, 0);
     }
 
     g_wdb_sess = api->open_fn(db_dir, want_backend, cache_dir, pg_warp_guc_threads, 0);
@@ -1219,6 +1369,13 @@ pg_warp_compute_schema_hash(TupleDesc tupdesc)
         h = fnv1a_bytes(h, &typid, sizeof(typid));
         h = fnv1a_bytes(h, &typmod, sizeof(typmod));
         h = fnv1a_bytes(h, &nn, sizeof(nn));
+        if (typid == UUIDOID)
+        {
+            /* Mix UUID wire-encoding version (ABI v1 text vs ABI v2 16-byte w:16) so
+             * an in-place upgrade from ABI v1 to ABI v2 forces mirror resync cleanly. */
+            uint8 uver = (pg_warp_warpdb_abi_version() >= 2u) ? 2 : 1;
+            h = fnv1a_bytes(h, &uver, sizeof(uver));
+        }
     }
     return (int64) h;
 }

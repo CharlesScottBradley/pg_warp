@@ -68,7 +68,7 @@ def test_suite_1_upgrade_hybrid_and_direct_scan(root: Path, libwarpdb: str) -> N
             "pg_warp.zygote": "on",
         },
     ) as pg:
-        # 1. Full 0.1 -> 0.6 extension upgrade chain
+        # 1. Full 0.1 -> 0.6.1 extension upgrade chain
         pg.psql("""
             CREATE EXTENSION pg_warp VERSION '0.1';
             ALTER EXTENSION pg_warp UPDATE TO '0.2';
@@ -76,10 +76,11 @@ def test_suite_1_upgrade_hybrid_and_direct_scan(root: Path, libwarpdb: str) -> N
             ALTER EXTENSION pg_warp UPDATE TO '0.4';
             ALTER EXTENSION pg_warp UPDATE TO '0.5';
             ALTER EXTENSION pg_warp UPDATE TO '0.6';
+            ALTER EXTENSION pg_warp UPDATE TO '0.6.1';
         """)
-        assert pg.query_rows("SELECT extversion FROM pg_extension WHERE extname = 'pg_warp';") == ["0.6"]
+        assert pg.query_rows("SELECT extversion FROM pg_extension WHERE extname = 'pg_warp';") == ["0.6.1"]
         st = json.loads(pg.query_rows("SELECT warp.status();")[0])
-        assert st["version"] == "0.6.0", f"Unexpected version: {st}"
+        assert st["version"] == "0.6.1", f"Unexpected version: {st}"
         assert st["warpdb_abi_version"] >= 2, f"Expected WarpDB ABI >= 2, got {st}"
 
         # 2. Hybrid mirrored fact + unmirrored lookup table (including an unprojected bytea column!)
@@ -265,10 +266,15 @@ def test_suite_2_types_uuid_jsonb_decimal_date_and_sync(root: Path, libwarpdb: s
                 )
                 assert_accel_parity(pg, "round-sum-numeric", "SELECT round(sum(price), 2) FROM u_orders;")
 
-                # DATE +/- int4, int4 + DATE, DATE - DATE
+                # Bounded constant DATE +/- int4, int4 + DATE, and DATE - DATE accelerate;
+                # unbounded column offsets fail closed cleanly to PG with exact parity.
                 assert_accel_parity(
-                    pg, "date-arith",
-                    "SELECT dt + off, off + dt, dt - off, dt - DATE '2026-01-01' FROM u_orders ORDER BY uid;",
+                    pg, "date-arith-const",
+                    "SELECT dt + 7, 7 + dt, dt - 30, dt - DATE '2026-01-01' FROM u_orders ORDER BY uid;",
+                )
+                assert_declined_parity(
+                    pg, "date-arith-col-offset-decline",
+                    "SELECT dt + off, off + dt, dt - off FROM u_orders ORDER BY uid;",
                 )
 
             # UUID Primary Key incremental sync (INSERT, UPDATE, DELETE) in BOTH replica and logical modes!
@@ -292,7 +298,8 @@ def test_suite_3_guardrails_concurrency_telemetry_and_lakehouse(root: Path, libw
     print("Running v0.6 Suite 3: Guardrails, concurrency admission, telemetry, mirror advisor, lakehouse TVFs...")
     with tempfile.TemporaryDirectory(prefix="pg_warp_v06_io_") as io_dir:
         spill_dir = os.path.join(io_dir, "spill")
-        os.makedirs(spill_dir, exist_ok=True)
+        os.makedirs(spill_dir, mode=0o700, exist_ok=True)
+        os.chmod(spill_dir, 0o700)
         with EphemeralPG(
             str(root / "build"),
             shared_preload_libraries="pg_warp",

@@ -23,6 +23,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 PG_MODULE_MAGIC;
 
@@ -58,7 +59,9 @@ int    pg_warp_guc_queue_timeout_ms = 0;
 bool   pg_warp_guc_log_declines = false;
 
 planner_hook_type pg_warp_prev_planner_hook = NULL;
+int               pg_warp_internal_spi_depth = 0;
 static object_access_hook_type pg_warp_prev_object_access_hook = NULL;
+static pid_t                   g_exit_hooks_pid = 0;
 
 extern void pg_warp_install_shmem_hooks(void);
 
@@ -106,13 +109,34 @@ check_temp_dir_guc(char **newval, void **extra, GucSource source)
     const char *p = *newval;
     if (p[0] == '\0')
         return true;
+    size_t plen = strlen(p);
+    if (plen >= MAXPGPATH || plen > 512)
+    {
+        GUC_check_errdetail("pg_warp.temp_dir path is too long (max 512 bytes).");
+        return false;
+    }
     if (p[0] != '/')
     {
         GUC_check_errdetail("pg_warp.temp_dir must be empty or an absolute path.");
         return false;
     }
+    for (size_t i = 0; i < plen; i++)
+    {
+        unsigned char c = (unsigned char) p[i];
+        if (c < 0x20U || c == 0x7FU)
+        {
+            GUC_check_errdetail("pg_warp.temp_dir must not contain control characters.");
+            return false;
+        }
+    }
+    if (strstr(p, "//") != NULL)
+    {
+        GUC_check_errdetail("pg_warp.temp_dir must not contain '//' path segments.");
+        return false;
+    }
     if (strstr(p, "/../") != NULL ||
-        (strlen(p) >= 3 && strcmp(p + strlen(p) - 3, "/..") == 0))
+        strcmp(p, "..") == 0 ||
+        (plen >= 3 && strcmp(p + plen - 3, "/..") == 0))
     {
         GUC_check_errdetail("pg_warp.temp_dir must not contain '..' path segments.");
         return false;
@@ -192,6 +216,22 @@ pg_warp_before_shmem_exit_cb(int code, Datum arg)
     (void) code;
     (void) arg;
     pg_warp_shmem_release_my_query_slot();
+}
+
+void
+pg_warp_ensure_backend_exit_hooks(void)
+{
+    /* Never register in postmaster (_PG_init): forked children wipe postmaster
+     * exit callbacks via on_exit_reset(). Register lazily once per backend PID. */
+    if (process_shared_preload_libraries_in_progress || !IsUnderPostmaster)
+        return;
+
+    pid_t me = getpid();
+    if (g_exit_hooks_pid == me)
+        return;
+    g_exit_hooks_pid = me;
+    before_shmem_exit(pg_warp_before_shmem_exit_cb, (Datum) 0);
+    on_proc_exit(pg_warp_proc_exit_cb, (Datum) 0);
 }
 
 void
@@ -402,7 +442,7 @@ _PG_init(void)
         0,
         0,
         MAX_KILOBYTES,
-        PGC_USERSET,
+        PGC_SUSET,
         GUC_UNIT_KB,
         NULL,
         NULL,
@@ -427,7 +467,7 @@ _PG_init(void)
         &pg_warp_guc_max_concurrent_queries,
         0,
         0,
-        1024,
+        PG_WARP_MAX_CONCURRENT_SLOTS,
         PGC_SIGHUP,
         0,
         NULL,
@@ -545,8 +585,8 @@ _PG_init(void)
 
     RegisterXactCallback(pg_warp_xact_callback, NULL);
     RegisterSubXactCallback(pg_warp_subxact_callback, NULL);
-    before_shmem_exit(pg_warp_before_shmem_exit_cb, (Datum) 0);
-    on_proc_exit(pg_warp_proc_exit_cb, (Datum) 0);
+    /* Backend exit hooks are registered lazily per backend PID via
+     * pg_warp_ensure_backend_exit_hooks() after postmaster fork + on_exit_reset(). */
 }
 
 PG_FUNCTION_INFO_V1(pg_warp_status);
@@ -570,7 +610,7 @@ pg_warp_status(PG_FUNCTION_ARGS)
 
     initStringInfo(&buf);
     appendStringInfo(&buf,
-        "{\"version\":\"0.6.0\","
+        "{\"version\":\"0.6.1\","
         "\"libwarpdb_available\":%s,"
         "\"warpdb_abi_version\":%u,"
         "\"zygote_socket_active\":%s,"
