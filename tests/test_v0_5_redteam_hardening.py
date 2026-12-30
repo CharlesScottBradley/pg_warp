@@ -532,6 +532,9 @@ def test_suite_4_deparser_semantics_and_fallback(root: Path, libwarpdb: str) -> 
             pg, "boolean-test-3vl",
             "SELECT id, flag IS TRUE, flag IS NOT TRUE, flag IS FALSE, flag IS NOT FALSE FROM sem_ascii ORDER BY id;",
         )
+        # - v0.6 certified SUM(int8) (exact DECIMAL128) and exact ROUND(numeric, const_int)
+        assert_accelerated_with_parity(pg, "sum-int8-v06", "SELECT sum(i8) FROM sem_ascii;")
+        assert_accelerated_with_parity(pg, "round-numeric-scale-v06", "SELECT id, round(dec2, 2) FROM sem_ascii ORDER BY id;")
         # - Constant integer GROUP BY (1+1) cleanly declines (never hijacked as ordinal 2!)
         assert_declined_with_parity(pg, "const-int-groupby", "SELECT count(*), sum(id) FROM sem_ascii GROUP BY (1 + 1);")
         # - Dead CASE WHEN false THEN 1/0 END does not crash at plan time!
@@ -547,10 +550,8 @@ def test_suite_4_deparser_semantics_and_fallback(root: Path, libwarpdb: str) -> 
             ("unconstrained-numeric", "SELECT id, u_num FROM sem_uncert ORDER BY id;"),
             ("interval-type", "SELECT id, iv FROM sem_uncert ORDER BY id;"),
             ("int-division", "SELECT id, (id + 4) / 2, (-id - 2) / 2 FROM sem_ascii ORDER BY id;"),
-            ("sum-int8", "SELECT sum(i8) FROM sem_ascii;"),
             ("log10-fn", "SELECT id, log(f8) FROM sem_ascii WHERE f8 > 0 ORDER BY id;"),
             ("round-float8-bankers", "SELECT id, round(f8) FROM sem_ascii ORDER BY id;"),
-            ("round-numeric-scale", "SELECT id, round(dec2, 2) FROM sem_ascii ORDER BY id;"),
             ("extract-second-frac", "SELECT id, EXTRACT(SECOND FROM ts) FROM sem_ascii ORDER BY id;"),
             ("timestamptz-extract", "SELECT id, EXTRACT(HOUR FROM tstz) FROM sem_ascii ORDER BY id;"),
             ("like-backslash-escape", r"SELECT id FROM sem_ascii WHERE s LIKE 'a\\_b%' ORDER BY id;"),

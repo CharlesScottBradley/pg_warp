@@ -1,6 +1,6 @@
 # pg_warp PostgreSQL extension (MITNC-1.0, Copyright 2026 Charles Scott Bradley)
 comment = 'pg_warp: FTLC/libwarpcc C23 JIT zygote and incremental WarpDB analytical bridge for PostgreSQL'
-default_version = '0.5'
+default_version = '0.6'
 module_pathname = 'pg_warp'
 relocatable = false
 schema = warp

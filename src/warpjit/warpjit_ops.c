@@ -239,14 +239,38 @@ warpjit_op_can_inline_func(Oid fn_oid, int nargs, Oid collation)
             case F_DATE_LE:
             case F_DATE_GT:
             case F_DATE_GE:
+            case F_DATE_CMP:
             case F_DATE_LARGER:
             case F_DATE_SMALLER:
+            case F_DATE_PLI:
+            case F_INTEGER_PL_DATE:
+            case F_DATE_MII:
+            case F_DATE_MI:
             case F_TIMESTAMP_EQ:
             case F_TIMESTAMP_NE:
             case F_TIMESTAMP_LT:
             case F_TIMESTAMP_LE:
             case F_TIMESTAMP_GT:
             case F_TIMESTAMP_GE:
+            case F_TIMESTAMP_CMP:
+            case F_TIMESTAMP_LARGER:
+            case F_TIMESTAMP_SMALLER:
+            case F_TIMESTAMPTZ_EQ:
+            case F_TIMESTAMPTZ_NE:
+            case F_TIMESTAMPTZ_LT:
+            case F_TIMESTAMPTZ_LE:
+            case F_TIMESTAMPTZ_GT:
+            case F_TIMESTAMPTZ_GE:
+            case F_TIMESTAMPTZ_CMP:
+            case F_TIMESTAMPTZ_LARGER:
+            case F_TIMESTAMPTZ_SMALLER:
+            case F_UUID_EQ:
+            case F_UUID_NE:
+            case F_UUID_LT:
+            case F_UUID_LE:
+            case F_UUID_GT:
+            case F_UUID_GE:
+            case F_UUID_CMP:
                 return true;
             case F_TEXTEQ:
             case F_TEXTNE:
@@ -259,6 +283,8 @@ warpjit_op_can_inline_func(Oid fn_oid, int nargs, Oid collation)
             case F_NUMERIC_GE:
             case F_NUMERIC_CMP:
             case F_NUMERIC_ADD:
+            case F_NUMERIC_SUB:
+            case F_NUMERIC_MUL:
                 return true;
             default:
                 return false;
@@ -636,6 +662,70 @@ warpjit_op_emit_func(
         case F_DATE_LARGER: emit_int_binop(b, "i32", "i32", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "max", a0_val, a1_val, res_val, res_null); return true;
         case F_INT4SMALLER:
         case F_DATE_SMALLER:emit_int_binop(b, "i32", "i32", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "min", a0_val, a1_val, res_val, res_null); return true;
+        case F_DATE_CMP:
+            warpjit_buf_printf(b,
+                "  { i32 da = (i32)%s; i32 db = (i32)%s; i32 c = (da < db) ? -1 : ((da > db) ? 1 : 0);\n"
+                "    %s = (Datum)(i64)c; %s = 0; }\n", a0_val, a1_val, res_val, res_null);
+            return true;
+        case F_DATE_PLI:
+        case F_INTEGER_PL_DATE:
+        case F_DATE_MII:
+        {
+            const char *d_arg = (fn_oid == F_INTEGER_PL_DATE) ? a1_val : a0_val;
+            const char *i_arg = (fn_oid == F_INTEGER_PL_DATE) ? a0_val : a1_val;
+            const char *op_s = (fn_oid == F_DATE_MII) ? "-" : "+";
+            if (!allow_fallback_fcinfo)
+                return false;
+            warpjit_buf_printf(b,
+                "  { i64 dv_%d = (i64)(i32)%s; i64 ov_%d = (i64)(i32)%s; i64 sv_%d = dv_%d %s ov_%d;\n"
+                "    if (__builtin_expect(dv_%d != WJ_DATE_NOBEGIN && dv_%d != WJ_DATE_NOEND && sv_%d >= WJ_DATE_MIN && sv_%d < WJ_DATE_MAX_EXCL, 1)) {\n"
+                "      %s = (Datum)(i64)(i32)sv_%d; %s = 0;\n"
+                "    } else {\n"
+                "      u8* ffc_%d = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
+                "      RD(Datum, ffc_%d, OFF_FC_ARGS + 0 * SZ_NLDATUM + OFF_NL_VAL) = %s;\n"
+                "      RD(u8,    ffc_%d, OFF_FC_ARGS + 0 * SZ_NLDATUM + OFF_NL_NULL) = 0;\n"
+                "      RD(Datum, ffc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL) = %s;\n"
+                "      RD(u8,    ffc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_NULL) = 0;\n"
+                "      RD(u8, ffc_%d, OFF_FC_ISNULL) = 0;\n"
+                "      void* ffn_%d = RD(void*, STEP(%d), OFF_ST_FUNC_FNADDR);\n"
+                "      %s = warpjit_call_pgfn(ffn_%d, ffc_%d); %s = RD(u8, ffc_%d, OFF_FC_ISNULL);\n"
+                "    }\n"
+                "  }\n",
+                stepno, d_arg, stepno, i_arg, stepno, stepno, op_s, stepno,
+                stepno, stepno, stepno, stepno,
+                res_val, stepno, res_null,
+                stepno, stepno,
+                stepno, a0_val, stepno, stepno, a1_val, stepno, stepno,
+                stepno, stepno, res_val, stepno, stepno, res_null, stepno);
+            return true;
+        }
+        case F_DATE_MI:
+        {
+            if (!allow_fallback_fcinfo)
+                return false;
+            warpjit_buf_printf(b,
+                "  { i64 da_%d = (i64)(i32)%s; i64 db_%d = (i64)(i32)%s; i64 df_%d = da_%d - db_%d;\n"
+                "    if (__builtin_expect(da_%d != WJ_DATE_NOBEGIN && da_%d != WJ_DATE_NOEND && db_%d != WJ_DATE_NOBEGIN && db_%d != WJ_DATE_NOEND && df_%d >= -2147483648LL && df_%d <= 2147483647LL, 1)) {\n"
+                "      %s = (Datum)(i64)(i32)df_%d; %s = 0;\n"
+                "    } else {\n"
+                "      u8* ffc_%d = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
+                "      RD(Datum, ffc_%d, OFF_FC_ARGS + 0 * SZ_NLDATUM + OFF_NL_VAL) = %s;\n"
+                "      RD(u8,    ffc_%d, OFF_FC_ARGS + 0 * SZ_NLDATUM + OFF_NL_NULL) = 0;\n"
+                "      RD(Datum, ffc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL) = %s;\n"
+                "      RD(u8,    ffc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_NULL) = 0;\n"
+                "      RD(u8, ffc_%d, OFF_FC_ISNULL) = 0;\n"
+                "      void* ffn_%d = RD(void*, STEP(%d), OFF_ST_FUNC_FNADDR);\n"
+                "      %s = warpjit_call_pgfn(ffn_%d, ffc_%d); %s = RD(u8, ffc_%d, OFF_FC_ISNULL);\n"
+                "    }\n"
+                "  }\n",
+                stepno, a0_val, stepno, a1_val, stepno, stepno, stepno,
+                stepno, stepno, stepno, stepno, stepno, stepno,
+                res_val, stepno, res_null,
+                stepno, stepno,
+                stepno, a0_val, stepno, stepno, a1_val, stepno, stepno,
+                stepno, stepno, res_val, stepno, stepno, res_null, stepno);
+            return true;
+        }
 
         /* int8 & timestamp (both 64-bit signed) */
         case F_INT8PL:      emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "add", a0_val, a1_val, res_val, res_null); return true;
@@ -644,19 +734,58 @@ warpjit_op_emit_func(
         case F_INT8DIV:     emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "div", a0_val, a1_val, res_val, res_null); return true;
         case F_INT8MOD:     emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "mod", a0_val, a1_val, res_val, res_null); return true;
         case F_INT8EQ:
-        case F_TIMESTAMP_EQ:emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "==",  a0_val, a1_val, res_val, res_null); return true;
+        case F_TIMESTAMP_EQ:
+        case F_TIMESTAMPTZ_EQ:    emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "==",  a0_val, a1_val, res_val, res_null); return true;
         case F_INT8NE:
-        case F_TIMESTAMP_NE:emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "!=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_TIMESTAMP_NE:
+        case F_TIMESTAMPTZ_NE:    emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "!=",  a0_val, a1_val, res_val, res_null); return true;
         case F_INT8LT:
-        case F_TIMESTAMP_LT:emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "<",   a0_val, a1_val, res_val, res_null); return true;
+        case F_TIMESTAMP_LT:
+        case F_TIMESTAMPTZ_LT:    emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "<",   a0_val, a1_val, res_val, res_null); return true;
         case F_INT8LE:
-        case F_TIMESTAMP_LE:emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "<=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_TIMESTAMP_LE:
+        case F_TIMESTAMPTZ_LE:    emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "<=",  a0_val, a1_val, res_val, res_null); return true;
         case F_INT8GT:
-        case F_TIMESTAMP_GT:emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", ">",   a0_val, a1_val, res_val, res_null); return true;
+        case F_TIMESTAMP_GT:
+        case F_TIMESTAMPTZ_GT:    emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", ">",   a0_val, a1_val, res_val, res_null); return true;
         case F_INT8GE:
-        case F_TIMESTAMP_GE:emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", ">=",  a0_val, a1_val, res_val, res_null); return true;
-        case F_INT8LARGER:  emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "max", a0_val, a1_val, res_val, res_null); return true;
-        case F_INT8SMALLER: emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "min", a0_val, a1_val, res_val, res_null); return true;
+        case F_TIMESTAMP_GE:
+        case F_TIMESTAMPTZ_GE:    emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", ">=",  a0_val, a1_val, res_val, res_null); return true;
+        case F_INT8LARGER:
+        case F_TIMESTAMP_LARGER:
+        case F_TIMESTAMPTZ_LARGER:  emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "max", a0_val, a1_val, res_val, res_null); return true;
+        case F_INT8SMALLER:
+        case F_TIMESTAMP_SMALLER:
+        case F_TIMESTAMPTZ_SMALLER: emit_int_binop(b, "i64", "i64", "i64", "warpjit_err_int8_overflow", "-9223372036854775807LL - 1LL", "min", a0_val, a1_val, res_val, res_null); return true;
+        case F_TIMESTAMP_CMP:
+        case F_TIMESTAMPTZ_CMP:
+            warpjit_buf_printf(b,
+                "  { i64 ta = (i64)%s; i64 tb = (i64)%s; i32 c = (ta < tb) ? -1 : ((ta > tb) ? 1 : 0);\n"
+                "    %s = (Datum)(i64)c; %s = 0; }\n", a0_val, a1_val, res_val, res_null);
+            return true;
+
+        /* 16-byte big-endian UUID inline comparisons (0 FunctionCallInvoke) */
+        case F_UUID_EQ:
+            warpjit_buf_printf(b, "  %s = (Datum)(wj_uuid_eq_fast(%s, %s) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null);
+            return true;
+        case F_UUID_NE:
+            warpjit_buf_printf(b, "  %s = (Datum)(wj_uuid_eq_fast(%s, %s) ? 0u : 1u); %s = 0;\n", res_val, a0_val, a1_val, res_null);
+            return true;
+        case F_UUID_LT:
+            warpjit_buf_printf(b, "  %s = (Datum)(wj_uuid_cmp_fast(%s, %s) < 0 ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null);
+            return true;
+        case F_UUID_LE:
+            warpjit_buf_printf(b, "  %s = (Datum)(wj_uuid_cmp_fast(%s, %s) <= 0 ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null);
+            return true;
+        case F_UUID_GT:
+            warpjit_buf_printf(b, "  %s = (Datum)(wj_uuid_cmp_fast(%s, %s) > 0 ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null);
+            return true;
+        case F_UUID_GE:
+            warpjit_buf_printf(b, "  %s = (Datum)(wj_uuid_cmp_fast(%s, %s) >= 0 ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null);
+            return true;
+        case F_UUID_CMP:
+            warpjit_buf_printf(b, "  %s = (Datum)(i64)wj_uuid_cmp_fast(%s, %s); %s = 0;\n", res_val, a0_val, a1_val, res_null);
+            return true;
 
         /* cross-width int2/int4 */
         case F_INT24PL:  emit_int_binop(b, "i32", "i16", "i32", "warpjit_err_int4_overflow", "-2147483647 - 1", "add", a0_val, a1_val, res_val, res_null); return true;
@@ -877,12 +1006,17 @@ warpjit_op_emit_func(
             return true;
         }
         case F_NUMERIC_ADD:
+        case F_NUMERIC_SUB:
+        case F_NUMERIC_MUL:
         {
+            const char *helper = (fn_oid == F_NUMERIC_ADD) ? "wj_num_short_add_fast"
+                               : ((fn_oid == F_NUMERIC_SUB) ? "wj_num_short_sub_fast"
+                                                            : "wj_num_short_mul_fast");
             if (!allow_fallback_fcinfo)
                 return false;
             warpjit_buf_printf(b,
                 "  { Datum na_%d = %s; Datum nb_%d = %s; Datum nr_%d = 0;\n"
-                "    if (__builtin_expect(wj_num_short_add_fast(na_%d, nb_%d, &nr_%d), 1)) {\n"
+                "    if (__builtin_expect(%s(na_%d, nb_%d, &nr_%d), 1)) {\n"
                 "      %s = nr_%d; %s = 0;\n"
                 "    } else {\n"
                 "      u8* ffc_%d = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
@@ -896,7 +1030,7 @@ warpjit_op_emit_func(
                 "    }\n"
                 "  }\n",
                 stepno, a0_val, stepno, a1_val, stepno,
-                stepno, stepno, stepno,
+                helper, stepno, stepno, stepno,
                 res_val, stepno, res_null,
                 stepno, stepno,
                 stepno, stepno,

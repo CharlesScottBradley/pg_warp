@@ -76,19 +76,71 @@ typedef struct PgWarpShmemPartEntry
     Oid  parent_relid;
 } PgWarpShmemPartEntry;
 
+typedef struct PgWarpActiveQuerySlot
+{
+    bool  in_use;
+    pid_t pid;
+    int   procno;
+    Oid   dbid;
+    int64 started_us;
+} PgWarpActiveQuerySlot;
+
+typedef struct PgWarpStatsShmem
+{
+    pg_atomic_uint64 queries_accelerated;
+    pg_atomic_uint64 queries_fallback_runtime;
+    pg_atomic_uint64 hybrid_heap_scans;
+    pg_atomic_uint64 total_compile_us;
+    pg_atomic_uint64 total_exec_us;
+    pg_atomic_uint64 total_spilled_bytes;
+    pg_atomic_uint64 declines[PG_WARP_DECLINE_MAX];
+} PgWarpStatsShmem;
+
 typedef struct PgWarpShmemState
 {
-    LWLock              *lock;
-    ConditionVariable    sync_cv;
-    pg_atomic_uint64     next_gen;
-    PgWarpSyncWorkerSlot workers[PG_WARP_MAX_SYNC_WORKERS];
-    PgWarpMirrorSlot     slots[PG_WARP_MAX_MIRRORS];
-    PgWarpShmemPartEntry part_leaves[PG_WARP_MAX_PART_LEAVES];
+    LWLock               *lock;
+    ConditionVariable     sync_cv;
+    ConditionVariable     query_cv;
+    pg_atomic_uint64      next_gen;
+    PgWarpStatsShmem      stats;
+    PgWarpActiveQuerySlot active_queries[PG_WARP_MAX_CONCURRENT_SLOTS];
+    PgWarpSyncWorkerSlot  workers[PG_WARP_MAX_SYNC_WORKERS];
+    PgWarpMirrorSlot      slots[PG_WARP_MAX_MIRRORS];
+    PgWarpShmemPartEntry  part_leaves[PG_WARP_MAX_PART_LEAVES];
 } PgWarpShmemState;
 
 static PgWarpShmemState       *g_shmem = NULL;
+static PgWarpStatsShmem        g_local_stats;
+static bool                    g_local_stats_inited = false;
+static int                     g_my_query_slot = -1;
 static shmem_request_hook_type prev_shmem_request_hook = NULL;
 static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
+
+static void
+init_stats_block(PgWarpStatsShmem *st)
+{
+    pg_atomic_init_u64(&st->queries_accelerated, 0);
+    pg_atomic_init_u64(&st->queries_fallback_runtime, 0);
+    pg_atomic_init_u64(&st->hybrid_heap_scans, 0);
+    pg_atomic_init_u64(&st->total_compile_us, 0);
+    pg_atomic_init_u64(&st->total_exec_us, 0);
+    pg_atomic_init_u64(&st->total_spilled_bytes, 0);
+    for (int i = 0; i < PG_WARP_DECLINE_MAX; i++)
+        pg_atomic_init_u64(&st->declines[i], 0);
+}
+
+static PgWarpStatsShmem *
+active_stats_block(void)
+{
+    if (g_shmem)
+        return &g_shmem->stats;
+    if (!g_local_stats_inited)
+    {
+        init_stats_block(&g_local_stats);
+        g_local_stats_inited = true;
+    }
+    return &g_local_stats;
+}
 
 Size
 pg_warp_shmem_size(void)
@@ -124,7 +176,11 @@ pg_warp_shmem_startup(void)
         memset(g_shmem, 0, sizeof(PgWarpShmemState));
         g_shmem->lock = &(GetNamedLWLockTranche("pg_warp"))->lock;
         ConditionVariableInit(&g_shmem->sync_cv);
+        ConditionVariableInit(&g_shmem->query_cv);
         pg_atomic_init_u64(&g_shmem->next_gen, 1);
+        init_stats_block(&g_shmem->stats);
+        for (int i = 0; i < PG_WARP_MAX_CONCURRENT_SLOTS; i++)
+            g_shmem->active_queries[i].procno = PG_WARP_INVALID_PROCNO;
         for (int i = 0; i < PG_WARP_MAX_SYNC_WORKERS; i++)
             g_shmem->workers[i].procno = PG_WARP_INVALID_PROCNO;
     }
@@ -942,4 +998,285 @@ pg_warp_shmem_wait_for_fresh(Oid dbid, Oid relid, int timeout_ms)
     PG_END_TRY();
 
     return fresh;
+}
+
+/* -------------------------------------------------------------------------
+ * Crash-safe shmem concurrency admission control
+ * ------------------------------------------------------------------------- */
+static bool
+query_slot_pid_alive(const PgWarpActiveQuerySlot *q)
+{
+    if (!q || !q->in_use)
+        return false;
+    if (q->pid <= 0 || q->procno < 0)
+        return false;
+    if ((uint32) q->procno >= ProcGlobal->allProcCount)
+        return false;
+    PGPROC *proc = GetPGProcByNumber(q->procno);
+    return (proc && proc->pid == q->pid);
+}
+
+static int
+reap_and_count_queries_locked(int *out_free_idx)
+{
+    int active = 0;
+    int free_idx = -1;
+    for (int i = 0; i < PG_WARP_MAX_CONCURRENT_SLOTS; i++)
+    {
+        PgWarpActiveQuerySlot *q = &g_shmem->active_queries[i];
+        if (q->in_use)
+        {
+            if (query_slot_pid_alive(q))
+            {
+                active++;
+            }
+            else
+            {
+                q->in_use = false;
+                q->pid = 0;
+                q->procno = PG_WARP_INVALID_PROCNO;
+                if (free_idx < 0)
+                    free_idx = i;
+            }
+        }
+        else if (free_idx < 0)
+        {
+            free_idx = i;
+        }
+    }
+    if (out_free_idx)
+        *out_free_idx = free_idx;
+    return active;
+}
+
+int
+pg_warp_shmem_acquire_query_slot(Oid dbid, int max_concurrent, int timeout_ms)
+{
+    if (max_concurrent <= 0 || !g_shmem || !MyProc)
+        return -2; /* Unlimited or shmem unavailable */
+
+    int limit = max_concurrent;
+    if (limit > PG_WARP_MAX_CONCURRENT_SLOTS)
+        limit = PG_WARP_MAX_CONCURRENT_SLOTS;
+
+    /* Fast path: immediate acquisition */
+    LWLockAcquire(g_shmem->lock, LW_EXCLUSIVE);
+    int free_idx = -1;
+    int active = reap_and_count_queries_locked(&free_idx);
+    if (active < limit && free_idx >= 0)
+    {
+        PgWarpActiveQuerySlot *q = &g_shmem->active_queries[free_idx];
+        q->in_use = true;
+        q->pid = MyProcPid;
+        q->procno = PG_WARP_MY_PROCNO;
+        q->dbid = dbid;
+        q->started_us = (int64) GetCurrentTimestamp();
+        g_my_query_slot = free_idx;
+        LWLockRelease(g_shmem->lock);
+        return free_idx;
+    }
+    LWLockRelease(g_shmem->lock);
+
+    if (timeout_ms <= 0)
+        return -1;
+
+    TimestampTz deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), timeout_ms);
+    int         acquired = -1;
+
+    ConditionVariablePrepareToSleep(&g_shmem->query_cv);
+    PG_TRY();
+    {
+        for (;;)
+        {
+            LWLockAcquire(g_shmem->lock, LW_EXCLUSIVE);
+            free_idx = -1;
+            active = reap_and_count_queries_locked(&free_idx);
+            if (active < limit && free_idx >= 0)
+            {
+                PgWarpActiveQuerySlot *q = &g_shmem->active_queries[free_idx];
+                q->in_use = true;
+                q->pid = MyProcPid;
+                q->procno = PG_WARP_MY_PROCNO;
+                q->dbid = dbid;
+                q->started_us = (int64) GetCurrentTimestamp();
+                g_my_query_slot = free_idx;
+                acquired = free_idx;
+                LWLockRelease(g_shmem->lock);
+                break;
+            }
+            LWLockRelease(g_shmem->lock);
+
+            TimestampTz now = GetCurrentTimestamp();
+            if (now >= deadline)
+                break;
+
+            long rem_ms = (long) ((deadline - now) / 1000L);
+            if (rem_ms <= 0)
+                rem_ms = 1;
+            if (rem_ms > 50)
+                rem_ms = 50;
+
+            (void) ConditionVariableTimedSleep(&g_shmem->query_cv, rem_ms, 0);
+            CHECK_FOR_INTERRUPTS();
+        }
+    }
+    PG_FINALLY();
+    {
+        ConditionVariableCancelSleep();
+    }
+    PG_END_TRY();
+
+    return acquired;
+}
+
+void
+pg_warp_shmem_release_query_slot(int slot_idx)
+{
+    if (slot_idx < 0 || slot_idx >= PG_WARP_MAX_CONCURRENT_SLOTS || !g_shmem)
+        return;
+
+    LWLockAcquire(g_shmem->lock, LW_EXCLUSIVE);
+    PgWarpActiveQuerySlot *q = &g_shmem->active_queries[slot_idx];
+    if (q->in_use && q->pid == MyProcPid)
+    {
+        q->in_use = false;
+        q->pid = 0;
+        q->procno = PG_WARP_INVALID_PROCNO;
+    }
+    if (g_my_query_slot == slot_idx)
+        g_my_query_slot = -1;
+    LWLockRelease(g_shmem->lock);
+
+    ConditionVariableBroadcast(&g_shmem->query_cv);
+}
+
+void
+pg_warp_shmem_release_my_query_slot(void)
+{
+    if (g_my_query_slot >= 0)
+        pg_warp_shmem_release_query_slot(g_my_query_slot);
+}
+
+/* -------------------------------------------------------------------------
+ * Lock-free shmem telemetry & decline diagnostics
+ * ------------------------------------------------------------------------- */
+const char *
+pg_warp_decline_reason_name(PgWarpDeclineReason r)
+{
+    switch (r)
+    {
+        case PG_WARP_DECLINE_NONE:                return "none";
+        case PG_WARP_DECLINE_COST_BELOW_MIN:      return "cost_below_min";
+        case PG_WARP_DECLINE_NOT_MIRRORED:        return "not_mirrored";
+        case PG_WARP_DECLINE_MIRROR_STALE:        return "mirror_stale";
+        case PG_WARP_DECLINE_HYBRID_ROW_LIMIT:    return "hybrid_row_limit";
+        case PG_WARP_DECLINE_UNSUPPORTED_TYPE:    return "unsupported_type";
+        case PG_WARP_DECLINE_COLLATION:           return "collation";
+        case PG_WARP_DECLINE_NON_ASCII_STRING_FN: return "non_ascii_string_fn";
+        case PG_WARP_DECLINE_RLS_OR_INHERITS:     return "rls_or_inherits";
+        case PG_WARP_DECLINE_UNSUPPORTED_SQL:     return "unsupported_sql";
+        case PG_WARP_DECLINE_CONCURRENCY_LIMIT:   return "concurrency_limit";
+        case PG_WARP_DECLINE_SERIALIZABLE:        return "serializable";
+        case PG_WARP_DECLINE_RUNTIME_PARAM:       return "runtime_param";
+        case PG_WARP_DECLINE_RUNTIME_UNAVAILABLE: return "runtime_unavailable";
+        default:                                  return "unknown";
+    }
+}
+
+void
+pg_warp_record_decline(PgWarpDeclineReason reason, const char *detail)
+{
+    if (reason <= PG_WARP_DECLINE_NONE || reason >= PG_WARP_DECLINE_MAX)
+        reason = PG_WARP_DECLINE_UNSUPPORTED_SQL;
+
+    PgWarpStatsShmem *st = active_stats_block();
+    pg_atomic_fetch_add_u64(&st->declines[reason], 1);
+
+    if (pg_warp_guc_log_declines)
+    {
+        if (detail && detail[0])
+            ereport(NOTICE,
+                    (errmsg("pg_warp: declined CustomScan (%s: %s)",
+                            pg_warp_decline_reason_name(reason), detail)));
+        else
+            ereport(NOTICE,
+                    (errmsg("pg_warp: declined CustomScan (%s)",
+                            pg_warp_decline_reason_name(reason))));
+    }
+}
+
+void
+pg_warp_stats_record_accel(uint64 compile_us, uint64 exec_us, uint64 spilled_bytes)
+{
+    PgWarpStatsShmem *st = active_stats_block();
+    pg_atomic_fetch_add_u64(&st->queries_accelerated, 1);
+    if (compile_us > 0)
+        pg_atomic_fetch_add_u64(&st->total_compile_us, compile_us);
+    if (exec_us > 0)
+        pg_atomic_fetch_add_u64(&st->total_exec_us, exec_us);
+    if (spilled_bytes > 0)
+        pg_atomic_fetch_add_u64(&st->total_spilled_bytes, spilled_bytes);
+}
+
+void
+pg_warp_stats_record_fallback(void)
+{
+    PgWarpStatsShmem *st = active_stats_block();
+    pg_atomic_fetch_add_u64(&st->queries_fallback_runtime, 1);
+}
+
+void
+pg_warp_stats_record_hybrid_scan(void)
+{
+    PgWarpStatsShmem *st = active_stats_block();
+    pg_atomic_fetch_add_u64(&st->hybrid_heap_scans, 1);
+}
+
+void
+pg_warp_stats_snapshot(PgWarpStatsSnapshot *out)
+{
+    memset(out, 0, sizeof(*out));
+    PgWarpStatsShmem *st = active_stats_block();
+    out->queries_accelerated = pg_atomic_read_u64(&st->queries_accelerated);
+    out->queries_fallback_runtime = pg_atomic_read_u64(&st->queries_fallback_runtime);
+    out->hybrid_heap_scans = pg_atomic_read_u64(&st->hybrid_heap_scans);
+    out->total_compile_us = pg_atomic_read_u64(&st->total_compile_us);
+    out->total_exec_us = pg_atomic_read_u64(&st->total_exec_us);
+    out->total_spilled_bytes = pg_atomic_read_u64(&st->total_spilled_bytes);
+
+    uint64 tot_dec = 0;
+    for (int i = 1; i < PG_WARP_DECLINE_MAX; i++)
+    {
+        uint64 c = pg_atomic_read_u64(&st->declines[i]);
+        out->declines[i] = c;
+        tot_dec += c;
+    }
+    out->queries_declined = tot_dec;
+
+    if (g_shmem)
+    {
+        LWLockAcquire(g_shmem->lock, LW_SHARED);
+        int active = 0;
+        for (int i = 0; i < PG_WARP_MAX_CONCURRENT_SLOTS; i++)
+        {
+            if (query_slot_pid_alive(&g_shmem->active_queries[i]))
+                active++;
+        }
+        LWLockRelease(g_shmem->lock);
+        out->active_queries = active;
+    }
+}
+
+void
+pg_warp_stats_reset_all(void)
+{
+    PgWarpStatsShmem *st = active_stats_block();
+    pg_atomic_write_u64(&st->queries_accelerated, 0);
+    pg_atomic_write_u64(&st->queries_fallback_runtime, 0);
+    pg_atomic_write_u64(&st->hybrid_heap_scans, 0);
+    pg_atomic_write_u64(&st->total_compile_us, 0);
+    pg_atomic_write_u64(&st->total_exec_us, 0);
+    pg_atomic_write_u64(&st->total_spilled_bytes, 0);
+    for (int i = 0; i < PG_WARP_DECLINE_MAX; i++)
+        pg_atomic_write_u64(&st->declines[i], 0);
 }

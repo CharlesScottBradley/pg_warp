@@ -45,16 +45,19 @@
 #include "utils/builtins.h"
 #include "utils/date.h"
 #include "utils/datetime.h"
+#include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/rls.h"
 #include "utils/syscache.h"
 #include "utils/timestamp.h"
+#include "utils/uuid.h"
 
 #include <ctype.h>
 #include <limits.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,7 +79,8 @@ typedef struct DeparseScope
     Query               *parse;
     int                  n_rtis;
     char               **rti_alias;     /* globally unique: t1, t2, ... */
-    char               **rti_mirror;    /* non-NULL for RTE_RELATION */
+    char               **rti_mirror;    /* non-NULL for RTE_RELATION (mirror or __pg_heap_<oid>) */
+    PgWarpHybridRel    **rti_hybrid;    /* non-NULL when RTE_RELATION is an unmirrored hybrid heap rel */
     char               **rti_cte_emit;  /* non-NULL for RTE_CTE */
     int                 *rti_ncols;     /* output column count for RTE_SUBQUERY / RTE_CTE */
     DeparseCteBinding   *ctes;
@@ -85,22 +89,64 @@ typedef struct DeparseScope
 
 typedef struct DeparseCtx
 {
-    StringInfoData  sql;
-    StringInfoData  mirrors_csv;
-    List           *mirror_oids;
-    List           *dep_rel_oids;
-    int             n_mirrors;
-    int             n_params;
-    int             next_alias_id;
-    int             next_cte_id;
-    int             depth;
-    bool            all_mirrors_ascii;
-    bool            in_join_on;
+    StringInfoData      sql;
+    StringInfoData      mirrors_csv;
+    List               *mirror_oids;
+    List               *dep_rel_oids;
+    List               *hybrid_rels;
+    int                 n_mirrors;
+    int                 n_hybrid;
+    int                 n_params;
+    int                 next_alias_id;
+    int                 next_cte_id;
+    int                 depth;
+    bool                all_mirrors_ascii;
+    bool                in_join_on;
+    PgWarpDeclineReason decline_reason;
+    char                decline_detail[256];
     /* Stack for simple CASE <arg> WHEN ... (T_CaseTestExpr resolution) */
-    Node           *case_test_stack[PG_WARP_MAX_CASE_DEPTH];
-    DeparseScope   *case_scope_stack[PG_WARP_MAX_CASE_DEPTH];
-    int             case_depth;
+    Node               *case_test_stack[PG_WARP_MAX_CASE_DEPTH];
+    DeparseScope       *case_scope_stack[PG_WARP_MAX_CASE_DEPTH];
+    int                 case_depth;
 } DeparseCtx;
+
+static void
+deparse_set_decline(DeparseCtx *ctx, PgWarpDeclineReason reason, const char *fmt, ...)
+{
+    if (!ctx || ctx->decline_reason != PG_WARP_DECLINE_NONE)
+        return;
+    ctx->decline_reason = reason;
+    if (fmt && fmt[0])
+    {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(ctx->decline_detail, sizeof(ctx->decline_detail), fmt, ap);
+        va_end(ap);
+    }
+    else
+    {
+        ctx->decline_detail[0] = '\0';
+    }
+}
+
+static PgWarpHybridRel *
+deparse_find_or_add_hybrid_rel(DeparseCtx *ctx, Oid relid)
+{
+    ListCell *lc;
+    foreach(lc, ctx->hybrid_rels)
+    {
+        PgWarpHybridRel *h = (PgWarpHybridRel *) lfirst(lc);
+        if (h->relid == relid)
+            return h;
+    }
+    PgWarpHybridRel *h = (PgWarpHybridRel *) palloc0(sizeof(PgWarpHybridRel));
+    h->relid = relid;
+    snprintf(h->table_name, sizeof(h->table_name), "__pg_heap_%u", (unsigned) relid);
+    h->attnums = NULL;
+    ctx->hybrid_rels = lappend(ctx->hybrid_rels, h);
+    ctx->n_hybrid++;
+    return h;
+}
 
 static bool deparse_expr(DeparseCtx *ctx, DeparseScope *scope, Node *node, bool on_and_spine);
 static bool deparse_query_node(DeparseCtx *ctx, Query *parse, DeparseScope *parent,
@@ -161,6 +207,8 @@ is_certified_scalar_type(Oid typid, int32 typmod)
         case TIMESTAMPOID:
         case TIMESTAMPTZOID:
             return true;
+        case UUIDOID:
+            return pg_warp_warpdb_abi_version() >= 2u;
         case NUMERICOID:
             return numeric_typmod_valid(typmod, NULL, NULL);
         default:
@@ -193,6 +241,7 @@ format_certified_pg_type(Oid typid, int32 typmod, char *buf, size_t sz)
         case DATEOID:        snprintf(buf, sz, "DATE"); return true;
         case TIMESTAMPOID:   snprintf(buf, sz, "TIMESTAMP"); return true;
         case TIMESTAMPTZOID: snprintf(buf, sz, "TIMESTAMPTZ"); return true;
+        case UUIDOID:        snprintf(buf, sz, "UUID"); return true;
         default:             return false;
     }
 }
@@ -824,6 +873,11 @@ is_safe_certified_cast(Node *arg0, Oid dst_typid, int32 dst_typmod)
         dst_typmod < VARHDRSZ)
         return true;
 
+    /* Exact canonical lowercase 8-4-4-4-12 UUID -> VARCHAR */
+    if (src_typid == UUIDOID && pg_warp_warpdb_abi_version() >= 2u &&
+        (dst_typid == TEXTOID || dst_typid == VARCHAROID) && dst_typmod < VARHDRSZ)
+        return true;
+
     return false;
 }
 
@@ -907,8 +961,20 @@ deparse_const_impl(DeparseCtx *ctx, Const *c, bool prefer_midnight_date)
             return append_iso_timestamp_literal(&ctx->sql, DatumGetTimestamp(c->constvalue), prefer_midnight_date);
         case TIMESTAMPTZOID:
             return append_iso_timestamp_literal(&ctx->sql, DatumGetTimestampTz(c->constvalue), false);
+        case UUIDOID:
+        {
+            if (pg_warp_warpdb_abi_version() < 2u)
+                return false;
+            const uint8_t *ub = DatumGetUUIDP(c->constvalue)->data;
+            appendStringInfo(&ctx->sql,
+                             "UUID '%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x'",
+                             ub[0], ub[1], ub[2], ub[3], ub[4], ub[5], ub[6], ub[7],
+                             ub[8], ub[9], ub[10], ub[11], ub[12], ub[13], ub[14], ub[15]);
+            return true;
+        }
         default:
-            elog(DEBUG1, "pg_warp_deparse: unsupported consttype=%u", (unsigned) c->consttype);
+            deparse_set_decline(ctx, PG_WARP_DECLINE_UNSUPPORTED_TYPE,
+                                "unsupported constant type oid %u", (unsigned) c->consttype);
             return false;
     }
 }
@@ -917,10 +983,17 @@ static bool
 deparse_var(DeparseCtx *ctx, DeparseScope *scope, Var *v)
 {
     if (v->varattno <= 0)
+    {
+        deparse_set_decline(ctx, PG_WARP_DECLINE_UNSUPPORTED_SQL, "system column reference");
         return false;
+    }
 
     if (!is_certified_scalar_type(v->vartype, v->vartypmod))
+    {
+        deparse_set_decline(ctx, PG_WARP_DECLINE_UNSUPPORTED_TYPE,
+                            "uncertified column type oid %u", (unsigned) v->vartype);
         return false;
+    }
 
     DeparseScope *sc = scope;
     for (Index lvl = 0; lvl < v->varlevelsup; lvl++)
@@ -934,6 +1007,11 @@ deparse_var(DeparseCtx *ctx, DeparseScope *scope, Var *v)
         char *attname = get_attname(rte->relid, v->varattno, true);
         if (!attname)
             return false;
+        if (sc->rti_hybrid && sc->rti_hybrid[v->varno] != NULL)
+        {
+            PgWarpHybridRel *hr = sc->rti_hybrid[v->varno];
+            hr->attnums = bms_add_member(hr->attnums, v->varattno);
+        }
         appendStringInfo(&ctx->sql, "%s.", sc->rti_alias[v->varno]);
         pg_warp_append_quoted_ident(&ctx->sql, attname);
         pfree(attname);
@@ -966,6 +1044,120 @@ deparse_var(DeparseCtx *ctx, DeparseScope *scope, Var *v)
 }
 
 static bool
+extract_safe_jsonb_key(Node *node, char *out_buf, size_t out_sz)
+{
+    Const *c = IsA(node, Const) ? (Const *) node : try_fold_immutable_const(node);
+    if (!c || c->constisnull || (c->consttype != TEXTOID && c->consttype != VARCHAROID))
+        return false;
+    text  *t = DatumGetTextPP(c->constvalue);
+    char  *ptr = VARDATA_ANY(t);
+    size_t len = (size_t) VARSIZE_ANY_EXHDR(t);
+    bool   ok = (len > 0 && len < out_sz && len <= 64);
+    for (size_t i = 0; ok && i < len; i++)
+    {
+        unsigned char ch = (unsigned char) ptr[i];
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+              (ch >= '0' && ch <= '9') || ch == '_' || ch == '-'))
+            ok = false;
+    }
+    if (ok)
+    {
+        memcpy(out_buf, ptr, len);
+        out_buf[len] = '\0';
+    }
+    if ((Pointer) t != DatumGetPointer(c->constvalue))
+        pfree(t);
+    return ok;
+}
+
+static bool
+deparse_jsonb_extract_text(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op)
+{
+    char  keys[8][68];
+    int   n_keys = 0;
+    Node *cur = (Node *) op;
+
+    while (cur && IsA(cur, OpExpr))
+    {
+        OpExpr *co = (OpExpr *) cur;
+        char    cname[NAMEDATALEN];
+        Oid     cfunc = InvalidOid, cl = InvalidOid, cr = InvalidOid;
+        if (!is_pg_catalog_op(co->opno, cname, sizeof(cname), &cfunc, &cl, &cr))
+            return false;
+        if (list_length(co->args) != 2)
+            return false;
+        if (n_keys == 0)
+        {
+            if (cfunc != F_JSONB_OBJECT_FIELD_TEXT || cl != JSONBOID || cr != TEXTOID)
+                return false;
+        }
+        else
+        {
+            if (cfunc != F_JSONB_OBJECT_FIELD || cl != JSONBOID || cr != TEXTOID)
+                return false;
+        }
+        if (n_keys >= 8)
+            return false;
+        if (!extract_safe_jsonb_key((Node *) lsecond(co->args), keys[n_keys], sizeof(keys[n_keys])))
+            return false;
+        n_keys++;
+        cur = (Node *) linitial(co->args);
+    }
+
+    if (n_keys == 0 || !cur || !IsA(cur, Var))
+        return false;
+
+    Var *v = (Var *) cur;
+    if (v->varattno <= 0 || v->vartype != JSONBOID)
+        return false;
+
+    DeparseScope *sc = scope;
+    for (Index lvl = 0; lvl < v->varlevelsup; lvl++)
+        sc = sc ? sc->parent : NULL;
+    if (!sc || v->varno < 1 || v->varno > sc->n_rtis)
+        return false;
+
+    RangeTblEntry *rte = rt_fetch(v->varno, sc->parse->rtable);
+    if (rte->rtekind != RTE_RELATION)
+        return false;
+
+    char *attname = get_attname(rte->relid, v->varattno, true);
+    if (!attname)
+        return false;
+
+    if (sc->rti_hybrid && sc->rti_hybrid[v->varno] != NULL)
+    {
+        PgWarpHybridRel *hr = sc->rti_hybrid[v->varno];
+        hr->attnums = bms_add_member(hr->attnums, v->varattno);
+    }
+
+    appendStringInfo(&ctx->sql, "json_extract_string(%s.", sc->rti_alias[v->varno]);
+    pg_warp_append_quoted_ident(&ctx->sql, attname);
+    pfree(attname);
+    appendStringInfoString(&ctx->sql, ", '$");
+    for (int i = n_keys - 1; i >= 0; i--)
+        appendStringInfo(&ctx->sql, ".%s", keys[i]);
+    appendStringInfoString(&ctx->sql, "')");
+    return true;
+}
+
+static bool
+is_certified_numeric_subexpr(Node *n)
+{
+    if (!n)
+        return false;
+    if (exprType(n) != NUMERICOID)
+        return false;
+    if (numeric_typmod_valid(exprTypmod(n), NULL, NULL))
+        return true;
+    /* Allow numeric arithmetic/agg/func/const expressions whose leaf Vars will
+     * each be strictly checked against numeric_typmod_valid() inside deparse_var(). */
+    return (IsA(n, Const) || IsA(n, OpExpr) || IsA(n, FuncExpr) ||
+            IsA(n, Aggref) || IsA(n, WindowFunc) || IsA(n, CaseExpr) ||
+            IsA(n, CoalesceExpr) || is_certified_extract_int_node(n));
+}
+
+static bool
 deparse_opexpr(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op, bool on_and_spine)
 {
     /* Constant-fold pure immutable expressions like DATE '1998-12-01' - INTERVAL '90 days' */
@@ -983,6 +1175,10 @@ deparse_opexpr(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op, bool on_and_spi
 
     if (OidIsValid(opfunc) && func_volatile(opfunc) == PROVOLATILE_VOLATILE)
         return false;
+
+    /* Certified JSONB text extraction (->> and chained -> ... ->>) */
+    if (opfunc == F_JSONB_OBJECT_FIELD_TEXT && oprleft == JSONBOID && oprright == TEXTOID)
+        return deparse_jsonb_extract_text(ctx, scope, op);
 
     int nargs = list_length(op->args);
     if (nargs == 1)
@@ -1013,14 +1209,16 @@ deparse_opexpr(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op, bool on_and_spi
     int32 ltm = exprTypmod(lhs);
     int32 rtm = exprTypmod(rhs);
 
-    /* Allow finite numeric literals (which PG parses with typmod = -1) in arithmetic/cmp
-     * when paired with a certified numeric/float/int operand; reject unconstrained NUMERIC cols. */
-    bool lhs_ok = is_certified_scalar_type(lt, ltm) ||
-                  (lt == NUMERICOID && (IsA(lhs, Const) || is_certified_extract_int_node(lhs)));
-    bool rhs_ok = is_certified_scalar_type(rt, rtm) ||
-                  (rt == NUMERICOID && (IsA(rhs, Const) || is_certified_extract_int_node(rhs)));
+    /* Allow finite numeric literals and derived numeric expressions (leaf Vars
+     * are strictly checked for bounded NUMERIC(p, s) inside deparse_var()). */
+    bool lhs_ok = is_certified_scalar_type(lt, ltm) || is_certified_numeric_subexpr(lhs);
+    bool rhs_ok = is_certified_scalar_type(rt, rtm) || is_certified_numeric_subexpr(rhs);
     if (!lhs_ok || !rhs_ok)
+    {
+        deparse_set_decline(ctx, PG_WARP_DECLINE_UNSUPPORTED_TYPE,
+                            "uncertified operand type in operator '%s'", opname);
         return false;
+    }
 
     const char *sql_op = NULL;
     bool        is_cmp = false;
@@ -1073,6 +1271,13 @@ deparse_opexpr(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op, bool on_and_spi
         return false;
     }
 
+    /* UUID is certified strictly for direct UUID <-> UUID comparisons */
+    if (lt == UUIDOID || rt == UUIDOID)
+    {
+        if (!is_cmp || lt != UUIDOID || rt != UUIDOID || pg_warp_warpdb_abi_version() < 2u)
+            return false;
+    }
+
     /* TIMESTAMPTZ is only certified for direct UTC comparisons between TIMESTAMPTZ values */
     if (lt == TIMESTAMPTZOID || rt == TIMESTAMPTZOID)
     {
@@ -1086,12 +1291,20 @@ deparse_opexpr(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op, bool on_and_spi
         if (is_order_cmp)
         {
             if (!collation_ok_for_order(op->inputcollid))
+            {
+                deparse_set_decline(ctx, PG_WARP_DECLINE_COLLATION,
+                                    "non-C collation on string ordering operator '%s'", opname);
                 return false;
+            }
         }
         else
         {
             if (!collation_ok_for_eq(op->inputcollid))
+            {
+                deparse_set_decline(ctx, PG_WARP_DECLINE_COLLATION,
+                                    "non-deterministic collation on operator '%s'", opname);
                 return false;
+            }
         }
     }
 
@@ -1124,9 +1337,16 @@ deparse_opexpr(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op, bool on_and_spi
     }
     else if (strcmp(opname, "+") == 0 || strcmp(opname, "-") == 0)
     {
-        /* Reject un-folded DATE/TIMESTAMP arithmetic (DATE+INT, DATE-DATE, etc.) */
-        if (lt == DATEOID || rt == DATEOID || lt == TIMESTAMPOID || rt == TIMESTAMPOID)
+        if (lt == TIMESTAMPOID || rt == TIMESTAMPOID)
             return false;
+        if (lt == DATEOID || rt == DATEOID)
+        {
+            bool ok_date_op = (pg_warp_warpdb_abi_version() >= 2u) &&
+                              (opfunc == F_DATE_PLI || opfunc == F_INTEGER_PL_DATE ||
+                               opfunc == F_DATE_MII || opfunc == F_DATE_MI);
+            if (!ok_date_op)
+                return false;
+        }
     }
     else if (strcmp(opname, "||") == 0)
     {
@@ -1395,7 +1615,10 @@ deparse_funcexpr(DeparseCtx *ctx, DeparseScope *scope, FuncExpr *fn)
     if (strcmp(fname, "substr") == 0 || strcmp(fname, "substring") == 0)
     {
         if (!ctx->all_mirrors_ascii)
+        {
+            deparse_set_decline(ctx, PG_WARP_DECLINE_NON_ASCII_STRING_FN, "%s() on non-ASCII mirror", fname);
             return false;
+        }
         if (nargs != 2 && nargs != 3)
             return false;
         /* Strictly reject 2-arg regex substring(text, text) */
@@ -1418,7 +1641,12 @@ deparse_funcexpr(DeparseCtx *ctx, DeparseScope *scope, FuncExpr *fn)
 
     if (strcmp(fname, "left") == 0 || strcmp(fname, "right") == 0)
     {
-        if (!ctx->all_mirrors_ascii || nargs != 2 ||
+        if (!ctx->all_mirrors_ascii)
+        {
+            deparse_set_decline(ctx, PG_WARP_DECLINE_NON_ASCII_STRING_FN, "%s() on non-ASCII mirror", fname);
+            return false;
+        }
+        if (nargs != 2 ||
             !is_string_type(exprType((Node *) linitial(fn->args))) ||
             exprType((Node *) lsecond(fn->args)) != INT4OID)
             return false;
@@ -1434,7 +1662,12 @@ deparse_funcexpr(DeparseCtx *ctx, DeparseScope *scope, FuncExpr *fn)
 
     if (strcmp(fname, "strpos") == 0)
     {
-        if (!ctx->all_mirrors_ascii || nargs != 2 ||
+        if (!ctx->all_mirrors_ascii)
+        {
+            deparse_set_decline(ctx, PG_WARP_DECLINE_NON_ASCII_STRING_FN, "strpos() on non-ASCII mirror");
+            return false;
+        }
+        if (nargs != 2 ||
             !is_string_type(exprType((Node *) linitial(fn->args))) ||
             !is_string_type(exprType((Node *) lsecond(fn->args))))
             return false;
@@ -1450,7 +1683,12 @@ deparse_funcexpr(DeparseCtx *ctx, DeparseScope *scope, FuncExpr *fn)
 
     if (strcmp(fname, "lower") == 0 || strcmp(fname, "upper") == 0)
     {
-        if (!ctx->all_mirrors_ascii || nargs != 1 ||
+        if (!ctx->all_mirrors_ascii)
+        {
+            deparse_set_decline(ctx, PG_WARP_DECLINE_NON_ASCII_STRING_FN, "%s() on non-ASCII mirror", fname);
+            return false;
+        }
+        if (nargs != 1 ||
             !is_string_type(exprType((Node *) linitial(fn->args))) ||
             !collation_ok_for_order(fn->inputcollid))
             return false;
@@ -1460,7 +1698,45 @@ deparse_funcexpr(DeparseCtx *ctx, DeparseScope *scope, FuncExpr *fn)
         return ok;
     }
 
-    /* Pure math functions (strictly float8; round & log intentionally excluded per SEM-P0-4/8) */
+    /* Exact DECIMAL128 ROUND(numeric[, const_int]) matching PG half-away-from-zero (ABI v2+) */
+    if (strcmp(fname, "round") == 0 && (nargs == 1 || nargs == 2) &&
+        pg_warp_warpdb_abi_version() >= 2u)
+    {
+        Node *a0 = (Node *) linitial(fn->args);
+        if (is_certified_numeric_subexpr(a0))
+        {
+            if (nargs == 1)
+            {
+                appendStringInfoString(&ctx->sql, "round(");
+                bool ok = deparse_expr(ctx, scope, a0, false);
+                appendStringInfoString(&ctx->sql, ", 0)");
+                return ok;
+            }
+            Node  *a1 = (Node *) lsecond(fn->args);
+            Const *c1 = IsA(a1, Const) ? (Const *) a1 : try_fold_immutable_const(a1);
+            if (c1 && c1->consttype == INT4OID)
+            {
+                if (c1->constisnull)
+                {
+                    appendStringInfoString(&ctx->sql, "round(");
+                    bool ok = deparse_expr(ctx, scope, a0, false);
+                    appendStringInfoString(&ctx->sql, ", NULL)");
+                    return ok;
+                }
+                int32 dv = DatumGetInt32(c1->constvalue);
+                if (dv >= -18 && dv <= 18)
+                {
+                    appendStringInfoString(&ctx->sql, "round(");
+                    bool ok = deparse_expr(ctx, scope, a0, false);
+                    appendStringInfo(&ctx->sql, ", %d)", (int) dv);
+                    return ok;
+                }
+            }
+        }
+        return false;
+    }
+
+    /* Pure math functions (strictly float8; float8 round & log intentionally excluded per SEM-P0-4/8) */
     if (strcmp(fname, "abs") == 0 || strcmp(fname, "floor") == 0 ||
         strcmp(fname, "ceil") == 0 || strcmp(fname, "ceiling") == 0 ||
         strcmp(fname, "sqrt") == 0 || strcmp(fname, "ln") == 0 ||
@@ -1558,11 +1834,11 @@ deparse_aggref(DeparseCtx *ctx, DeparseScope *scope, Aggref *agg)
         int32        arg_tm = exprTypmod((Node *) tle->expr);
 
         if (!is_certified_scalar_type(arg_t, arg_tm) &&
-            !(arg_t == NUMERICOID && IsA(tle->expr, Const)))
+            !is_certified_numeric_subexpr((Node *) tle->expr))
             return false;
 
-        /* PG SUM(int8) returns arbitrary-precision numeric; WarpDB sums in int64_t */
-        if (strcmp(aname, "sum") == 0 && arg_t == INT8OID)
+        /* PG SUM(int8) returns exact arbitrary-precision numeric: rewrite via DECIMAL(20,0) on ABI v2+ */
+        if (strcmp(aname, "sum") == 0 && arg_t == INT8OID && pg_warp_warpdb_abi_version() < 2u)
             return false;
 
         /* PG AVG(numeric) & stddev/var(numeric) are exact decimal; WarpDB uses double */
@@ -1578,12 +1854,20 @@ deparse_aggref(DeparseCtx *ctx, DeparseScope *scope, Aggref *agg)
             if (strcmp(aname, "min") == 0 || strcmp(aname, "max") == 0)
             {
                 if (!collation_ok_for_order(agg->inputcollid))
+                {
+                    deparse_set_decline(ctx, PG_WARP_DECLINE_COLLATION,
+                                        "non-C collation on %s(text)", aname);
                     return false;
+                }
             }
             else if (agg->aggdistinct != NIL)
             {
                 if (!collation_ok_for_eq(agg->inputcollid))
+                {
+                    deparse_set_decline(ctx, PG_WARP_DECLINE_COLLATION,
+                                        "non-deterministic collation on DISTINCT %s(text)", aname);
                     return false;
+                }
             }
         }
     }
@@ -1598,8 +1882,13 @@ deparse_aggref(DeparseCtx *ctx, DeparseScope *scope, Aggref *agg)
         if (agg->aggdistinct != NIL)
             appendStringInfoString(&ctx->sql, "DISTINCT ");
         TargetEntry *tle = (TargetEntry *) linitial(agg->args);
+        bool         wrap_i8_sum = (strcmp(aname, "sum") == 0 && exprType((Node *) tle->expr) == INT8OID);
+        if (wrap_i8_sum)
+            appendStringInfoString(&ctx->sql, "CAST(");
         if (!deparse_expr(ctx, scope, (Node *) tle->expr, false))
             return false;
+        if (wrap_i8_sum)
+            appendStringInfoString(&ctx->sql, " AS DECIMAL(20, 0))");
     }
     appendStringInfoChar(&ctx->sql, ')');
 
@@ -1640,9 +1929,9 @@ deparse_window_func(DeparseCtx *ctx, DeparseScope *scope, WindowFunc *wf)
     {
         Node *a0 = (Node *) linitial(wf->args);
         Oid   at0 = exprType(a0);
-        if (!is_certified_scalar_type(at0, exprTypmod(a0)))
+        if (!is_certified_scalar_type(at0, exprTypmod(a0)) && !is_certified_numeric_subexpr(a0))
             return false;
-        if (strcmp(wname, "sum") == 0 && at0 == INT8OID)
+        if (strcmp(wname, "sum") == 0 && at0 == INT8OID && pg_warp_warpdb_abi_version() < 2u)
             return false;
         if (strcmp(wname, "avg") == 0 && at0 == NUMERICOID)
             return false;
@@ -1717,10 +2006,16 @@ deparse_window_func(DeparseCtx *ctx, DeparseScope *scope, WindowFunc *wf)
         int       idx = 0;
         foreach(alc, wf->args)
         {
+            Node *argn = (Node *) lfirst(alc);
+            bool  wrap_i8_sum = (idx == 0 && strcmp(wname, "sum") == 0 && exprType(argn) == INT8OID);
             if (idx++ > 0)
                 appendStringInfoString(&ctx->sql, ", ");
-            if (!deparse_expr(ctx, scope, (Node *) lfirst(alc), false))
+            if (wrap_i8_sum)
+                appendStringInfoString(&ctx->sql, "CAST(");
+            if (!deparse_expr(ctx, scope, argn, false))
                 return false;
+            if (wrap_i8_sum)
+                appendStringInfoString(&ctx->sql, " AS DECIMAL(20, 0))");
         }
     }
     appendStringInfoString(&ctx->sql, ") OVER (");
@@ -2055,6 +2350,21 @@ deparse_expr(DeparseCtx *ctx, DeparseScope *scope, Node *node, bool on_and_spine
             if (!is_certified_scalar_type(rt->resulttype, rt->resulttypmod))
                 return false;
             return deparse_expr(ctx, scope, (Node *) rt->arg, on_and_spine);
+        }
+
+        case T_CoerceViaIO:
+        {
+            CoerceViaIO *cio = (CoerceViaIO *) node;
+            char         tbuf[64];
+            if (exprType((Node *) cio->arg) != UUIDOID ||
+                !is_safe_certified_cast((Node *) cio->arg, cio->resulttype, -1) ||
+                !format_certified_pg_type(cio->resulttype, -1, tbuf, sizeof(tbuf)))
+                return false;
+            appendStringInfoString(&ctx->sql, "CAST(");
+            if (!deparse_expr(ctx, scope, (Node *) cio->arg, false))
+                return false;
+            appendStringInfo(&ctx->sql, " AS %s)", tbuf);
+            return true;
         }
 
         case T_OpExpr:
@@ -2683,6 +2993,7 @@ deparse_query_node(
     {
         scope.rti_alias = (char **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(char *));
         scope.rti_mirror = (char **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(char *));
+        scope.rti_hybrid = (PgWarpHybridRel **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(PgWarpHybridRel *));
         scope.rti_cte_emit = (char **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(char *));
         scope.rti_ncols = (int *) palloc0((size_t) (scope.n_rtis + 1) * sizeof(int));
     }
@@ -2813,6 +3124,7 @@ deparse_query_node(
         }
         if (check_enable_rls(rte->relid, check_user, true) == RLS_ENABLED)
         {
+            deparse_set_decline(ctx, PG_WARP_DECLINE_RLS_OR_INHERITS, "row-level security enabled");
             ctx->depth--;
             return false;
         }
@@ -2824,6 +3136,7 @@ deparse_query_node(
             /* FROM ONLY partitioned_parent returns 0 rows in PG -> decline */
             if (!rte->inh)
             {
+                deparse_set_decline(ctx, PG_WARP_DECLINE_RLS_OR_INHERITS, "ONLY on partitioned table");
                 ctx->depth--;
                 return false;
             }
@@ -2833,12 +3146,14 @@ deparse_query_node(
             /* Classic PG table INHERITS returns child rows not in parent mirror -> decline */
             if (rte->inh && has_subclass(rte->relid))
             {
+                deparse_set_decline(ctx, PG_WARP_DECLINE_RLS_OR_INHERITS, "classic table inheritance");
                 ctx->depth--;
                 return false;
             }
         }
         else if (rk != RELKIND_MATVIEW)
         {
+            deparse_set_decline(ctx, PG_WARP_DECLINE_UNSUPPORTED_SQL, "unsupported relkind");
             ctx->depth--;
             return false;
         }
@@ -2846,34 +3161,107 @@ deparse_query_node(
         /* Decline tables with case-insensitively colliding live column names (SEM-P0-17) */
         if (relation_has_ci_dup_colnames(rte->relid))
         {
+            deparse_set_decline(ctx, PG_WARP_DECLINE_UNSUPPORTED_SQL, "case-insensitive duplicate column names");
             ctx->depth--;
             return false;
         }
 
         PgWarpMirrorInfo mi;
-        if (!pg_warp_lookup_mirror(rte->relid, &mi) || !mi.is_fresh)
+        bool             has_mirror = pg_warp_lookup_mirror(rte->relid, &mi);
+        if (has_mirror)
         {
-            elog(DEBUG1, "pg_warp_deparse: relid=%u mirror missing or stale (fresh=%d)",
-                 (unsigned) rte->relid, mi.is_fresh ? 1 : 0);
-            ctx->depth--;
-            return false;
+            if (!mi.is_fresh)
+            {
+                deparse_set_decline(ctx, PG_WARP_DECLINE_MIRROR_STALE,
+                                    "mirror '%s' is stale", mi.mirror_name);
+                ctx->depth--;
+                return false;
+            }
+
+            if ((mi.flags & PG_WARP_FLAG_ALL_ASCII) == 0)
+                ctx->all_mirrors_ascii = false;
+
+            scope.rti_alias[rti] = psprintf("t%d", ++ctx->next_alias_id);
+            scope.rti_mirror[rti] = pstrdup(mi.mirror_name);
+
+            if (!list_member_oid(ctx->mirror_oids, rte->relid))
+            {
+                if (ctx->n_mirrors++ > 0)
+                    appendStringInfoString(&ctx->mirrors_csv, ", ");
+                appendStringInfoString(&ctx->mirrors_csv, mi.mirror_name);
+                ctx->mirror_oids = lappend_oid(ctx->mirror_oids, rte->relid);
+            }
+            if (!list_member_oid(ctx->dep_rel_oids, rte->relid))
+                ctx->dep_rel_oids = lappend_oid(ctx->dep_rel_oids, rte->relid);
         }
-
-        if ((mi.flags & PG_WARP_FLAG_ALL_ASCII) == 0)
-            ctx->all_mirrors_ascii = false;
-
-        scope.rti_alias[rti] = psprintf("t%d", ++ctx->next_alias_id);
-        scope.rti_mirror[rti] = pstrdup(mi.mirror_name);
-
-        if (!list_member_oid(ctx->mirror_oids, rte->relid))
+        else
         {
-            if (ctx->n_mirrors++ > 0)
-                appendStringInfoString(&ctx->mirrors_csv, ", ");
-            appendStringInfoString(&ctx->mirrors_csv, mi.mirror_name);
-            ctx->mirror_oids = lappend_oid(ctx->mirror_oids, rte->relid);
+            /* Unmirrored relation: eligible for bounded column-pruned hybrid heap scan */
+            const WarpdbApi *api = pg_warp_get_warpdb_api();
+            if (pg_warp_guc_hybrid_heap_max_rows <= 0 || !api || !api->unregister_table_fn)
+            {
+                deparse_set_decline(ctx, PG_WARP_DECLINE_NOT_MIRRORED,
+                                    "unmirrored relation oid %u", (unsigned) rte->relid);
+                ctx->depth--;
+                return false;
+            }
+
+            /* O(1) planner pre-filter on reltuples (allow reltuples < 0 for unanalyzed small tables;
+             * runtime scan strictly caps actual visible rows at pg_warp.hybrid_heap_max_rows). */
+            Relation hrel_pg = table_open(rte->relid, AccessShareLock);
+            double   est_tups = 0.0;
+            bool     has_foreign_part = false;
+            if (rk == RELKIND_PARTITIONED_TABLE)
+            {
+                List     *kids = find_all_inheritors(rte->relid, AccessShareLock, NULL);
+                ListCell *klc;
+                foreach(klc, kids)
+                {
+                    Oid cid = lfirst_oid(klc);
+                    if (cid == rte->relid)
+                        continue;
+                    Relation kr = table_open(cid, AccessShareLock);
+                    if (kr->rd_rel->relkind == RELKIND_FOREIGN_TABLE)
+                        has_foreign_part = true;
+                    else if (kr->rd_rel->relkind == RELKIND_RELATION && kr->rd_rel->reltuples > 0.0f)
+                        est_tups += (double) kr->rd_rel->reltuples;
+                    table_close(kr, NoLock);
+                }
+                list_free(kids);
+            }
+            else if (hrel_pg->rd_rel->reltuples > 0.0f)
+            {
+                est_tups = (double) hrel_pg->rd_rel->reltuples;
+            }
+            char relname_buf[NAMEDATALEN];
+            snprintf(relname_buf, sizeof(relname_buf), "%s", RelationGetRelationName(hrel_pg));
+            table_close(hrel_pg, NoLock);
+
+            if (has_foreign_part)
+            {
+                deparse_set_decline(ctx, PG_WARP_DECLINE_UNSUPPORTED_SQL,
+                                    "foreign partition in relation '%s'", relname_buf);
+                ctx->depth--;
+                return false;
+            }
+            if (est_tups > (double) pg_warp_guc_hybrid_heap_max_rows)
+            {
+                deparse_set_decline(ctx, PG_WARP_DECLINE_HYBRID_ROW_LIMIT,
+                                    "unmirrored relation '%s' estimated %.0f rows > hybrid_heap_max_rows (%d)",
+                                    relname_buf, est_tups, pg_warp_guc_hybrid_heap_max_rows);
+                ctx->depth--;
+                return false;
+            }
+
+            PgWarpHybridRel *hrel = deparse_find_or_add_hybrid_rel(ctx, rte->relid);
+            ctx->all_mirrors_ascii = false; /* conservative until scanned */
+            scope.rti_alias[rti] = psprintf("t%d", ++ctx->next_alias_id);
+            scope.rti_mirror[rti] = pstrdup(hrel->table_name);
+            scope.rti_hybrid[rti] = hrel;
+
+            if (!list_member_oid(ctx->dep_rel_oids, rte->relid))
+                ctx->dep_rel_oids = lappend_oid(ctx->dep_rel_oids, rte->relid);
         }
-        if (!list_member_oid(ctx->dep_rel_oids, rte->relid))
-            ctx->dep_rel_oids = lappend_oid(ctx->dep_rel_oids, rte->relid);
     }
 
     /* 3. Set Operations (UNION / INTERSECT / EXCEPT) */
@@ -3085,8 +3473,23 @@ pg_warp_deparse_query(Query *parse, PgWarpDeparsedQuery *out)
     initStringInfo(&ctx.sql);
     initStringInfo(&ctx.mirrors_csv);
 
-    if (!deparse_query_node(&ctx, parse, NULL, NIL, NIL) || ctx.n_mirrors == 0)
+    if (!deparse_query_node(&ctx, parse, NULL, NIL, NIL))
     {
+        out->decline_reason = (ctx.decline_reason != PG_WARP_DECLINE_NONE)
+                                  ? ctx.decline_reason
+                                  : PG_WARP_DECLINE_UNSUPPORTED_SQL;
+        snprintf(out->decline_detail, sizeof(out->decline_detail), "%s", ctx.decline_detail);
+        pfree(ctx.sql.data);
+        pfree(ctx.mirrors_csv.data);
+        return false;
+    }
+
+    if (ctx.n_mirrors == 0 && !(pg_warp_guc_direct_scan && ctx.n_hybrid > 0))
+    {
+        out->decline_reason = PG_WARP_DECLINE_NOT_MIRRORED;
+        snprintf(out->decline_detail, sizeof(out->decline_detail),
+                 "no mirrored relation referenced (direct_scan=%s)",
+                 pg_warp_guc_direct_scan ? "on" : "off");
         pfree(ctx.sql.data);
         pfree(ctx.mirrors_csv.data);
         return false;
@@ -3096,6 +3499,7 @@ pg_warp_deparse_query(Query *parse, PgWarpDeparsedQuery *out)
     out->mirrors_csv = ctx.mirrors_csv.data;
     out->mirror_oids = ctx.mirror_oids;
     out->dep_rel_oids = ctx.dep_rel_oids;
+    out->hybrid_rels = ctx.hybrid_rels;
     out->n_params = ctx.n_params;
     return true;
 }

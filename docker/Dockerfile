@@ -2,7 +2,7 @@
 # Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
 #
 # Multi-arch (linux/amd64, linux/arm64) PostgreSQL 16/17/18 container with
-# warpjit + pg_warp + warpcc v0.3.1 + WarpDB v2.1.2 preinstalled.
+# warpjit + pg_warp + warpcc v0.3.1 + WarpDB v2.2.0 preinstalled.
 #
 # Build:
 #   docker build -f docker/Dockerfile -t pg_warp:18 .
@@ -17,7 +17,7 @@ FROM postgres:${PG_MAJOR} AS builder
 ARG PG_MAJOR=18
 ARG WARPCC_TAG=v0.3.1
 ARG WARPCC_COMMIT=cb28456fddf8ead224bce1bb77dd13791e34258d
-ARG WARPDB_VERSION=v2.1.2
+ARG WARPDB_VERSION=v2.2.0
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential ca-certificates curl git \
@@ -30,12 +30,12 @@ RUN set -euo pipefail \
     && test "$(git -C /tmp/warpcc rev-parse HEAD)" = "${WARPCC_COMMIT}" \
     && make -C /tmp/warpcc -j"$(nproc)" host libjit
 
-# Download and SHA256-verify WarpDB v2.1.2 runtime (MITNC-1.0)
+# Download and SHA256-verify WarpDB v2.2.0 runtime (MITNC-1.0)
 RUN set -euo pipefail \
     && ARCH="$(dpkg --print-architecture)" \
     && case "${ARCH}" in \
-         amd64) TAR="warpdb-${WARPDB_VERSION}-linux-x86_64.tar.gz"; SHA="a7da747a1fa22f45ff5c04bb820aecf00ee7bf793107fa2aa1b275475a7abb7b" ;; \
-         arm64) TAR="warpdb-${WARPDB_VERSION}-linux-aarch64.tar.gz"; SHA="d3dd821949e5a6779d5f2447d980830362b7502eb275b99924939356dc749b8c" ;; \
+         amd64) TAR="warpdb-${WARPDB_VERSION}-linux-x86_64.tar.gz"; SHA="660773344c46717f55b34d204b98ba880b707fc5deaba74a05d7ce75c918c343" ;; \
+         arm64) TAR="warpdb-${WARPDB_VERSION}-linux-aarch64.tar.gz"; SHA="38ddacbd2e33b9298c7075076b23f16fa7a876caeff08acf52ad07d5b1922c46" ;; \
          *) echo "Unsupported arch: ${ARCH}" >&2; exit 1 ;; \
        esac \
     && curl -fsSL "https://github.com/CharlesScottBradley/warpdb/releases/download/${WARPDB_VERSION}/${TAR}" -o /tmp/warpdb.tar.gz \
@@ -48,9 +48,10 @@ COPY . /src
 
 RUN set -euo pipefail \
     && WARPDB_DIR="$(find /tmp/warpdb_unpack -maxdepth 1 -mindepth 1 -type d | head -n 1)" \
-    && make -j"$(nproc)" PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config" clean all \
+    && make PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config" clean \
+    && make -j"$(nproc)" PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config" all \
     && make PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config" \
-         DIST_VERSION="v0.5.0" \
+         DIST_VERSION="v0.6.0" \
          DIST_DIR="/tmp/dist" \
          WARPCC_BIN="/tmp/warpcc/build/warpcc" \
          WARPCC_JIT_LIB="/tmp/warpcc/build/libwarpcc.so" \

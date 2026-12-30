@@ -784,6 +784,7 @@ try_dlopen_warpdb(const char *path)
     WarpdbApi tmp;
     memset(&tmp, 0, sizeof(tmp));
     tmp.dl_handle = h;
+    tmp.abi_version_fn = (uint32_t (*)(void)) dlsym(h, "warpdb_abi_version");
     tmp.open_fn = (warpdb_session_t *(*)(const char *, const char *, const char *, int32_t, int32_t))
         dlsym(h, "warpdb_open");
     tmp.close_fn = (void (*)(warpdb_session_t *)) dlsym(h, "warpdb_close");
@@ -792,12 +793,18 @@ try_dlopen_warpdb(const char *path)
         dlsym(h, "warpdb_set_udf_policy");
     tmp.set_allow_local_io_fn = (int32_t (*)(warpdb_session_t *, int32_t))
         dlsym(h, "warpdb_set_allow_local_io");
+    tmp.set_memory_limit_fn = (int32_t (*)(warpdb_session_t *, uint64_t))
+        dlsym(h, "warpdb_set_memory_limit");
+    tmp.set_temp_dir_fn = (int32_t (*)(warpdb_session_t *, const char *))
+        dlsym(h, "warpdb_set_temp_dir");
     tmp.default_backend_fn = (const char *(*)(warpdb_session_t *))
         dlsym(h, "warpdb_default_backend");
     tmp.register_table_fn = (int32_t (*)(warpdb_session_t *, const char *, const char *))
         dlsym(h, "warpdb_register_table");
     tmp.register_arrow_fn = (int32_t (*)(warpdb_session_t *, const char *, struct ArrowSchema *, struct ArrowArray *))
         dlsym(h, "warpdb_register_arrow");
+    tmp.unregister_table_fn = (int32_t (*)(warpdb_session_t *, const char *))
+        dlsym(h, "warpdb_unregister_table");
     tmp.register_udf_fn = (int32_t (*)(warpdb_session_t *, const char *, const char *, const char *, const char *, const char *))
         dlsym(h, "warpdb_register_udf");
     tmp.register_udaf_fn = (int32_t (*)(warpdb_session_t *, const char *, const char *, const char *, const char *, const char *))
@@ -826,6 +833,7 @@ try_dlopen_warpdb(const char *path)
     {
         /* Pin valid DSO with RTLD_NODELETE so on_proc_exit callbacks stay safe */
         (void) dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+        tmp.abi_version = tmp.abi_version_fn ? tmp.abi_version_fn() : 1u;
         tmp.available = true;
         g_wdb_api = tmp;
         return true;
@@ -897,6 +905,13 @@ pg_warp_get_warpdb_api(void)
     return &g_wdb_api;
 }
 
+uint32_t
+pg_warp_warpdb_abi_version(void)
+{
+    const WarpdbApi *api = pg_warp_get_warpdb_api();
+    return (api && api->available) ? api->abi_version : 0u;
+}
+
 bool
 pg_warp_ensure_db_dir(char *db_dir, size_t db_sz, char *cache_dir, size_t cache_sz)
 {
@@ -922,6 +937,8 @@ pg_warp_ensure_db_dir(char *db_dir, size_t db_sz, char *cache_dir, size_t cache_
     return true;
 }
 
+static char g_wdb_sess_temp_dir[MAXPGPATH] = "";
+
 static void
 enforce_session_policies(const WarpdbApi *api, warpdb_session_t *sess)
 {
@@ -939,6 +956,39 @@ enforce_session_policies(const WarpdbApi *api, warpdb_session_t *sess)
     if (api->set_udf_policy_fn(sess, udf_pol) != 0)
         ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
                         errmsg("pg_warp: failed to enforce WarpDB UDF policy")));
+
+    /* Enforce per-session WarpDB memory_limit and spill directory (C ABI v2+) */
+    if (api->set_memory_limit_fn)
+    {
+        uint64_t limit_bytes = (pg_warp_guc_memory_limit_kb > 0)
+                                   ? ((uint64_t) pg_warp_guc_memory_limit_kb * 1024ULL)
+                                   : 0ULL;
+        if (api->set_memory_limit_fn(sess, limit_bytes) != 0)
+            ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
+                            errmsg("pg_warp: failed to configure WarpDB memory_limit")));
+    }
+
+    if (api->set_temp_dir_fn)
+    {
+        char eff_dir[MAXPGPATH];
+        eff_dir[0] = '\0';
+        if (pg_warp_guc_temp_dir && pg_warp_guc_temp_dir[0])
+        {
+            snprintf(eff_dir, sizeof(eff_dir), "%s", pg_warp_guc_temp_dir);
+        }
+        else if (DataDir && DataDir[0] && OidIsValid(MyDatabaseId))
+        {
+            snprintf(eff_dir, sizeof(eff_dir), "%s/pg_warpdb/db_%u/_spill",
+                     DataDir, (unsigned) MyDatabaseId);
+        }
+        if (eff_dir[0] && strcmp(g_wdb_sess_temp_dir, eff_dir) != 0)
+        {
+            if (api->set_temp_dir_fn(sess, eff_dir) != 0)
+                ereport(ERROR, (errcode(ERRCODE_IO_ERROR),
+                                errmsg("pg_warp: failed to configure WarpDB temp_dir '%s'", eff_dir)));
+            snprintf(g_wdb_sess_temp_dir, sizeof(g_wdb_sess_temp_dir), "%s", eff_dir);
+        }
+    }
 }
 
 warpdb_session_t *
@@ -975,6 +1025,7 @@ pg_warp_get_session(bool require_available)
         api->close_fn(g_wdb_sess);
     g_wdb_sess = NULL;
     g_reg_mirrors_cnt = 0;
+    g_wdb_sess_temp_dir[0] = '\0';
 
     char db_dir[MAXPGPATH];
     char cache_dir[MAXPGPATH];
@@ -1019,6 +1070,7 @@ pg_warp_close_backend_session(void)
     g_wdb_sess_dbid = InvalidOid;
     g_wdb_sess_role = InvalidOid;
     g_wdb_sess_backend[0] = '\0';
+    g_wdb_sess_temp_dir[0] = '\0';
 
     free(g_reg_mirrors);
     g_reg_mirrors = NULL;

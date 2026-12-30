@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to package (e.g. v0.5.0)"
+        description: "Release tag to package (e.g. v0.6.0)"
         required: true
       draft:
         description: "Create or update as draft release"
@@ -20,7 +20,7 @@ permissions:
 env:
   WARPCC_TAG: v0.3.1
   WARPCC_COMMIT: cb28456fddf8ead224bce1bb77dd13791e34258d
-  WARPDB_VERSION: v2.1.2
+  WARPDB_VERSION: v2.2.0
 
 jobs:
   build-assets:
@@ -34,44 +34,44 @@ jobs:
           - os: macos-15
             os_arch: darwin-arm64
             pg_ver: "18"
-            warpdb_tar: warpdb-v2.1.2-darwin-arm64.tar.gz
-            warpdb_sha256: 56b0835a9d21f76756ad63e0e40f768955843bc7ccc4d3bc82111f25c713db64
+            warpdb_tar: warpdb-v2.2.0-darwin-arm64.tar.gz
+            warpdb_sha256: 4cd93f084accea3723336d2004548b5fc15caff01098d3798cd8068f20eb5f1d
             lib_ext: dylib
           - os: ubuntu-24.04-arm
             os_arch: linux-aarch64
             pg_ver: "16"
-            warpdb_tar: warpdb-v2.1.2-linux-aarch64.tar.gz
-            warpdb_sha256: d3dd821949e5a6779d5f2447d980830362b7502eb275b99924939356dc749b8c
+            warpdb_tar: warpdb-v2.2.0-linux-aarch64.tar.gz
+            warpdb_sha256: 38ddacbd2e33b9298c7075076b23f16fa7a876caeff08acf52ad07d5b1922c46
             lib_ext: so
           - os: ubuntu-24.04-arm
             os_arch: linux-aarch64
             pg_ver: "17"
-            warpdb_tar: warpdb-v2.1.2-linux-aarch64.tar.gz
-            warpdb_sha256: d3dd821949e5a6779d5f2447d980830362b7502eb275b99924939356dc749b8c
+            warpdb_tar: warpdb-v2.2.0-linux-aarch64.tar.gz
+            warpdb_sha256: 38ddacbd2e33b9298c7075076b23f16fa7a876caeff08acf52ad07d5b1922c46
             lib_ext: so
           - os: ubuntu-24.04-arm
             os_arch: linux-aarch64
             pg_ver: "18"
-            warpdb_tar: warpdb-v2.1.2-linux-aarch64.tar.gz
-            warpdb_sha256: d3dd821949e5a6779d5f2447d980830362b7502eb275b99924939356dc749b8c
+            warpdb_tar: warpdb-v2.2.0-linux-aarch64.tar.gz
+            warpdb_sha256: 38ddacbd2e33b9298c7075076b23f16fa7a876caeff08acf52ad07d5b1922c46
             lib_ext: so
           - os: ubuntu-24.04
             os_arch: linux-x86_64
             pg_ver: "16"
-            warpdb_tar: warpdb-v2.1.2-linux-x86_64.tar.gz
-            warpdb_sha256: a7da747a1fa22f45ff5c04bb820aecf00ee7bf793107fa2aa1b275475a7abb7b
+            warpdb_tar: warpdb-v2.2.0-linux-x86_64.tar.gz
+            warpdb_sha256: 660773344c46717f55b34d204b98ba880b707fc5deaba74a05d7ce75c918c343
             lib_ext: so
           - os: ubuntu-24.04
             os_arch: linux-x86_64
             pg_ver: "17"
-            warpdb_tar: warpdb-v2.1.2-linux-x86_64.tar.gz
-            warpdb_sha256: a7da747a1fa22f45ff5c04bb820aecf00ee7bf793107fa2aa1b275475a7abb7b
+            warpdb_tar: warpdb-v2.2.0-linux-x86_64.tar.gz
+            warpdb_sha256: 660773344c46717f55b34d204b98ba880b707fc5deaba74a05d7ce75c918c343
             lib_ext: so
           - os: ubuntu-24.04
             os_arch: linux-x86_64
             pg_ver: "18"
-            warpdb_tar: warpdb-v2.1.2-linux-x86_64.tar.gz
-            warpdb_sha256: a7da747a1fa22f45ff5c04bb820aecf00ee7bf793107fa2aa1b275475a7abb7b
+            warpdb_tar: warpdb-v2.2.0-linux-x86_64.tar.gz
+            warpdb_sha256: 660773344c46717f55b34d204b98ba880b707fc5deaba74a05d7ce75c918c343
             lib_ext: so
 
     steps:
@@ -111,7 +111,7 @@ jobs:
           PG_PREFIX="$(brew --prefix postgresql@18)"
           echo "PG_BIN_DIR=${PG_PREFIX}/bin" >> "$GITHUB_ENV"
 
-      - name: Build pinned warpcc v0.3.1 & verify WarpDB v2.1.2 SHA256
+      - name: Build pinned warpcc v0.3.1 & verify WarpDB v2.2.0 SHA256
         shell: bash
         env:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
@@ -228,7 +228,8 @@ jobs:
                   q("CREATE EXTENSION pg_warp;")
                   st = json.loads(q("SELECT warp.status();"))
                   print("warp.status():", st)
-                  assert st["version"] == "0.5.0", f"Unexpected version: {st}"
+                  assert st["version"] == "0.6.0", f"Unexpected version: {st}"
+                  assert st["warpdb_abi_version"] >= 2, f"Expected WarpDB ABI v2+: {st}"
                   assert st["libwarpdb_available"] is True, f"libwarpdb unavailable: {st}"
                   assert st["zygote_socket_active"] is True, f"zygote inactive: {st}"
                   q("CREATE TABLE t (id int4 PRIMARY KEY, v int4 NOT NULL); INSERT INTO t SELECT g, g * 2 FROM generate_series(1, 10000) g; ANALYZE t;")
@@ -310,7 +311,7 @@ jobs:
 
           Each tarball contains \`warpjit\`, \`pg_warp\`, \`libwarpcc\`, \`warpcc\`, \`libwarpdb\`, extension SQL scripts, license notices, and an offline \`./install.sh\` script (supporting \`--warpjit-only\`, \`--pg-config\`, \`--dry-run\`, and \`--uninstall\`).
 
-          See \`CHANGELOG.md\` and \`docs/V0_5_VERDICT.md\` for full red-team verification notes and fair 3-architecture benchmarks.
+          See \`CHANGELOG.md\` and \`docs/V0_6_VERDICT.md\` for full verification notes and fair 3-architecture benchmarks.
           EOF
 
           DRAFT_FLAG=""

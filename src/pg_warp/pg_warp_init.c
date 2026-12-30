@@ -48,6 +48,15 @@ int    pg_warp_guc_sync_wait_ms = 0;
 int    pg_warp_guc_incremental_max_rows = 50000;
 int    pg_warp_guc_compact_wal_rows = 8192;
 
+/* v0.6 hybrid, resource guardrail, admission, & observability GUCs */
+int    pg_warp_guc_hybrid_heap_max_rows = 100000;
+bool   pg_warp_guc_direct_scan = false;
+int    pg_warp_guc_memory_limit_kb = 0;
+char  *pg_warp_guc_temp_dir = NULL;
+int    pg_warp_guc_max_concurrent_queries = 0;
+int    pg_warp_guc_queue_timeout_ms = 0;
+bool   pg_warp_guc_log_declines = false;
+
 planner_hook_type pg_warp_prev_planner_hook = NULL;
 static object_access_hook_type pg_warp_prev_object_access_hook = NULL;
 
@@ -85,6 +94,30 @@ check_backend_guc(char **newval, void **extra, GucSource source)
         return true;
     GUC_check_errdetail("pg_warp.backend must be empty or one of: warpcc-jit, warpcc, ftlc, clang, gcc, g++, eval.");
     return false;
+}
+
+static bool
+check_temp_dir_guc(char **newval, void **extra, GucSource source)
+{
+    (void) extra;
+    (void) source;
+    if (!newval || !*newval)
+        return false;
+    const char *p = *newval;
+    if (p[0] == '\0')
+        return true;
+    if (p[0] != '/')
+    {
+        GUC_check_errdetail("pg_warp.temp_dir must be empty or an absolute path.");
+        return false;
+    }
+    if (strstr(p, "/../") != NULL ||
+        (strlen(p) >= 3 && strcmp(p + strlen(p) - 3, "/..") == 0))
+    {
+        GUC_check_errdetail("pg_warp.temp_dir must not contain '..' path segments.");
+        return false;
+    }
+    return true;
 }
 
 static void
@@ -151,6 +184,14 @@ pg_warp_proc_exit_cb(int code, Datum arg)
     (void) code;
     (void) arg;
     pg_warp_close_backend_session();
+}
+
+static void
+pg_warp_before_shmem_exit_cb(int code, Datum arg)
+{
+    (void) code;
+    (void) arg;
+    pg_warp_shmem_release_my_query_slot();
 }
 
 void
@@ -327,6 +368,98 @@ _PG_init(void)
         NULL,
         NULL);
 
+    DefineCustomIntVariable(
+        "pg_warp.hybrid_heap_max_rows",
+        "Maximum live rows streamed on the fly for unmirrored tables in hybrid joins or direct_scan (0 = disabled).",
+        NULL,
+        &pg_warp_guc_hybrid_heap_max_rows,
+        100000,
+        0,
+        10000000,
+        PGC_USERSET,
+        0,
+        NULL,
+        NULL,
+        NULL);
+
+    DefineCustomBoolVariable(
+        "pg_warp.direct_scan",
+        "Allow CustomScan (WarpDB) on unmirrored tables alone up to pg_warp.hybrid_heap_max_rows.",
+        NULL,
+        &pg_warp_guc_direct_scan,
+        false,
+        PGC_USERSET,
+        0,
+        NULL,
+        NULL,
+        NULL);
+
+    DefineCustomIntVariable(
+        "pg_warp.memory_limit",
+        "Per-session WarpDB query memory limit (0 = unlimited).",
+        NULL,
+        &pg_warp_guc_memory_limit_kb,
+        0,
+        0,
+        MAX_KILOBYTES,
+        PGC_USERSET,
+        GUC_UNIT_KB,
+        NULL,
+        NULL,
+        NULL);
+
+    DefineCustomStringVariable(
+        "pg_warp.temp_dir",
+        "Optional absolute spill directory for WarpDB external sorts and hash joins (empty = $PGDATA/pg_warpdb/db_<oid>/_spill).",
+        NULL,
+        &pg_warp_guc_temp_dir,
+        "",
+        PGC_SUSET,
+        0,
+        check_temp_dir_guc,
+        NULL,
+        NULL);
+
+    DefineCustomIntVariable(
+        "pg_warp.max_concurrent_queries",
+        "Maximum concurrent accelerated WarpDB queries across the cluster (0 = unlimited).",
+        NULL,
+        &pg_warp_guc_max_concurrent_queries,
+        0,
+        0,
+        1024,
+        PGC_SIGHUP,
+        0,
+        NULL,
+        NULL,
+        NULL);
+
+    DefineCustomIntVariable(
+        "pg_warp.queue_timeout_ms",
+        "Maximum milliseconds to wait for an accelerated query slot before falling back to native PostgreSQL.",
+        NULL,
+        &pg_warp_guc_queue_timeout_ms,
+        0,
+        0,
+        60000,
+        PGC_USERSET,
+        0,
+        NULL,
+        NULL,
+        NULL);
+
+    DefineCustomBoolVariable(
+        "pg_warp.log_declines",
+        "Emit NOTICE diagnostics explaining why a query was declined for CustomScan (WarpDB).",
+        NULL,
+        &pg_warp_guc_log_declines,
+        false,
+        PGC_USERSET,
+        0,
+        NULL,
+        NULL,
+        NULL);
+
     /* PGC_POSTMASTER variables and shmem/worker hooks may only be registered during
      * shared_preload_libraries startup; dynamic CREATE EXTENSION skips them cleanly. */
     if (process_shared_preload_libraries_in_progress)
@@ -412,6 +545,7 @@ _PG_init(void)
 
     RegisterXactCallback(pg_warp_xact_callback, NULL);
     RegisterSubXactCallback(pg_warp_subxact_callback, NULL);
+    before_shmem_exit(pg_warp_before_shmem_exit_cb, (Datum) 0);
     on_proc_exit(pg_warp_proc_exit_cb, (Datum) 0);
 }
 
@@ -436,8 +570,9 @@ pg_warp_status(PG_FUNCTION_ARGS)
 
     initStringInfo(&buf);
     appendStringInfo(&buf,
-        "{\"version\":\"0.5.0\","
+        "{\"version\":\"0.6.0\","
         "\"libwarpdb_available\":%s,"
+        "\"warpdb_abi_version\":%u,"
         "\"zygote_socket_active\":%s,"
         "\"shmem_active\":%s,"
         "\"logical_wal_available\":%s,"
@@ -445,6 +580,7 @@ pg_warp_status(PG_FUNCTION_ARGS)
         "\"sync_worker_pid\":%d,"
         "\"sync_worker_mode\":",
         (api && api->available) ? "true" : "false",
+        (api && api->available) ? (unsigned) api->abi_version : 0u,
         zygote_ok ? "true" : "false",
         shmem_ok ? "true" : "false",
         logical_ok ? "true" : "false",
@@ -462,6 +598,10 @@ pg_warp_status(PG_FUNCTION_ARGS)
         ",\"max_staleness_ms\":%d,"
         "\"accelerate\":%s,"
         "\"min_cost\":%.2f,"
+        "\"hybrid_heap_max_rows\":%d,"
+        "\"direct_scan\":%s,"
+        "\"memory_limit_kb\":%d,"
+        "\"max_concurrent_queries\":%d,"
         "\"allow_cpp_udf\":%s,"
         "\"allow_local_io\":%s,"
         "\"threads\":%d,"
@@ -469,6 +609,10 @@ pg_warp_status(PG_FUNCTION_ARGS)
         pg_warp_guc_max_staleness_ms,
         pg_warp_guc_accelerate ? "true" : "false",
         pg_warp_guc_min_cost,
+        pg_warp_guc_hybrid_heap_max_rows,
+        pg_warp_guc_direct_scan ? "true" : "false",
+        pg_warp_guc_memory_limit_kb,
+        pg_warp_guc_max_concurrent_queries,
         pg_warp_guc_allow_cpp_udf ? "true" : "false",
         pg_warp_guc_allow_local_io ? "true" : "false",
         pg_warp_guc_threads);

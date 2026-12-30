@@ -84,16 +84,17 @@ def test_upgrade_htap_groupby_partitions_cancel_replica(root: Path, libwarpdb: s
             "pg_warp.incremental_max_rows": "5000",
         },
     ) as pg:
-        # 1. Verify upgrade path 0.3 -> 0.4 -> 0.5 + default status()
+        # 1. Verify upgrade path 0.3 -> 0.4 -> 0.5 -> 0.6 + default status()
         pg.psql("CREATE EXTENSION pg_warp VERSION '0.3';")
         pg.psql("ALTER EXTENSION pg_warp UPDATE TO '0.4';")
         pg.psql("ALTER EXTENSION pg_warp UPDATE TO '0.5';")
+        pg.psql("ALTER EXTENSION pg_warp UPDATE TO '0.6';")
         ext_ver = pg.query_rows("SELECT extversion FROM pg_extension WHERE extname = 'pg_warp';")
-        assert ext_ver == ["0.5"], f"Expected extversion 0.5, got {ext_ver}"
+        assert ext_ver == ["0.6"], f"Expected extversion 0.6, got {ext_ver}"
         st = json.loads(pg.query_rows("SELECT warp.status();")[0])
-        assert st["version"] == "0.5.0", f"Expected version 0.5.0, got {st}"
+        assert st["version"] == "0.6.0", f"Expected version 0.6.0, got {st}"
         assert abs(float(st["min_cost"]) - 100.0) < 1e-6, f"Expected default min_cost=100.0, got {st}"
-        print("  [PASS] ALTER EXTENSION pg_warp UPDATE 0.3 -> 0.4 -> 0.5 + default status (version=0.5.0, min_cost=100.0)")
+        print("  [PASS] ALTER EXTENSION pg_warp UPDATE 0.3 -> 0.4 -> 0.5 -> 0.6 + default status (version=0.6.0, min_cost=100.0)")
 
         # 2. Cost-based HTAP routing with default pg_warp.min_cost = 100.0
         pg.psql(

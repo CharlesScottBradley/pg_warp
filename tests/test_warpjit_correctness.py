@@ -605,6 +605,10 @@ def run_short_numeric_parity_tests(pg: EphemeralPG) -> int:
         ("num_add_chain", "SELECT id, ((a + b) + 1.25)::text, scale((a + b) + 1.25) FROM t_num_edge WHERE id <= 22 OR id >= 34 ORDER BY id;"),
         ("num_cross_pair_cmp", "SELECT x.id, y.id, (x.a = y.a), (x.a < y.a), (x.a <= y.a), (x.a > y.a), (x.a >= y.a) FROM t_num_edge x CROSS JOIN t_num_edge y WHERE x.id <= 29 AND y.id <= 29 ORDER BY x.id, y.id;"),
         ("num_cross_pair_add", "SELECT x.id, y.id, (x.a + y.a)::text, scale(x.a + y.a) FROM t_num_edge x CROSS JOIN t_num_edge y WHERE x.id <= 22 AND y.id <= 22 ORDER BY x.id, y.id;"),
+        ("num_sub_val_and_scale", "SELECT id, (a - b)::text, scale(a - b) FROM t_num_edge WHERE NOT (a = 'Infinity' AND b = 'Infinity') AND NOT (a = '-Infinity' AND b = '-Infinity') ORDER BY id;"),
+        ("num_cross_pair_sub", "SELECT x.id, y.id, (x.a - y.a)::text, scale(x.a - y.a) FROM t_num_edge x CROSS JOIN t_num_edge y WHERE x.id <= 22 AND y.id <= 22 ORDER BY x.id, y.id;"),
+        ("num_mul_val_and_scale", "SELECT id, (a * b)::text, scale(a * b) FROM t_num_edge WHERE NOT ((a = 0 OR b = 0) AND (a IN ('Infinity', '-Infinity') OR b IN ('Infinity', '-Infinity'))) ORDER BY id;"),
+        ("num_cross_pair_mul", "SELECT x.id, y.id, (x.a * y.a)::text, scale(x.a * y.a) FROM t_num_edge x CROSS JOIN t_num_edge y WHERE x.id <= 22 AND y.id <= 22 ORDER BY x.id, y.id;"),
     ]
     for name, sql in num_queries:
         r_off = pg.query_rows(sql, setup_sql=JIT_OFF_SETUP)
@@ -614,6 +618,64 @@ def run_short_numeric_parity_tests(pg: EphemeralPG) -> int:
             f"off={r_off[:8]}\non={r_on[:8]}"
         )
     return len(num_queries)
+
+
+def run_v0_6_uuid_date_abs_parity_tests(pg: EphemeralPG) -> int:
+    """Verify v0.6 inline UUID, DATE +/- int4, DATE - DATE, TIMESTAMP/TIMESTAMPTZ, and ABS parity."""
+    pg.psql("""
+    CREATE TABLE t_v06_ops (
+        id int PRIMARY KEY,
+        u1 uuid,
+        u2 uuid,
+        d1 date,
+        d2 date,
+        off int4,
+        ts1 timestamp,
+        ts2 timestamp,
+        tstz1 timestamptz,
+        tstz2 timestamptz
+    );
+    INSERT INTO t_v06_ops VALUES
+      (1, '00000000-0000-0000-0000-000000000000', '00000000-0000-0000-0000-000000000000', '2026-01-01', '2025-12-25',  7, '2026-01-01 00:00:00', '2026-01-01 00:00:00', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00'),
+      (2, '00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002', '2024-02-28', '2024-03-01',  1, '2024-02-28 12:34:56', '2024-03-01 00:00:00', '2024-02-28 12:34:56+00', '2024-03-01 00:00:00+00'),
+      (3, '7fffffff-ffff-ffff-ffff-ffffffffffff', '80000000-0000-0000-0000-000000000000', '1970-01-01', '1969-12-31', -1, '1970-01-01 00:00:00', '1969-12-31 23:59:59', '1970-01-01 00:00:00+00', '1969-12-31 23:59:59+00'),
+      (4, '80000000-0000-0000-0000-000000000000', '7fffffff-ffff-ffff-ffff-ffffffffffff', '2000-01-01', '2000-01-01',  0, '2000-01-01 00:00:00', '2000-01-01 00:00:01', '2000-01-01 00:00:00+00', '2000-01-01 00:00:01+00'),
+      (5, 'ffffffff-ffff-ffff-ffff-fffffffffffe', 'ffffffff-ffff-ffff-ffff-ffffffffffff', 'infinity',   '2026-01-01', 10, 'infinity',            '2026-01-01 00:00:00', 'infinity',               '2026-01-01 00:00:00+00'),
+      (6, 'ffffffff-ffff-ffff-ffff-ffffffffffff', '00000000-0000-0000-0000-000000000001', '-infinity',  '2026-01-01', -5, '-infinity',           '2026-01-01 00:00:00', '-infinity',              '2026-01-01 00:00:00+00'),
+      (7, '12345678-9abc-def0-0123-456789abcdef', '12345678-9abc-def0-0123-456789abcde0', '1999-12-31', '2000-01-01', 366, '1999-12-31 23:59:59', '2000-01-01 00:00:00', '1999-12-31 23:59:59+00', '2000-01-01 00:00:00+00'),
+      (8, NULL, '12345678-9abc-def0-0123-456789abcdef', NULL, '2026-01-01', 5, NULL, '2026-01-01 00:00:00', NULL, '2026-01-01 00:00:00+00');
+    """)
+
+    queries = [
+        ("uuid_eq_ne", "SELECT id, (u1 = u2), (u1 <> u2) FROM t_v06_ops ORDER BY id;"),
+        ("uuid_ord_ops", "SELECT id, (u1 < u2), (u1 <= u2), (u1 > u2), (u1 >= u2), uuid_cmp(u1, u2) FROM t_v06_ops ORDER BY id;"),
+        ("uuid_cross_cmp", "SELECT a.id, b.id, (a.u1 = b.u2), (a.u1 < b.u2), (a.u1 <= b.u2), (a.u1 > b.u2), (a.u1 >= b.u2), uuid_cmp(a.u1, b.u2) FROM t_v06_ops a CROSS JOIN t_v06_ops b ORDER BY a.id, b.id;"),
+        ("uuid_sort", "SELECT id, u1 FROM t_v06_ops ORDER BY u1 ASC NULLS LAST, id ASC;"),
+        ("date_arith_finite_and_inf", "SELECT id, (d1 + off), (off + d1), (d1 - off), date_cmp(d1, d2) FROM t_v06_ops ORDER BY id;"),
+        ("date_sub_finite", "SELECT id, (d1 - d2) FROM t_v06_ops WHERE id NOT IN (5, 6) ORDER BY id;"),
+        ("ts_cmp_minmax", "SELECT id, timestamp_cmp(ts1, ts2), timestamptz_cmp(tstz1, tstz2), (tstz1 < tstz2), (tstz1 >= tstz2) FROM t_v06_ops ORDER BY id;"),
+        ("ts_agg_minmax", "SELECT min(ts1), max(ts1), min(tstz1), max(tstz1), min(d1), max(d1) FROM t_v06_ops;"),
+    ]
+    for name, sql in queries:
+        r_off = pg.query_rows(sql, setup_sql=JIT_OFF_SETUP)
+        r_on = pg.query_rows(sql, setup_sql=JIT_ON_SETUP)
+        assert r_off == r_on, f"V0.6 OPS PARITY FAILURE in [{name}]:\noff={r_off}\non={r_on}"
+
+    # Verify exact PG error traps on ABS(INT_MIN), date overflow, and subtracting infinite dates
+    err_cases = [
+        ("int2_abs_min", "SELECT abs((-32768)::int2 + (c1 - c1)) FROM t_dense LIMIT 1;", "smallint out of range"),
+        ("int4_abs_min", "SELECT abs((-2147483648)::int4 + (c2 - c2)) FROM t_dense LIMIT 1;", "integer out of range"),
+        ("int8_abs_min", "SELECT abs((-9223372036854775808)::int8 + (c3 - c3)) FROM t_dense LIMIT 1;", "bigint out of range"),
+        ("date_sub_inf", "SELECT (d1 - d2) FROM t_v06_ops WHERE id = 5;", "cannot subtract infinite dates"),
+        ("date_pli_ovf", "SELECT (DATE '2026-01-01' + (c2 - c2)) + 2147000000 FROM t_dense LIMIT 1;", "date out of range"),
+    ]
+    for name, sql, expected in err_cases:
+        e_off = pg.query_expect_error(sql, setup_sql=JIT_OFF_SETUP)
+        e_on = pg.query_expect_error(sql, setup_sql=JIT_ON_SETUP)
+        assert expected in e_off.lower(), f"[{name}] jit=off err: {e_off!r}"
+        assert expected in e_on.lower(), f"[{name}] warpjit err: {e_on!r}"
+
+    return len(queries) + len(err_cases)
 
 
 def main():
@@ -645,7 +707,8 @@ def main():
         err_passed = run_error_parity_tests(pg)
         extra_passed = run_parallel_explain_and_stress_tests(pg)
         num_passed = run_short_numeric_parity_tests(pg)
-        total = passed + err_passed + extra_passed + num_passed
+        v06_passed = run_v0_6_uuid_date_abs_parity_tests(pg)
+        total = passed + err_passed + extra_passed + num_passed + v06_passed
 
         log_txt = pg.read_log()
         assert "TRAP:" not in log_txt and "segmentation fault" not in log_txt.lower(), (
@@ -655,7 +718,8 @@ def main():
         print(
             f"PASS: {total}/{total} warpjit parity tests passed "
             f"({passed} expression/deform/agg/join + {err_passed} error/overflow/PG_TRY + "
-            f"{extra_passed} parallel/EXPLAIN/100q-stress + {num_passed} short-NUMERIC)"
+            f"{extra_passed} parallel/EXPLAIN/100q-stress + {num_passed} short-NUMERIC + "
+            f"{v06_passed} v0.6 UUID/DATE/TS/ABS)"
         )
 
 

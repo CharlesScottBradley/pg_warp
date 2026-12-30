@@ -179,7 +179,7 @@ ifeq ($(UNAME_S),Darwin)
 else
   DIST_OS_ARCH := linux-$(shell uname -m)
 endif
-DIST_VERSION ?= v0.5.0
+DIST_VERSION ?= v0.6.0
 DIST_DIR     ?= dist
 DIST_NAME    := pg_warp-$(DIST_VERSION)-pg$(PG_MAJOR)-$(DIST_OS_ARCH)
 
@@ -223,7 +223,8 @@ test: all
 	python3 tests/test_incremental_sync.py
 	python3 tests/test_deparse_coverage.py
 	python3 tests/test_v0_4_htap_partition_cancel.py
-	@if [ -f tests/test_v0_5_redteam_hardening.py ]; then python3 tests/test_v0_5_redteam_hardening.py; fi
+	python3 tests/test_v0_5_redteam_hardening.py
+	python3 tests/test_v0_6_features.py
 
 info:
 	@echo "PG_CONFIG     = $(PG_CONFIG)"

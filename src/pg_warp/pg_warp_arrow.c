@@ -20,6 +20,7 @@
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/tupconvert.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/pg_type_d.h"
 #include "miscadmin.h"
 #include "utils/array.h"
@@ -30,6 +31,7 @@
 #include "utils/numeric.h"
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
+#include "utils/uuid.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -480,6 +482,7 @@ typedef enum ColKind
     CK_TIMESTAMP,
     CK_TIMESTAMPTZ,
     CK_DECIMAL128,
+    CK_UUID,
     CK_LIST_F32,
     CK_LIST_F64
 } ColKind;
@@ -578,7 +581,19 @@ col_builder_init(ColBuilder *c, Form_pg_attribute att, int64_t est_rows)
             if (!bv_init(&c->data, est * sizeof(int64_t)))
                 goto fail;
             break;
+        case UUIDOID:
+            if (pg_warp_warpdb_abi_version() >= 2u)
+            {
+                c->kind = CK_UUID;
+                if (!bv_init(&c->data, est * 16U))
+                    goto fail;
+                break;
+            }
+            /* Older libwarpdb v2.1.x fallback: serialize UUID as UTF-8 text */
+            /* FALLTHROUGH */
         case NUMERICOID:
+            if (att->atttypid == UUIDOID)
+                goto default_utf8;
             if (att->atttypmod >= (int32) VARHDRSZ)
             {
                 int32 tm = att->atttypmod - VARHDRSZ;
@@ -621,6 +636,7 @@ col_builder_init(ColBuilder *c, Form_pg_attribute att, int64_t est_rows)
             break;
         }
         default:
+        default_utf8:
         {
             int64_t z = 0;
             size_t  str_est = est * 16U;
@@ -778,6 +794,17 @@ col_builder_append(ColBuilder *c, int64_t row_idx, Datum val, bool isnull)
             }
             memcpy(c->data.data + c->data.len, &v, sizeof(__int128));
             c->data.len += sizeof(__int128);
+            return true;
+        }
+        case CK_UUID:
+        {
+            if (!bv_ensure_extra(&c->data, 16U))
+                return false;
+            if (!isnull)
+                memcpy(c->data.data + c->data.len, DatumGetUUIDP(val)->data, 16U);
+            else
+                memset(c->data.data + c->data.len, 0, 16U);
+            c->data.len += 16U;
             return true;
         }
         case CK_UTF8:
@@ -970,6 +997,7 @@ col_builder_finalize(
         case CK_TIMESTAMP:   strcpy(fmt_buf, "tsu:"); break;
         case CK_TIMESTAMPTZ: strcpy(fmt_buf, "tsu:UTC"); break;
         case CK_DECIMAL128:  snprintf(fmt_buf, sizeof(fmt_buf), "d:%d,%d", c->dec_prec, c->dec_scale); break;
+        case CK_UUID:        strcpy(fmt_buf, "w:16"); break;
         case CK_LIST_F32:
         case CK_LIST_F64:    strcpy(fmt_buf, "+l"); break;
     }
@@ -1733,6 +1761,341 @@ pg_warp_arrow_scan_relation(
         rel, GetActiveSnapshot(), out_schema, out_array, out_rows, NULL, err_buf, err_sz);
 }
 
+/* Build a zero-extraction 1-column int32 Arrow table of length n_rows (for COUNT(*) over hybrid tables) */
+static bool
+build_count_only_arrow_batch(
+    int64               n_rows,
+    struct ArrowSchema *out_schema,
+    struct ArrowArray  *out_array,
+    int64              *out_rows,
+    char               *err_buf,
+    size_t              err_sz)
+{
+    memset(out_schema, 0, sizeof(*out_schema));
+    memset(out_array, 0, sizeof(*out_array));
+
+    OwnedSchemaPriv    *rsp = (OwnedSchemaPriv *) calloc(1, sizeof(OwnedSchemaPriv));
+    OwnedArrayPriv     *rap = (OwnedArrayPriv *) calloc(1, sizeof(OwnedArrayPriv));
+    struct ArrowSchema *cs = (struct ArrowSchema *) calloc(1, sizeof(struct ArrowSchema));
+    struct ArrowArray  *ca = (struct ArrowArray *) calloc(1, sizeof(struct ArrowArray));
+    OwnedSchemaPriv    *csp = (OwnedSchemaPriv *) calloc(1, sizeof(OwnedSchemaPriv));
+    OwnedArrayPriv     *cap = (OwnedArrayPriv *) calloc(1, sizeof(OwnedArrayPriv));
+    size_t              dbytes = (n_rows > 0) ? ((size_t) n_rows * sizeof(int32_t)) : sizeof(int32_t);
+    void               *dat = calloc(1, dbytes);
+
+    if (!rsp || !rap || !cs || !ca || !csp || !cap || !dat)
+    {
+        free(rsp); free(rap); free(cs); free(ca); free(csp); free(cap); free(dat);
+        if (err_buf && err_sz > 0)
+            snprintf(err_buf, err_sz, "out of memory building count-only Arrow batch");
+        return false;
+    }
+
+    rsp->format = strdup("+s");
+    rsp->name = strdup("");
+    rsp->children = (struct ArrowSchema **) calloc(1, sizeof(struct ArrowSchema *));
+    rap->buffers = (const void **) calloc(1, sizeof(void *));
+    rap->children = (struct ArrowArray **) calloc(1, sizeof(struct ArrowArray *));
+    csp->format = strdup("i");
+    csp->name = strdup("_warp_row");
+    cap->buffers = (const void **) calloc(2, sizeof(void *));
+    cap->owned_bufs = (void **) calloc(2, sizeof(void *));
+
+    if (!rsp->format || !rsp->name || !rsp->children || !rap->buffers || !rap->children ||
+        !csp->format || !csp->name || !cap->buffers || !cap->owned_bufs)
+    {
+        free(rsp->format); free(rsp->name); free(rsp->children); free(rsp);
+        free(rap->buffers); free(rap->children); free(rap);
+        free(csp->format); free(csp->name); free(csp);
+        free(cap->buffers); free(cap->owned_bufs); free(cap);
+        free(cs); free(ca); free(dat);
+        if (err_buf && err_sz > 0)
+            snprintf(err_buf, err_sz, "out of memory finalizing count-only Arrow batch");
+        return false;
+    }
+
+    cap->n_buffers = 2;
+    cap->buffers[0] = NULL;
+    cap->buffers[1] = dat;
+    cap->owned_bufs[0] = NULL;
+    cap->owned_bufs[1] = dat;
+    cap->n_owned_bufs = 2;
+
+    cs->format = csp->format;
+    cs->name = csp->name;
+    cs->flags = 0;
+    cs->release = release_owned_schema;
+    cs->private_data = csp;
+
+    ca->length = n_rows;
+    ca->null_count = 0;
+    ca->offset = 0;
+    ca->n_buffers = 2;
+    ca->buffers = cap->buffers;
+    ca->release = release_owned_array;
+    ca->private_data = cap;
+
+    rsp->n_children = 1;
+    rsp->children[0] = cs;
+    rap->n_buffers = 1;
+    rap->buffers[0] = NULL;
+    rap->n_children = 1;
+    rap->children[0] = ca;
+
+    out_schema->format = rsp->format;
+    out_schema->name = rsp->name;
+    out_schema->flags = 0;
+    out_schema->n_children = 1;
+    out_schema->children = rsp->children;
+    out_schema->release = release_owned_schema;
+    out_schema->private_data = rsp;
+
+    out_array->length = n_rows;
+    out_array->null_count = 0;
+    out_array->offset = 0;
+    out_array->n_buffers = 1;
+    out_array->buffers = rap->buffers;
+    out_array->n_children = 1;
+    out_array->children = rap->children;
+    out_array->release = release_owned_array;
+    out_array->private_data = rap;
+
+    if (out_rows)
+        *out_rows = n_rows;
+    return true;
+}
+
+static bool
+scan_one_projected_leaf(
+    Relation                 leaf_rel,
+    TupleDesc                parent_desc,
+    TupleTableSlot          *parent_slot,
+    Snapshot                 use_snap,
+    PgWarpArrowBatchBuilder *b,
+    int                      max_attnum,
+    int64                    max_rows,
+    int64                   *rows_seen,
+    bool                    *exceeded_limit,
+    char                    *err_buf,
+    size_t                   err_sz)
+{
+    TupleDesc       leaf_desc = RelationGetDescr(leaf_rel);
+    AttrMap        *attmap = (parent_desc != leaf_desc)
+                                 ? build_attrmap_by_name_if_req(leaf_desc, parent_desc, false)
+                                 : NULL;
+    TupleTableSlot *leaf_slot = table_slot_create(leaf_rel, NULL);
+    TableScanDesc   scan = table_beginscan(leaf_rel, use_snap, 0, NULL);
+    volatile bool   ok = true;
+
+    PG_TRY();
+    {
+        while (table_scan_getnextslot(scan, ForwardScanDirection, leaf_slot))
+        {
+            CHECK_FOR_INTERRUPTS();
+            if (*rows_seen >= max_rows)
+            {
+                if (exceeded_limit)
+                    *exceeded_limit = true;
+                ok = false;
+                break;
+            }
+            if (b != NULL)
+            {
+                bool row_ok;
+                if (attmap)
+                {
+                    ExecClearTuple(parent_slot);
+                    execute_attr_map_slot(attmap, leaf_slot, parent_slot);
+                    slot_getsomeattrs(parent_slot, max_attnum);
+                    row_ok = pg_warp_arrow_batch_append_values(
+                        b, parent_slot->tts_values, parent_slot->tts_isnull);
+                }
+                else
+                {
+                    slot_getsomeattrs(leaf_slot, max_attnum);
+                    row_ok = pg_warp_arrow_batch_append_values(
+                        b, leaf_slot->tts_values, leaf_slot->tts_isnull);
+                }
+                if (!row_ok)
+                {
+                    if (err_buf && err_sz > 0)
+                        snprintf(err_buf, err_sz, "out of memory appending projected Arrow row");
+                    ok = false;
+                    break;
+                }
+            }
+            (*rows_seen)++;
+        }
+    }
+    PG_FINALLY();
+    {
+        table_endscan(scan);
+        ExecDropSingleTupleTableSlot(leaf_slot);
+        if (attmap)
+            free_attrmap(attmap);
+    }
+    PG_END_TRY();
+
+    return ok;
+}
+
+bool
+pg_warp_arrow_scan_projected_snapshot(
+    Oid                 relid,
+    const int          *attnums_1based,
+    int                 n_attnums,
+    Snapshot            snap,
+    int64               max_rows,
+    struct ArrowSchema *out_schema,
+    struct ArrowArray  *out_array,
+    int64              *out_rows,
+    bool               *out_exceeded_limit,
+    char               *err_buf,
+    size_t              err_sz)
+{
+    if (out_exceeded_limit)
+        *out_exceeded_limit = false;
+    if (out_rows)
+        *out_rows = 0;
+
+    if (max_rows <= 0)
+    {
+        if (out_exceeded_limit)
+            *out_exceeded_limit = true;
+        return false;
+    }
+
+    Relation          rel = table_open(relid, AccessShareLock);
+    TupleDesc         tupdesc = RelationGetDescr(rel);
+    volatile Snapshot use_snap = snap ? snap : GetActiveSnapshot();
+    char              rk = rel->rd_rel->relkind;
+    volatile bool     ok = true;
+    int64             rows_seen = 0;
+
+    int  *att_indices = NULL;
+    int   max_attnum = 0;
+    if (n_attnums > 0 && attnums_1based != NULL)
+    {
+        att_indices = (int *) palloc((size_t) n_attnums * sizeof(int));
+        for (int k = 0; k < n_attnums; k++)
+        {
+            int a1 = attnums_1based[k];
+            if (a1 <= 0 || a1 > tupdesc->natts)
+            {
+                pfree(att_indices);
+                table_close(rel, NoLock);
+                if (err_buf && err_sz > 0)
+                    snprintf(err_buf, err_sz, "invalid projected attnum %d", a1);
+                return false;
+            }
+            att_indices[k] = a1 - 1;
+            if (a1 > max_attnum)
+                max_attnum = a1;
+        }
+    }
+
+    int64 est_rows = 256;
+    if (rel->rd_rel && rel->rd_rel->reltuples > 0.0f)
+    {
+        double rt = (double) rel->rd_rel->reltuples * 1.05;
+        if (rt > (double) max_rows)
+            rt = (double) max_rows;
+        if (rt > 256.0)
+            est_rows = (int64) rt;
+    }
+
+    PgWarpArrowBatchBuilder *b = NULL;
+    TupleTableSlot          *parent_slot = NULL;
+    if (n_attnums > 0)
+    {
+        b = pg_warp_arrow_batch_create(tupdesc, att_indices, n_attnums, NULL, est_rows, err_buf, err_sz);
+        if (!b)
+        {
+            if (att_indices)
+                pfree(att_indices);
+            table_close(rel, NoLock);
+            return false;
+        }
+        if (rk == RELKIND_PARTITIONED_TABLE)
+            parent_slot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsVirtual);
+    }
+
+    PG_TRY();
+    {
+        if (rk == RELKIND_PARTITIONED_TABLE)
+        {
+            List     *children = find_all_inheritors(relid, AccessShareLock, NULL);
+            ListCell *lc;
+            foreach(lc, children)
+            {
+                Oid cid = lfirst_oid(lc);
+                if (cid == relid)
+                    continue;
+                Relation lr = table_open(cid, AccessShareLock);
+                char     lrk = lr->rd_rel->relkind;
+                if (lrk == RELKIND_FOREIGN_TABLE)
+                {
+                    table_close(lr, NoLock);
+                    ok = false;
+                    if (err_buf && err_sz > 0)
+                        snprintf(err_buf, err_sz, "foreign table partition unsupported in hybrid scan");
+                    break;
+                }
+                if (lrk == RELKIND_RELATION)
+                {
+                    bool leaf_ok = scan_one_projected_leaf(
+                        lr, tupdesc, parent_slot, use_snap, b, max_attnum, max_rows,
+                        &rows_seen, out_exceeded_limit, err_buf, err_sz);
+                    table_close(lr, NoLock);
+                    if (!leaf_ok)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                else
+                {
+                    table_close(lr, NoLock);
+                }
+            }
+            list_free(children);
+        }
+        else if (rk == RELKIND_RELATION || rk == RELKIND_MATVIEW)
+        {
+            ok = scan_one_projected_leaf(
+                rel, tupdesc, NULL, use_snap, b, max_attnum, max_rows,
+                &rows_seen, out_exceeded_limit, err_buf, err_sz);
+        }
+        else
+        {
+            ok = false;
+            if (err_buf && err_sz > 0)
+                snprintf(err_buf, err_sz, "unsupported relation kind for projected Arrow scan");
+        }
+
+        if (ok)
+        {
+            if (b != NULL)
+                ok = pg_warp_arrow_batch_finalize(b, out_schema, out_array, out_rows);
+            else
+                ok = build_count_only_arrow_batch(rows_seen, out_schema, out_array, out_rows, err_buf, err_sz);
+        }
+    }
+    PG_FINALLY();
+    {
+        if (parent_slot)
+            ExecDropSingleTupleTableSlot(parent_slot);
+        if (b)
+            pg_warp_arrow_batch_destroy(b);
+        if (att_indices)
+            pfree(att_indices);
+        table_close(rel, NoLock);
+    }
+    PG_END_TRY();
+
+    return ok;
+}
+
 /* -------------------------------------------------------------------------
  * Arrow -> PostgreSQL TupleTableSlot conversion
  * ------------------------------------------------------------------------- */
@@ -2036,6 +2399,12 @@ arrow_cell_to_pg_datum(
         int32_t d = ((const int32_t *) ca->buffers[1])[pos];
         return DateADTGetDatum((DateADT) (d - PG_WARP_EPOCH_DAYS_OFFSET));
     }
+    if (target_typid == UUIDOID && strcmp(fmt, "w:16") == 0 && ca->n_buffers >= 2 && ca->buffers[1])
+    {
+        pg_uuid_t *u = (pg_uuid_t *) palloc(sizeof(pg_uuid_t));
+        memcpy(u->data, (const uint8_t *) ca->buffers[1] + (size_t) pos * 16U, 16U);
+        return UUIDPGetDatum(u);
+    }
     if ((target_typid == TIMESTAMPOID || target_typid == TIMESTAMPTZOID) &&
         strncmp(fmt, "tsu:", 4) == 0 && ca->n_buffers >= 2 && ca->buffers[1])
     {
@@ -2170,7 +2539,16 @@ arrow_cell_to_pg_datum(
     const char *sptr = NULL;
     size_t      slen = 0;
 
-    if (arrow_extract_string(cs, ca, idx, &sptr, &slen))
+    if (strcmp(fmt, "w:16") == 0 && ca->n_buffers >= 2 && ca->buffers[1])
+    {
+        const uint8_t *ub = (const uint8_t *) ca->buffers[1] + (size_t) pos * 16U;
+        snprintf(tbuf, sizeof(tbuf),
+                 "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                 ub[0], ub[1], ub[2], ub[3], ub[4], ub[5], ub[6], ub[7],
+                 ub[8], ub[9], ub[10], ub[11], ub[12], ub[13], ub[14], ub[15]);
+        cstr = tbuf;
+    }
+    else if (arrow_extract_string(cs, ca, idx, &sptr, &slen))
     {
         if (slen > (size_t) INT_MAX || (slen > 0 && memchr(sptr, '\0', slen) != NULL))
             ereport(ERROR, (errcode(ERRCODE_CHARACTER_NOT_IN_REPERTOIRE),
@@ -2390,6 +2768,17 @@ append_arrow_cell_json(StringInfo buf, const struct ArrowSchema *cs, const struc
                         : DatumGetCString(DirectFunctionCall1(timestamp_out, TimestampGetDatum((Timestamp) ts)));
         append_json_escaped_len(buf, s, strlen(s));
         pfree(s);
+        return;
+    }
+    if (strcmp(fmt, "w:16") == 0 && ca->n_buffers >= 2 && ca->buffers[1])
+    {
+        const uint8_t *ub = (const uint8_t *) ca->buffers[1] + (size_t) pos * 16U;
+        char           ubuf[40];
+        snprintf(ubuf, sizeof(ubuf),
+                 "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                 ub[0], ub[1], ub[2], ub[3], ub[4], ub[5], ub[6], ub[7],
+                 ub[8], ub[9], ub[10], ub[11], ub[12], ub[13], ub[14], ub[15]);
+        append_json_escaped_len(buf, ubuf, 36);
         return;
     }
     const char *sptr = NULL;

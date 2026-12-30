@@ -43,6 +43,7 @@
 #define PG_WARP_MAX_MIRRORS         1024
 #define PG_WARP_MAX_SYNC_WORKERS    32
 #define PG_WARP_MAX_PART_LEAVES     4096
+#define PG_WARP_MAX_CONCURRENT_SLOTS 256
 
 /* Advisory lock namespaces (always acquired in ascending order: SLOT -> MIRROR) */
 #define PG_WARP_LOCK_SLOT_NS        0x57415250
@@ -77,7 +78,50 @@ extern int    pg_warp_guc_sync_wait_ms;
 extern int    pg_warp_guc_incremental_max_rows;
 extern int    pg_warp_guc_compact_wal_rows;
 
+extern int    pg_warp_guc_hybrid_heap_max_rows;
+extern bool   pg_warp_guc_direct_scan;
+extern int    pg_warp_guc_memory_limit_kb;
+extern char  *pg_warp_guc_temp_dir;
+extern int    pg_warp_guc_max_concurrent_queries;
+extern int    pg_warp_guc_queue_timeout_ms;
+extern bool   pg_warp_guc_log_declines;
+
 extern planner_hook_type pg_warp_prev_planner_hook;
+
+/* -------------------------------------------------------------------------
+ * Structured decline taxonomy & lock-free telemetry snapshot
+ * ------------------------------------------------------------------------- */
+typedef enum PgWarpDeclineReason
+{
+    PG_WARP_DECLINE_NONE = 0,
+    PG_WARP_DECLINE_COST_BELOW_MIN,
+    PG_WARP_DECLINE_NOT_MIRRORED,
+    PG_WARP_DECLINE_MIRROR_STALE,
+    PG_WARP_DECLINE_HYBRID_ROW_LIMIT,
+    PG_WARP_DECLINE_UNSUPPORTED_TYPE,
+    PG_WARP_DECLINE_COLLATION,
+    PG_WARP_DECLINE_NON_ASCII_STRING_FN,
+    PG_WARP_DECLINE_RLS_OR_INHERITS,
+    PG_WARP_DECLINE_UNSUPPORTED_SQL,
+    PG_WARP_DECLINE_CONCURRENCY_LIMIT,
+    PG_WARP_DECLINE_SERIALIZABLE,
+    PG_WARP_DECLINE_RUNTIME_PARAM,
+    PG_WARP_DECLINE_RUNTIME_UNAVAILABLE,
+    PG_WARP_DECLINE_MAX
+} PgWarpDeclineReason;
+
+typedef struct PgWarpStatsSnapshot
+{
+    uint64 queries_accelerated;
+    uint64 queries_fallback_runtime;
+    uint64 queries_declined;
+    uint64 hybrid_heap_scans;
+    int32  active_queries;
+    uint64 total_compile_us;
+    uint64 total_exec_us;
+    uint64 total_spilled_bytes;
+    uint64 declines[PG_WARP_DECLINE_MAX];
+} PgWarpStatsSnapshot;
 
 /* -------------------------------------------------------------------------
  * Scoped internal security-context guard (for catalog triggers/lookups)
@@ -103,14 +147,19 @@ typedef struct WarpdbApi
 {
     void              *dl_handle;
     bool               available;
+    uint32_t           abi_version;
+    uint32_t          (*abi_version_fn)(void);
     warpdb_session_t *(*open_fn)(const char *, const char *, const char *, int32_t, int32_t);
     void              (*close_fn)(warpdb_session_t *);
     int32_t           (*cancel_fn)(warpdb_session_t *);
     int32_t           (*set_udf_policy_fn)(warpdb_session_t *, const char *);
     int32_t           (*set_allow_local_io_fn)(warpdb_session_t *, int32_t);
+    int32_t           (*set_memory_limit_fn)(warpdb_session_t *, uint64_t);
+    int32_t           (*set_temp_dir_fn)(warpdb_session_t *, const char *);
     const char       *(*default_backend_fn)(warpdb_session_t *);
     int32_t           (*register_table_fn)(warpdb_session_t *, const char *, const char *);
     int32_t           (*register_arrow_fn)(warpdb_session_t *, const char *, struct ArrowSchema *, struct ArrowArray *);
+    int32_t           (*unregister_table_fn)(warpdb_session_t *, const char *);
     int32_t           (*register_udf_fn)(warpdb_session_t *, const char *, const char *, const char *, const char *, const char *);
     int32_t           (*register_udaf_fn)(warpdb_session_t *, const char *, const char *, const char *, const char *, const char *);
     warpdb_result_t  *(*execute_fn)(warpdb_session_t *, const char *, const char *);
@@ -164,13 +213,23 @@ typedef struct PgWarpPkInfo
 /* -------------------------------------------------------------------------
  * Deparsed query bundle produced by pg_warp_deparse.c
  * ------------------------------------------------------------------------- */
+typedef struct PgWarpHybridRel
+{
+    Oid        relid;
+    char       table_name[64];
+    Bitmapset *attnums;     /* 1-based PG AttrNumber set of projected columns */
+} PgWarpHybridRel;
+
 typedef struct PgWarpDeparsedQuery
 {
-    char   *sql;
-    char   *mirrors_csv;
-    List   *mirror_oids;    /* List of Oid (mirrored base tables) */
-    List   *dep_rel_oids;   /* List of Oid (mirrors + expanded views for plan invalidation/locks) */
-    int     n_params;
+    char               *sql;
+    char               *mirrors_csv;
+    List               *mirror_oids;    /* List of Oid (mirrored base tables) */
+    List               *dep_rel_oids;   /* List of Oid (mirrors + hybrids + views) */
+    List               *hybrid_rels;    /* List of PgWarpHybridRel* */
+    int                 n_params;
+    PgWarpDeclineReason decline_reason;
+    char                decline_detail[256];
 } PgWarpDeparsedQuery;
 
 /* Opaque reusable PG -> Arrow batch builder */
@@ -209,6 +268,16 @@ void pg_warp_shmem_record_worker_batch(Oid dbid, uint64 rows_applied);
 void pg_warp_shmem_wake_sync_worker(Oid dbid);
 void pg_warp_shmem_broadcast_sync(void);
 bool pg_warp_shmem_wait_for_fresh(Oid dbid, Oid relid, int timeout_ms);
+int  pg_warp_shmem_acquire_query_slot(Oid dbid, int max_concurrent, int timeout_ms);
+void pg_warp_shmem_release_query_slot(int slot_idx);
+void pg_warp_shmem_release_my_query_slot(void);
+const char *pg_warp_decline_reason_name(PgWarpDeclineReason r);
+void pg_warp_record_decline(PgWarpDeclineReason reason, const char *detail);
+void pg_warp_stats_record_accel(uint64 compile_us, uint64 exec_us, uint64 spilled_bytes);
+void pg_warp_stats_record_fallback(void);
+void pg_warp_stats_record_hybrid_scan(void);
+void pg_warp_stats_snapshot(PgWarpStatsSnapshot *out);
+void pg_warp_stats_reset_all(void);
 
 /* pg_warp_zygote.c */
 void pg_warp_register_zygote_worker(void);
@@ -217,6 +286,7 @@ bool pg_warp_zygote_socket_exists(void);
 
 /* pg_warp_catalog.c */
 const WarpdbApi *pg_warp_get_warpdb_api(void);
+uint32_t pg_warp_warpdb_abi_version(void);
 warpdb_session_t *pg_warp_get_session(bool require_available);
 warpdb_result_t *pg_warp_execute_cancellable(warpdb_session_t *sess, const char *sql, const char *opts_json);
 void pg_warp_close_backend_session(void);
@@ -308,6 +378,19 @@ bool pg_warp_arrow_scan_partitioned_snapshot(
     struct ArrowArray  *out_array,
     int64              *out_rows,
     bool               *out_all_ascii,
+    char               *err_buf,
+    size_t              err_sz);
+
+bool pg_warp_arrow_scan_projected_snapshot(
+    Oid                 relid,
+    const int          *attnums_1based,
+    int                 n_attnums,
+    Snapshot            snap,
+    int64               max_rows,
+    struct ArrowSchema *out_schema,
+    struct ArrowArray  *out_array,
+    int64              *out_rows,
+    bool               *out_exceeded_limit,
     char               *err_buf,
     size_t              err_sz);
 

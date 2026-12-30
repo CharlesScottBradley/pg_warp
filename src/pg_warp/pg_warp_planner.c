@@ -37,7 +37,9 @@
 #include "utils/date.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/snapmgr.h"
 #include "utils/timestamp.h"
+#include "utils/uuid.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -51,26 +53,36 @@ typedef struct WarpScanCleanupArg
     WarpDBScanState *ws;
 } WarpScanCleanupArg;
 
+typedef struct WarpHybridPlanEntry
+{
+    Oid   relid;
+    char  table_name[64];
+    int  *attnums;
+    int   n_attnums;
+} WarpHybridPlanEntry;
+
 struct WarpDBScanState
 {
-    CustomScanState     css;           /* MUST be first field */
-    char               *warp_sql;
-    char               *mirrors_csv;
-    List               *mirror_oids;
-    int                 n_params;
+    CustomScanState      css;           /* MUST be first field */
+    char                *warp_sql;
+    char                *mirrors_csv;
+    List                *mirror_oids;
+    WarpHybridPlanEntry *hybrid_entries;
+    int                  n_hybrid;
+    int                  n_params;
 
-    warpdb_result_t    *result;
-    struct ArrowSchema  arrow_schema;
-    struct ArrowArray   arrow_array;
-    int64               cur_row;
-    bool                executed;
-    bool                use_fallback;
-    PlanState          *fallback_ps;
-    WarpScanCleanupArg *cleanup_arg;
+    warpdb_result_t     *result;
+    struct ArrowSchema   arrow_schema;
+    struct ArrowArray    arrow_array;
+    int64                cur_row;
+    bool                 executed;
+    bool                 use_fallback;
+    PlanState           *fallback_ps;
+    WarpScanCleanupArg  *cleanup_arg;
 
-    char                stats_backend[64];
-    double              stats_exec_ms;
-    double              stats_compile_ms;
+    char                 stats_backend[64];
+    double               stats_exec_ms;
+    double               stats_compile_ms;
 };
 
 static const CustomExecMethods warp_exec_methods;
@@ -270,6 +282,17 @@ build_warp_options_json(ParamListInfo pinfo, int n_params, char **out_json)
                                      (long long) ts);
                     break;
                 }
+                case UUIDOID:
+                {
+                    if (pg_warp_warpdb_abi_version() < 2u)
+                        goto fail;
+                    const uint8_t *ub = DatumGetUUIDP(prm->value)->data;
+                    appendStringInfo(&buf,
+                                     "{\"__warp_type__\":\"uuid\",\"v\":\"%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x\"}",
+                                     ub[0], ub[1], ub[2], ub[3], ub[4], ub[5], ub[6], ub[7],
+                                     ub[8], ub[9], ub[10], ub[11], ub[12], ub[13], ub[14], ub[15]);
+                    break;
+                }
                 case TEXTOID:
                 case VARCHAROID:
                 case BPCHAROID:
@@ -364,6 +387,7 @@ warp_activate_fallback(WarpDBScanState *ws)
     }
     ws->use_fallback = true;
     ws->executed = true;
+    pg_warp_stats_record_fallback();
     return true;
 }
 
@@ -380,8 +404,16 @@ warp_execute_now(WarpDBScanState *ws)
     ws->stats_compile_ms = 0.0;
 
     /* Fall back cleanly under SERIALIZABLE (preserves SSI predicate locks) */
-    if (IsolationIsSerializable() || !api || !api->available)
+    if (IsolationIsSerializable())
     {
+        pg_warp_record_decline(PG_WARP_DECLINE_SERIALIZABLE, "SERIALIZABLE isolation");
+        if (warp_activate_fallback(ws))
+            return;
+        ereport(ERROR, (errmsg("pg_warp: SERIALIZABLE fallback unavailable")));
+    }
+    if (!api || !api->available)
+    {
+        pg_warp_record_decline(PG_WARP_DECLINE_RUNTIME_UNAVAILABLE, "libwarpdb unavailable");
         if (warp_activate_fallback(ws))
             return;
         ereport(ERROR, (errmsg("pg_warp: WarpDB runtime unavailable")));
@@ -390,6 +422,7 @@ warp_execute_now(WarpDBScanState *ws)
     warpdb_session_t *sess = pg_warp_get_session(false);
     if (!sess)
     {
+        pg_warp_record_decline(PG_WARP_DECLINE_RUNTIME_UNAVAILABLE, "failed to open session");
         if (warp_activate_fallback(ws))
             return;
         ereport(ERROR, (errmsg("pg_warp: failed to open WarpDB session")));
@@ -404,6 +437,7 @@ warp_execute_now(WarpDBScanState *ws)
         if (!pg_warp_lookup_mirror(relid, &mi) || !mi.is_fresh ||
             !pg_warp_ensure_mirror_registered(sess, &mi))
         {
+            pg_warp_record_decline(PG_WARP_DECLINE_MIRROR_STALE, "mirror changed after plan preparation");
             if (warp_activate_fallback(ws))
                 return;
             ereport(ERROR,
@@ -416,41 +450,152 @@ warp_execute_now(WarpDBScanState *ws)
     char *opts_json = NULL;
     if (!build_warp_options_json(estate->es_param_list_info, ws->n_params, &opts_json))
     {
+        pg_warp_record_decline(PG_WARP_DECLINE_RUNTIME_PARAM, "non-finite or unsupported bind parameter");
         if (warp_activate_fallback(ws))
             return;
         ereport(ERROR, (errmsg("pg_warp: unsupported runtime parameter value")));
     }
 
-    ws->result = pg_warp_execute_cancellable(sess, ws->warp_sql, opts_json);
-    pfree(opts_json);
-
-    if (!ws->result)
+    /* Crash-safe shmem concurrency admission control */
+    int qslot = pg_warp_shmem_acquire_query_slot(
+        MyDatabaseId, pg_warp_guc_max_concurrent_queries, pg_warp_guc_queue_timeout_ms);
+    if (qslot == -1)
     {
-        ereport(ERROR,
-                (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
-                 errmsg("pg_warp: CustomScan WarpDB execution failed: %s",
-                        api->last_error_fn ? api->last_error_fn() : "unknown")));
+        pfree(opts_json);
+        pg_warp_record_decline(PG_WARP_DECLINE_CONCURRENCY_LIMIT,
+                               "max_concurrent_queries reached");
+        if (warp_activate_fallback(ws))
+            return;
+        ereport(ERROR, (errmsg("pg_warp: concurrency limit reached with no fallback")));
     }
 
-    if (api->export_arrow_fn(ws->result, &ws->arrow_schema, &ws->arrow_array) != 0)
+    bool         *registered = NULL;
+    volatile bool need_fallback_cap = false;
+    volatile bool exec_ok = false;
+
+    if (ws->n_hybrid > 0)
+        registered = (bool *) palloc0((size_t) ws->n_hybrid * sizeof(bool));
+
+    PG_TRY();
     {
-        const char *err = api->last_error_fn ? api->last_error_fn() : "Arrow export failed";
-        warp_release_result(ws);
-        ereport(ERROR,
-                (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
-                 errmsg("pg_warp: CustomScan Arrow export failed: %s", err)));
+        /* Stream bounded MVCC snapshots of projected unmirrored hybrid tables */
+        for (int hi = 0; hi < ws->n_hybrid; hi++)
+        {
+            const WarpHybridPlanEntry *he = &ws->hybrid_entries[hi];
+            struct ArrowSchema         hs;
+            struct ArrowArray          ha;
+            int64                      hrows = 0;
+            bool                       exceeded = false;
+            char                       errbuf[256];
+
+            memset(&hs, 0, sizeof(hs));
+            memset(&ha, 0, sizeof(ha));
+            errbuf[0] = '\0';
+
+            if (!api->unregister_table_fn || pg_warp_guc_hybrid_heap_max_rows <= 0)
+            {
+                need_fallback_cap = true;
+                break;
+            }
+
+            bool scanned = pg_warp_arrow_scan_projected_snapshot(
+                he->relid, he->attnums, he->n_attnums,
+                GetActiveSnapshot(), (int64) pg_warp_guc_hybrid_heap_max_rows,
+                &hs, &ha, &hrows, &exceeded, errbuf, sizeof(errbuf));
+            if (!scanned)
+            {
+                pg_warp_arrow_release(&hs, &ha);
+                if (exceeded)
+                {
+                    need_fallback_cap = true;
+                    break;
+                }
+                ereport(ERROR,
+                        (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
+                         errmsg("pg_warp: hybrid heap scan failed: %s",
+                                errbuf[0] ? errbuf : "unknown error")));
+            }
+
+            /* register_arrow_fn takes ownership and releases hs/ha */
+            if (api->register_arrow_fn(sess, he->table_name, &hs, &ha) != 0)
+            {
+                ereport(ERROR,
+                        (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
+                         errmsg("pg_warp: hybrid Arrow registration failed: %s",
+                                api->last_error_fn ? api->last_error_fn() : "unknown")));
+            }
+            registered[hi] = true;
+            pg_warp_stats_record_hybrid_scan();
+        }
+
+        if (!need_fallback_cap)
+        {
+            ws->result = pg_warp_execute_cancellable(sess, ws->warp_sql, opts_json);
+            if (!ws->result)
+            {
+                ereport(ERROR,
+                        (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
+                         errmsg("pg_warp: CustomScan WarpDB execution failed: %s",
+                                api->last_error_fn ? api->last_error_fn() : "unknown")));
+            }
+
+            if (api->export_arrow_fn(ws->result, &ws->arrow_schema, &ws->arrow_array) != 0)
+            {
+                const char *err = api->last_error_fn ? api->last_error_fn() : "Arrow export failed";
+                warp_release_result(ws);
+                ereport(ERROR,
+                        (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
+                         errmsg("pg_warp: CustomScan Arrow export failed: %s", err)));
+            }
+            exec_ok = true;
+        }
+    }
+    PG_FINALLY();
+    {
+        if (registered)
+        {
+            for (int hi = 0; hi < ws->n_hybrid; hi++)
+            {
+                if (registered[hi] && api->unregister_table_fn)
+                    (void) api->unregister_table_fn(sess, ws->hybrid_entries[hi].table_name);
+            }
+            pfree(registered);
+        }
+        pfree(opts_json);
+        if (qslot >= 0)
+            pg_warp_shmem_release_query_slot(qslot);
+    }
+    PG_END_TRY();
+
+    if (need_fallback_cap)
+    {
+        pg_warp_record_decline(PG_WARP_DECLINE_HYBRID_ROW_LIMIT,
+                               "runtime visible rows exceeded pg_warp.hybrid_heap_max_rows");
+        if (warp_activate_fallback(ws))
+            return;
+        ereport(ERROR, (errmsg("pg_warp: hybrid row limit exceeded with no fallback")));
     }
 
-    if (api->stats_json_fn)
+    if (exec_ok)
     {
-        const char *sj = api->stats_json_fn(ws->result);
-        extract_json_str(sj, "backend", ws->stats_backend, sizeof(ws->stats_backend));
-        ws->stats_exec_ms = extract_json_num(sj, "exec_ms");
-        ws->stats_compile_ms = extract_json_num(sj, "compile_ms");
+        uint64 spilled_bytes = 0;
+        if (api->stats_json_fn)
+        {
+            const char *sj = api->stats_json_fn(ws->result);
+            extract_json_str(sj, "backend", ws->stats_backend, sizeof(ws->stats_backend));
+            ws->stats_exec_ms = extract_json_num(sj, "exec_ms");
+            ws->stats_compile_ms = extract_json_num(sj, "compile_ms");
+            double sb = extract_json_num(sj, "spilled_bytes");
+            if (sb > 0.0)
+                spilled_bytes = (uint64) sb;
+        }
+        pg_warp_stats_record_accel(
+            (uint64) (ws->stats_compile_ms > 0.0 ? ws->stats_compile_ms * 1000.0 : 0.0),
+            (uint64) (ws->stats_exec_ms > 0.0 ? ws->stats_exec_ms * 1000.0 : 0.0),
+            spilled_bytes);
+        ws->cur_row = 0;
+        ws->executed = true;
     }
-
-    ws->cur_row = 0;
-    ws->executed = true;
 }
 
 /* -------------------------------------------------------------------------
@@ -475,6 +620,42 @@ warp_begin_custom_scan(CustomScanState *node, EState *estate, int eflags)
     ws->mirrors_csv = pstrdup(strVal(list_nth(cscan->custom_private, 1)));
     ws->mirror_oids = (List *) copyObject(list_nth(cscan->custom_private, 2));
     ws->n_params = intVal(list_nth(cscan->custom_private, 3));
+    ws->hybrid_entries = NULL;
+    ws->n_hybrid = 0;
+    if (list_length(cscan->custom_private) >= 5)
+    {
+        List *hlist = (List *) list_nth(cscan->custom_private, 4);
+        int   nh = list_length(hlist);
+        if (nh > 0)
+        {
+            ws->hybrid_entries = (WarpHybridPlanEntry *) palloc0((size_t) nh * sizeof(WarpHybridPlanEntry));
+            ws->n_hybrid = nh;
+            int       hi = 0;
+            ListCell *hlc;
+            foreach(hlc, hlist)
+            {
+                List *spec = (List *) lfirst(hlc);
+                List *oid_l = (List *) list_nth(spec, 0);
+                char *tname = strVal(list_nth(spec, 1));
+                List *atts = (List *) list_nth(spec, 2);
+
+                ws->hybrid_entries[hi].relid = linitial_oid(oid_l);
+                snprintf(ws->hybrid_entries[hi].table_name,
+                         sizeof(ws->hybrid_entries[hi].table_name), "%s", tname);
+                int na = list_length(atts);
+                if (na > 0)
+                {
+                    ws->hybrid_entries[hi].attnums = (int *) palloc((size_t) na * sizeof(int));
+                    ws->hybrid_entries[hi].n_attnums = na;
+                    int       ai = 0;
+                    ListCell *alc;
+                    foreach(alc, atts)
+                        ws->hybrid_entries[hi].attnums[ai++] = lfirst_int(alc);
+                }
+                hi++;
+            }
+        }
+    }
     ws->result = NULL;
     memset(&ws->arrow_schema, 0, sizeof(ws->arrow_schema));
     memset(&ws->arrow_array, 0, sizeof(ws->arrow_array));
@@ -572,6 +753,8 @@ warp_explain_custom_scan(CustomScanState *node, List *ancestors, ExplainState *e
     (void) ancestors;
 
     ExplainPropertyText("Mirrors", ws->mirrors_csv ? ws->mirrors_csv : "", es);
+    if (ws->n_hybrid > 0)
+        ExplainPropertyInteger("Hybrid Heap Tables", NULL, ws->n_hybrid, es);
     ExplainPropertyText("WarpDB SQL", ws->warp_sql ? ws->warp_sql : "", es);
     if (es->analyze && ws->executed)
     {
@@ -643,6 +826,7 @@ query_references_mirrored_rel(Query *parse, int depth)
         return false;
 
     bool      use_shmem = pg_warp_shmem_available();
+    bool      allow_direct = (pg_warp_guc_direct_scan && pg_warp_guc_hybrid_heap_max_rows > 0);
     ListCell *lc;
 
     foreach(lc, parse->rtable)
@@ -650,6 +834,8 @@ query_references_mirrored_rel(Query *parse, int depth)
         RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
         if (rte->rtekind == RTE_RELATION && OidIsValid(rte->relid))
         {
+            if (allow_direct)
+                return true;
             if (!use_shmem)
                 return true; /* Without shmem, let full lookup decide */
             if (pg_warp_shmem_is_mirrored(MyDatabaseId, rte->relid))
@@ -728,7 +914,13 @@ pg_warp_planner_hook(
 
             if (pg_warp_guc_min_cost > 0.0 &&
                 pg_plan->planTree->total_cost < pg_warp_guc_min_cost)
+            {
+                char cbuf[96];
+                snprintf(cbuf, sizeof(cbuf), "total_cost %.2f < pg_warp.min_cost %.2f",
+                         pg_plan->planTree->total_cost, pg_warp_guc_min_cost);
+                pg_warp_record_decline(PG_WARP_DECLINE_COST_BELOW_MIN, cbuf);
                 return pg_plan;
+            }
 
             /* 2. Certify and deparse pristine Query* AST inside PG_TRY/PG_CATCH so any
              * unexpected deparser error delegates cleanly to pg_plan instead of aborting. */
@@ -744,9 +936,20 @@ pg_warp_planner_hook(
                 MemoryContextSwitchTo(save_cxt);
                 FlushErrorState();
                 deparsed_ok = false;
+                dep.decline_reason = PG_WARP_DECLINE_UNSUPPORTED_SQL;
             }
             PG_END_TRY();
             g_in_planner_hook = false;
+
+            if (!deparsed_ok)
+            {
+                pg_warp_record_decline(
+                    dep.decline_reason != PG_WARP_DECLINE_NONE
+                        ? dep.decline_reason
+                        : PG_WARP_DECLINE_UNSUPPORTED_SQL,
+                    dep.decline_detail);
+                return pg_plan;
+            }
 
             if (deparsed_ok)
             {
@@ -799,11 +1002,28 @@ pg_warp_planner_hook(
                 cscan->custom_scan_tlist = scan_tlist;
                 cscan->custom_relids = NULL;
                 cscan->methods = &warp_scan_methods;
-                cscan->custom_private = list_make4(
+                /* Encode hybrid_rels strictly as copyObject()-safe standard PG Nodes */
+                List *hybrid_specs = NIL;
+                foreach(lc, dep.hybrid_rels)
+                {
+                    PgWarpHybridRel *hr = (PgWarpHybridRel *) lfirst(lc);
+                    List            *att_list = NIL;
+                    int              att = -1;
+                    while ((att = bms_next_member(hr->attnums, att)) >= 0)
+                        att_list = lappend_int(att_list, att);
+                    List *spec = list_make3(
+                        list_make1_oid(hr->relid),
+                        makeString(pstrdup(hr->table_name)),
+                        att_list);
+                    hybrid_specs = lappend(hybrid_specs, spec);
+                }
+
+                cscan->custom_private = list_make5(
                     makeString(pstrdup(dep.sql)),
                     makeString(pstrdup(dep.mirrors_csv)),
                     dep.mirror_oids,
-                    makeInteger(dep.n_params));
+                    makeInteger(dep.n_params),
+                    hybrid_specs);
 
                 /* Wrap pg_plan directly so PG's own rtable, permInfos, subplans,
                  * paramExecTypes, invalItems, and canSetTag stay 100% authentic. */
