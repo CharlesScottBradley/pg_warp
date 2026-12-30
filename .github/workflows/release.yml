@@ -195,7 +195,7 @@ jobs:
           # Scrub env vars so sibling dladdr + system PATH resolution is genuinely tested
           env -u WARPCC_JIT_LIB -u WARPCC_BIN -u WARPDB_LIB_PATH -u WARPCC \
             PG_BIN_DIR="${PG_BIN_DIR}" python3 - <<'PY'
-          import os, shutil, socket, subprocess, tempfile, time
+          import json, os, shutil, socket, subprocess, tempfile, time
           pg_bin = os.environ["PG_BIN_DIR"]
           with tempfile.TemporaryDirectory(prefix="pg_warp_rel_smoke_") as td:
               data = os.path.join(td, "data")
@@ -218,16 +218,19 @@ jobs:
               try:
                   def q(sql):
                       return subprocess.check_output(
-                          [f"{pg_bin}/psql", "-h", sock, "-p", str(port), "-d", "postgres", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-c", sql],
+                          [f"{pg_bin}/psql", "-h", sock, "-p", str(port), "-d", "postgres", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1"],
+                          input=sql + "\n",
                           text=True,
                       ).strip()
                   assert q("SELECT pg_jit_available();") == "t", "warpjit unavailable!"
-                  ea_jit = q("SET jit = on; SET jit_above_cost = 0; EXPLAIN (ANALYZE) SELECT sum(g * 3 + 1) FROM generate_series(1, 50000) g;")
+                  ea_jit = q("SET max_parallel_workers_per_gather = 0; SET jit = on; SET jit_above_cost = 0; EXPLAIN (ANALYZE) SELECT sum(g * 3 + 1) FROM generate_series(1, 50000) g;")
                   assert "Functions:" in ea_jit, f"warpjit did not JIT:\n{ea_jit}"
                   q("CREATE EXTENSION pg_warp;")
-                  st = q("SELECT version, warpjit_available, warpdb_available FROM warp.status();")
+                  st = json.loads(q("SELECT warp.status();"))
                   print("warp.status():", st)
-                  assert st.endswith("|t|t"), f"Expected warpjit+warpdb available, got: {st}"
+                  assert st["version"] == "0.5.0", f"Unexpected version: {st}"
+                  assert st["libwarpdb_available"] is True, f"libwarpdb unavailable: {st}"
+                  assert st["zygote_socket_active"] is True, f"zygote inactive: {st}"
                   q("CREATE TABLE t (id int4 PRIMARY KEY, v int4 NOT NULL); INSERT INTO t SELECT g, g * 2 FROM generate_series(1, 10000) g; ANALYZE t;")
                   q("SELECT * FROM warp.warpdb_sync('t'::regclass);")
                   ea_cs = q("SET pg_warp.accelerate = on; SET pg_warp.min_cost = 0; EXPLAIN (ANALYZE) SELECT count(*), sum(v) FROM t WHERE id > 5000;")
