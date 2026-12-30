@@ -762,7 +762,7 @@ pg_warp_zygote_main(Datum main_arg)
     WarpccJitOpts opts;
     api.opts_init(&opts);
     opts.warpcc_bin = pg_warp_resolve_warpcc_bin(
-        (const void *) (uintptr_t) pg_warp_zygote_main, bin_buf, sizeof(bin_buf));
+        (const void *) (uintptr_t) pg_warp_zygote_main, my_exec_path, bin_buf, sizeof(bin_buf));
     opts.opt_level = 3;
     opts.enable_plugins = 0;
     opts.march_native = 1;

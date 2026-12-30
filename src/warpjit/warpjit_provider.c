@@ -441,7 +441,7 @@ warpjit_get_backend_ctx(int opt_level)
     WarpccJitOpts opts;
     g_api.opts_init(&opts);
     opts.warpcc_bin = pg_warp_resolve_warpcc_bin(
-        (const void *) (uintptr_t) warpjit_get_backend_ctx, bin_buf, sizeof(bin_buf));
+        (const void *) (uintptr_t) warpjit_get_backend_ctx, my_exec_path, bin_buf, sizeof(bin_buf));
     opts.opt_level = norm_opt;
     opts.enable_plugins = 0;
     opts.march_native = 1;

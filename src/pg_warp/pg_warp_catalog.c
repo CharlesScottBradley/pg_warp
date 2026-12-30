@@ -1176,15 +1176,39 @@ pg_warp_get_session(bool require_available)
         return NULL;
     }
 
-    /* If WARPCC_BIN is unset and no watcher thread is active yet, propagate our
-     * sibling-resolved warpcc binary so libwarpdb/libwarpcc find it under --no-symlinks. */
-    if (!g_cancel_thread_started && !getenv("WARPCC_BIN") && !getenv("WARPCC"))
+    /* If WARPCC_BIN / WARPCC_JIT_LIB are unset and no watcher thread is active yet,
+     * propagate our sibling-resolved warpcc binary and libwarpcc library so libwarpdb
+     * uses in-process warpcc-jit out of the box even under --no-symlinks. */
+    if (!g_cancel_thread_started)
     {
-        char        wcc_buf[MAXPGPATH];
-        const char *wcc = pg_warp_resolve_warpcc_bin(
-            (const void *) (uintptr_t) pg_warp_get_session, wcc_buf, sizeof(wcc_buf));
-        if (wcc && wcc[0])
-            (void) setenv("WARPCC_BIN", wcc, 0);
+        if (!getenv("WARPCC_BIN") && !getenv("WARPCC"))
+        {
+            char        wcc_buf[MAXPGPATH];
+            const char *wcc = pg_warp_resolve_warpcc_bin(
+                (const void *) (uintptr_t) pg_warp_get_session, my_exec_path, wcc_buf, sizeof(wcc_buf));
+            if (wcc && wcc[0])
+                (void) setenv("WARPCC_BIN", wcc, 0);
+        }
+        if (getenv("WARPCC_JIT_LIB") == NULL)
+        {
+#ifdef __APPLE__
+            const char *wcc_libname = "libwarpcc.dylib";
+#else
+            const char *wcc_libname = "libwarpcc.so";
+#endif
+            char lib_buf[MAXPGPATH];
+            if (pg_warp_guc_warpcc_lib_path && pg_warp_guc_warpcc_lib_path[0] &&
+                access(pg_warp_guc_warpcc_lib_path, R_OK) == 0)
+            {
+                (void) setenv("WARPCC_JIT_LIB", pg_warp_guc_warpcc_lib_path, 0);
+            }
+            else if (pg_warp_sibling_path((const void *) (uintptr_t) pg_warp_get_session,
+                                          wcc_libname, lib_buf, sizeof(lib_buf)) &&
+                     access(lib_buf, R_OK) == 0)
+            {
+                (void) setenv("WARPCC_JIT_LIB", lib_buf, 0);
+            }
+        }
     }
 
     g_wdb_sess = api->open_fn(db_dir, want_backend, cache_dir, pg_warp_guc_threads, 0);

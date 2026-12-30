@@ -56,8 +56,24 @@ pg_warp_sibling_path(const void *fn_addr, const char *rel_suffix, char *out, siz
     return pg_warp_sibling_path_from(dli.dli_fname, rel_suffix, out, out_sz);
 }
 
+static inline bool
+pg_warp_exec_sibling_path(const char *exec_path, const char *rel_suffix, char *out, size_t out_sz)
+{
+    if (!exec_path || !exec_path[0] || !rel_suffix || !out || out_sz < 16)
+        return false;
+
+    char real_buf[PATH_MAX];
+    if (realpath(exec_path, real_buf) != NULL &&
+        pg_warp_sibling_path_from(real_buf, rel_suffix, out, out_sz) &&
+        access(out, X_OK) == 0)
+        return true;
+
+    return pg_warp_sibling_path_from(exec_path, rel_suffix, out, out_sz) &&
+           access(out, X_OK) == 0;
+}
+
 static inline const char *
-pg_warp_resolve_warpcc_bin(const void *fn_addr, char *buf, size_t buf_sz)
+pg_warp_resolve_warpcc_bin(const void *fn_addr, const char *exec_path, char *buf, size_t buf_sz)
 {
     const char *env = getenv("WARPCC_BIN");
     if (env && env[0] && access(env, X_OK) == 0)
@@ -74,6 +90,12 @@ pg_warp_resolve_warpcc_bin(const void *fn_addr, char *buf, size_t buf_sz)
         return buf;
 
     if (pg_warp_sibling_path(fn_addr, "warpcc", buf, buf_sz) && access(buf, X_OK) == 0)
+        return buf;
+
+    /* PostgreSQL's own server bindir (dirname(my_exec_path)/warpcc): handles
+     * layouts where pkglibdir is separate from bindir (e.g. Homebrew or custom
+     * --libdir installations with --no-symlinks). */
+    if (pg_warp_exec_sibling_path(exec_path, "warpcc", buf, buf_sz))
         return buf;
 
     const char *home = getenv("HOME");
