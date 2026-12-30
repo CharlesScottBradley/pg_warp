@@ -4,8 +4,8 @@ PostgreSQL ships with an LLVM JIT compiler (`llvmjit.so`) that takes 28 to 91 ms
 
 `pg_warp` pairs two independent shared libraries for **PostgreSQL 16, 17, and 18** across **Apple Silicon macOS, ARM64 Linux, and x86_64 Linux**, targeting both expression JIT compilation latency and analytical query throughput with zero patches to PostgreSQL core and zero hard link dependencies:
 
-1. **`warpjit` (`warpjit.dylib` / `warpjit.so`)**: a standalone drop-in PostgreSQL `jit_provider` backed by `libwarpcc` (the W^X in-process C23/C++23 JIT library from `warpcc v0.3.3`, an independent MIT fork of Rysana's FTLC 0.5.6 compiler). It compiles PostgreSQL `ExprState` programs, fixed-offset tuple deformers, short-header `NUMERIC` (`+`, `-`, `*`, comparisons), `UUID`, `DATE`, and `TIMESTAMP`/`TIMESTAMPTZ` fast paths as zero-header C23 in 4.1 to 11.0 ms uncached, reloads from the shared zygote in 0.09 to 0.47 ms, and hits the backend L1 LRU cache in 0.00 ms. It has zero dependency on `libwarpdb`, shared-memory mirror state, or logical decoding.
-2. **`pg_warp` (`pg_warp.dylib` / `pg_warp.so`)**: a PostgreSQL 16/17/18 extension (SQL schema `warp`, since PostgreSQL reserves `pg_` for system catalogs) providing a shared postmaster C23 compiler zygote (`pg_warp_zygote`), incremental columnar mirrors for regular and declarative partitioned tables (`pg_warp_sync` BackgroundWorker + native logical decoding output plugin + zero-config `replica` PK-delta fallback), a bidirectional Apache Arrow C Data Interface bridge into `libwarpdb` (`WarpDB v2.2.2`), hybrid mirrored-plus-unmirrored heap joins, Parquet/Delta/Iceberg table functions and atomic read-only Parquet export, crash-safe shared-memory concurrency admission and memory/spill guardrails, lock-free telemetry and a mirror advisor, superuser-gated C++23 UDF registration, non-signal query cancellation (`statement_timeout` and `pg_cancel_backend()` via `warpdb_cancel()`), and cost-based `CustomScan (WarpDB)` routing (`pg_warp.min_cost = 100.0` default) with semantic deparser certification and silent native fallback.
+1. **`warpjit` (`warpjit.dylib` / `warpjit.so`)**: a standalone drop-in PostgreSQL `jit_provider` backed by `libwarpcc` (the W^X in-process C23/C++23 JIT library from `warpcc v0.3.4`, an independent MIT fork of Rysana's FTLC 0.5.7 compiler). It compiles PostgreSQL `ExprState` programs, 4-way load-grouped `__restrict` fixed-offset tuple deformers, function-entry hoisted tuple slot pointers, short-header `NUMERIC` (`+`, `-`, `*`, comparisons, and `MIN`/`MAX` extrema fast paths), `UUID`, `DATE`, `TIMESTAMP`/`TIMESTAMPTZ` (including inline `MIN`/`MAX` transitions), and `C`/`POSIX` `TEXT` extrema fast paths as zero-header C23 in 3.3 to 7.9 ms uncached, reloads from the shared zygote in 0.07 to 0.62 ms, and hits the backend L1 LRU cache in 0.00 ms. It has zero dependency on `libwarpdb`, shared-memory mirror state, or logical decoding.
+2. **`pg_warp` (`pg_warp.dylib` / `pg_warp.so`)**: a PostgreSQL 16/17/18 extension (SQL schema `warp`, since PostgreSQL reserves `pg_` for system catalogs) providing a shared postmaster C23 compiler zygote (`pg_warp_zygote`), incremental columnar mirrors for regular and declarative partitioned tables (`pg_warp_sync` BackgroundWorker + native logical decoding output plugin + zero-config `replica` PK-delta fallback), a bidirectional Apache Arrow C Data Interface bridge into `libwarpdb` (`WarpDB v2.3.0`), hybrid mirrored-plus-unmirrored heap joins, Parquet/Delta/Iceberg table functions and atomic read-only Parquet export, crash-safe shared-memory concurrency admission and memory/spill guardrails, lock-free telemetry and a mirror advisor, superuser-gated C++23 UDF registration, non-signal query cancellation (`statement_timeout` and `pg_cancel_backend()` via `warpdb_cancel()`), and cost-based `CustomScan (WarpDB)` routing (`pg_warp.min_cost = 100.0` default) with semantic deparser certification and silent native fallback.
 
 ![pg_warp v0.6.0 3-platform benchmark summary](docs/pg_warp_v0_6_benchmarks.png)
 
@@ -45,21 +45,24 @@ Paired with `WarpDB v2.2.0`'s native `.warpdb` v4 `WLD1`/`WLU1` WAL delete/updat
 | Incremental `UPDATE` 100 rows | 3.03 ms (60.0x) / 3.54 ms (55.2x) | 10.60 ms (52.8x) / 11.50 ms (51.6x) | 3.94 ms (147.3x) / 4.38 ms (132.7x) |
 | Incremental `DELETE` 1,000 rows | 4.34 ms (41.9x) / 11.61 ms (16.8x) | 13.79 ms (40.6x) / 18.80 ms (31.5x) | 6.45 ms (90.0x) / 9.82 ms (59.2x) |
 
-### Standalone `warpjit` vs. `llvmjit` and `jit = off` (6-Workload Suite)
+### Standalone `warpjit` vs. `llvmjit` and `jit = off` (v0.7.0 8-Workload Suite)
 
-The 6-query `warpjit` suite measures 4 dense numeric/deform/agg queries plus 2 mixed nullable `TEXT` and short-`NUMERIC` queries across both `forced` JIT (`jit_above_cost = 0`, full LLVM bitcode inlining and optimization) and `stock` PostgreSQL thresholds (`100000 / 500000 / 500000`):
+In `v0.7.0`, `warpjit` adds `__restrict` 4-way load-grouped tuple deforming (emitting paired ARM64 `stp` writes), function-entry tuple-slot pointer hoisting, inlined by-value `DATE`/`TIMESTAMP`/`TIMESTAMPTZ` `MIN`/`MAX` aggregate transitions, and public-ABI pass-by-reference `MIN`/`MAX` fast paths for short-header `NUMERIC` (preserving exact PostgreSQL `dscale` tie-breaking) and `C`/`POSIX` `TEXT`. The benchmark suite expands to 8 workloads (4 dense numeric/deform/agg + 4 mixed nullable `TEXT`, short `NUMERIC`, `DATE`/`TIMESTAMP`, and `C`-collated `TEXT` extrema). Raw locked artifacts live in `results/v0_7_warpjit_{macos,linux_a64}.json` and `results/v0_6_warpjit_linux_x64.json`, with full before/after comparisons in [docs/V0_7_VERDICT.md](docs/V0_7_VERDICT.md).
 
-| Platform & Scale (6-Query Sum, Forced JIT) | `jit = off` | `llvmjit` (total / jit) | `warpjit` nocache (total / jit) | `warpjit` zygote | `warpjit` L1 | Best vs. `llvmjit` |
+In a controlled same-cluster 5M-row A/B comparison on idle ARM64 Linux (`shared_buffers = 2GB`), `v0.7.0` cuts 8-query L1 total execution time by `6.3%` over `v0.6.3` (`3,888.90 -> 3,645.61 ms`), led by `text_c_extrema` (`+15.5%`), `date_ts_agg` (`+13.1%`), `short_numeric_agg` (`+10.3%`), `case_branch_eval` (`+4.3%`), and `wide_deform_agg` (`+3.2%`).
+
+| Platform & Scale (Forced JIT) | `jit = off` | `llvmjit` (total / jit) | `warpjit` nocache (total / jit) | `warpjit` zygote | `warpjit` L1 | Best vs. `llvmjit` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **x86_64 Linux 100k** (PG 18.7, LLVM 19) | 87.70 ms | 379.31 ms (312.1 ms) | 103.26 ms (40.3 ms) | 63.57 ms | 62.93 ms | **6.03x** |
-| **x86_64 Linux 1M** (PG 18.7, LLVM 19) | 883.45 ms | 997.81 ms (321.8 ms) | 684.67 ms (44.4 ms) | 640.65 ms | 640.97 ms | **1.56x** |
-| **x86_64 Linux 5M** (PG 18.7, LLVM 19) | 4,419.05 ms | 3,722.28 ms (329.5 ms) | 3,270.09 ms (46.1 ms) | 3,210.49 ms | 3,213.51 ms | **1.16x** |
-| **ARM64 Linux 100k** (PG 18.7, LLVM 19) | 74.29 ms | 283.32 ms (214.2 ms) | 102.90 ms (37.7 ms) | 64.75 ms | 58.92 ms | **4.81x** |
-| **ARM64 Linux 1M** (PG 18.7, LLVM 19) | 741.48 ms | 897.22 ms (217.0 ms) | 597.62 ms (37.6 ms) | 563.27 ms | 556.81 ms | **1.61x** |
-| **ARM64 Linux 5M** (PG 18.7, LLVM 19) | 3,728.11 ms | 3,635.29 ms (215.5 ms) | 2,856.25 ms (41.9 ms) | 2,814.35 ms | 2,788.10 ms | **1.30x** |
-| **macOS ARM64 5M** (M5 Max, PG 18.6) | 2,271.21 ms | (no Homebrew LLVM) | 1,765.97 ms (27.1 ms) | 1,640.80 ms | 1,639.36 ms | **1.39x vs. off** |
+| **ARM64 Linux 10k** (v0.7.0, 8q, PG 18.7) | 10.84 ms | 273.61 ms (264.3 ms) | 61.87 ms (52.5 ms) | 9.47 ms | 7.48 ms | **36.57x** |
+| **ARM64 Linux 100k** (v0.7.0, 8q, PG 18.7) | 94.96 ms | 355.05 ms (267.1 ms) | 127.81 ms (47.5 ms) | 88.16 ms | 70.41 ms | **5.04x** |
+| **ARM64 Linux 1M** (v0.7.0, 8q, PG 18.7) | 952.80 ms | 1,140.00 ms (271.5 ms) | 756.48 ms (48.1 ms) | 708.73 ms | 705.91 ms | **1.61x** |
+| **ARM64 Linux 5M** (v0.7.0, 8q, PG 18.7) | 4,806.07 ms | 4,654.14 ms (271.2 ms) | 3,632.58 ms (50.3 ms) | 3,579.89 ms | 3,615.50 ms | **1.30x** |
+| **macOS ARM64 5M** (v0.7.0, 8q, M5 Max) | 2,906.50 ms | (no Homebrew LLVM) | 2,125.18 ms (32.5 ms) | 2,096.03 ms | 2,088.18 ms | **1.39x vs. off** |
+| **x86_64 Linux 100k** (v0.6.0, 6q, PG 18.7) | 87.70 ms | 379.31 ms (312.1 ms) | 103.26 ms (40.3 ms) | 63.57 ms | 62.93 ms | **6.03x** |
+| **x86_64 Linux 1M** (v0.6.0, 6q, PG 18.7) | 883.45 ms | 997.81 ms (321.8 ms) | 684.67 ms (44.4 ms) | 640.65 ms | 640.97 ms | **1.56x** |
+| **x86_64 Linux 5M** (v0.6.0, 6q, PG 18.7) | 4,419.05 ms | 3,722.28 ms (329.5 ms) | 3,270.09 ms (46.1 ms) | 3,210.49 ms | 3,213.51 ms | **1.16x** |
 
-Under `stock` PostgreSQL thresholds at 5M rows (`100k <= cost < 500k`), `warpjit` runs `1.32x` faster than `llvmjit` on ARM64 Linux (`3,374.5 ms` vs. `4,455.9 ms`), runs within 2% of unoptimized `llvmjit` on x86_64 (`4,103.3 ms` vs. `4,021.7 ms`), and runs `1.11x` faster than `jit = off` on macOS (`2,053.2 ms` vs. `2,271.2 ms`). Full tables live in [docs/V0_6_VERDICT.md](docs/V0_6_VERDICT.md).
+Under `stock` PostgreSQL thresholds at 5M rows (`100k <= cost < 500k`), `warpjit v0.7.0` finishes the 8-query batch `1.29x` faster than `llvmjit` on ARM64 Linux (`4,387.3 ms` vs. `5,641.5 ms`) and `1.10x` faster than `jit = off` on macOS (`2,646.6 ms` vs. `2,906.5 ms`). Full per-workload tables live in [docs/V0_7_VERDICT.md](docs/V0_7_VERDICT.md) and [docs/V0_6_VERDICT.md](docs/V0_6_VERDICT.md).
 
 ## Architecture
 
@@ -71,7 +74,8 @@ PostgreSQL 16 / 17 / 18 Backend
   +-- jit_provider = 'warpjit' (standalone, zero libwarpdb or shmem dependency)
   |     +-- warpjit_compat.h (centralized PG 16/17/18 opcode & ResourceOwner shim)
   |     +-- structural ExprState -> C23 codegen (state->steps-relative, zero baked pointers)
-  |     +-- slot_compile_deform + short-NUMERIC (+/-/*), UUID, DATE, TIMESTAMP/TIMESTAMPTZ ops
+  |     +-- 4-way load-grouped __restrict deform + hoisted slot pointers
+  |     +-- short-NUMERIC (+/-/*/extrema), UUID, DATE/TIMESTAMP[TZ] aggs, C/POSIX TEXT extrema
   |     +-- backend L1 LRU module cache (W^X MAP_JIT / mmap) with strict ABI version check
   |     +-- optional IPC to pg_warp_zygote ($PGDATA/pg_warp_jit.sock, mode 0600, peer UID check)
   |
@@ -87,18 +91,18 @@ PostgreSQL 16 / 17 / 18 Backend
         +-- pg_warp_deparse.c + pg_warp_planner.c (certified AST deparser, hybrid joins, native fallback)
 ```
 
-### Design Invariants (v0.6.3)
+### Design Invariants (v0.7.0)
 
 - **Hybrid mirrored + projected unmirrored joins with silent native fallback**: analytical queries that join mirrored fact tables with small unmirrored lookup tables (or scan unmirrored tables directly when `pg_warp.direct_scan = on`, excluding system catalogs and internal `warp.*` tables) project only referenced columns under the active MVCC snapshot, register them as transient `__pg_heap_<oid>` tables, and unregister them in `PG_FINALLY`. Unprojected unsupported columns (such as `bytea`) do not block acceleration. If a stale `reltuples` estimate hides a table exceeding `pg_warp.hybrid_heap_max_rows`, or if a scanned row holds an unsupported special value (`DATE`/`TIMESTAMP` infinity, `NUMERIC` `NaN`/`Infinity`, or a multi-dimensional array), execution switches silently to the embedded native PostgreSQL subplan inside `cscan->custom_plans`.
 - **Certified SQL semantics**: the deparser certifies collations (via `pg_database` and `pg_collation` catalogs without ICU header coupling), `PG_CATALOG_NAMESPACE` operators and default B-tree sort operators, `ONLY`/`INHERITS`, `securityQuals`/`checkAsUser` RLS contexts, unpopulated materialized view rejection, global post-deparse pure-ASCII enforcement for byte-indexed string functions and `LIKE '_'`/`ILIKE`, native 16-byte `UUID` (`::text`, joins, unsigned order, `$1` params, PK sync, ABI-tagged `schema_hash`), `JSONB ->>` / chained `-> ... ->>`, exact `SUM(int8)` via `DECIMAL(20, 0)`, conservative `(precision, scale)` bounds analysis for exact half-away-from-zero `ROUND(numeric, n)` and `DECIMAL128` arithmetic, and bounded-constant `DATE +/- int4` / `DATE - DATE` with `IS_VALID_DATE` readback validation. Uncertified constructs fail closed to native PostgreSQL and increment structured counters in `warp.decline_reasons()`.
-- **Resource guardrails, parameterized SPI, and safe cancellation**: superuser-gated `pg_warp.memory_limit` and `pg_warp.temp_dir` (mode `0700` default `_spill`, non-symlink/permission validated) propagate fail-closed to `WarpDB v2.2.3` (`ABI v2`), `pg_warp.max_concurrent_queries` bounds parallel analytical sessions in shared memory with per-PID lazy `before_shmem_exit`/`on_proc_exit` registration, transaction-abort slot cleanup, and dead-PID reaping via `ProcGlobal`, all internal catalog SQL uses `SPI_execute_with_args()`, all scan handles and Arrow buffers are owned by `MemoryContextCallback` on `estate->es_query_cxt`, and a lazily started, signal-masked per-backend watcher polls `QueryCancelPending || ProcDiePending` every 5 ms and invokes `warpdb_cancel()` safely outside signal context.
-- **Lakehouse TVFs and strict path security**: `warp.read_parquet()`, `warp.read_delta()`, `warp.read_iceberg()`, and `warp.export_parquet()` require superuser privileges and `pg_warp.allow_local_io = on`, rejecting `..` traversal, `//`, remote URIs, non-regular targets, symbolic links via `lstat()`, and `$PGDATA` writes via canonical `realpath()` parent checks. `warp.export_parquet()` delegates to `WarpDB v2.2.3`'s read-only `warpdb_export_parquet()` C ABI (single `SELECT`/`WITH` AST plus atomic `O_EXCL | O_NOFOLLOW` sibling temp file and `renameat`).
+- **Resource guardrails, parameterized SPI, and safe cancellation**: superuser-gated `pg_warp.memory_limit` and `pg_warp.temp_dir` (mode `0700` default `_spill`, non-symlink/permission validated) propagate fail-closed to `WarpDB v2.3.0` (`ABI v2`), `pg_warp.max_concurrent_queries` bounds parallel analytical sessions in shared memory with per-PID lazy `before_shmem_exit`/`on_proc_exit` registration, transaction-abort slot cleanup, and dead-PID reaping via `ProcGlobal`, all internal catalog SQL uses `SPI_execute_with_args()`, all scan handles and Arrow buffers are owned by `MemoryContextCallback` on `estate->es_query_cxt`, and a lazily started, signal-masked per-backend watcher polls `QueryCancelPending || ProcDiePending` every 5 ms and invokes `warpdb_cancel()` safely outside signal context.
+- **Lakehouse TVFs and strict path security**: `warp.read_parquet()`, `warp.read_delta()`, `warp.read_iceberg()`, and `warp.export_parquet()` require superuser privileges and `pg_warp.allow_local_io = on`, rejecting `..` traversal, `//`, remote URIs, non-regular targets, symbolic links via `lstat()`, and `$PGDATA` writes via canonical `realpath()` parent checks. `warp.export_parquet()` delegates to `WarpDB v2.3.0`'s read-only `warpdb_export_parquet()` C ABI (single `SELECT`/`WITH` AST plus atomic `O_EXCL | O_NOFOLLOW` sibling temp file and `renameat`).
 
 ## Install and Quickstart
 
 ### Prebuilt Multi-Arch Docker Images (GHCR, PostgreSQL 16, 17, and 18)
 
-Prebuilt native `linux/amd64` and `linux/arm64` images bundle PostgreSQL (`16`, `17`, or `18`), `warpjit`, `pg_warp`, `warpcc v0.3.4` (FTLC `0.5.7` base), and `WarpDB v2.2.3`:
+Prebuilt native `linux/amd64` and `linux/arm64` images bundle PostgreSQL (`16`, `17`, or `18`), `warpjit`, `pg_warp`, `warpcc v0.3.4` (FTLC `0.5.7` base), and `WarpDB v2.3.0`:
 
 ```bash
 # Run the 30-second side-by-side demo (works as root or --user postgres)
@@ -108,7 +112,7 @@ docker run --rm --shm-size=2g ghcr.io/charlesscottbradley/pg_warp:18 pg_warp_dem
 docker run --rm -p 5432:5432 --shm-size=2g -e POSTGRES_PASSWORD=postgres ghcr.io/charlesscottbradley/pg_warp:18
 ```
 
-Tags are published for `16`, `17`, `18`, `v0.6.3-pg16`, `v0.6.3-pg17`, `v0.6.3-pg18`, and `latest` (PG 18).
+Tags are published for `16`, `17`, `18`, `v0.7.0-pg16`, `v0.7.0-pg17`, `v0.7.0-pg18`, and `latest` (PG 18).
 
 ### Prebuilt Release Archives (macOS ARM64, Linux ARM64, Linux x86_64)
 
@@ -116,8 +120,8 @@ Each release publishes self-contained archives for PostgreSQL 16, 17, and 18 bun
 
 ```bash
 # Unpack a release tarball and install (auto-detects pg_config and PG 16/17/18)
-tar -xzf pg_warp-v0.6.3-pg18-linux-x86_64.tar.gz
-cd pg_warp-v0.6.3-pg18-linux-x86_64
+tar -xzf pg_warp-v0.7.0-pg18-linux-x86_64.tar.gz
+cd pg_warp-v0.7.0-pg18-linux-x86_64
 sudo ./install.sh
 
 # Or install only the standalone warpjit JIT provider (no libwarpdb or SQL extension)
@@ -145,8 +149,8 @@ docker run --rm --shm-size=2g pg_warp:18 pg_warp_demo
 
 Prerequisites:
 - PostgreSQL 16, 17, or 18 with server development headers (`pg_config` in `PATH` or passed via `PG_CONFIG=...`)
-- `warpcc v0.3.3` (`libwarpcc.dylib` / `libwarpcc.so` + `warpcc` binary, searched via `WARPCC_JIT_LIB`, sibling `pkglibdir`, `~/.ftlc/lib/`, and system library paths)
-- Optional for Stage 2 analytics (`pg_warp`): `WarpDB v2.2.2` (`libwarpdb.dylib` / `libwarpdb.so`, searched via `WARPDB_LIB_PATH`, `pg_warp.warpdb_lib_path`, sibling `pkglibdir`, `~/.ftlc/lib/`, or system library paths)
+- `warpcc v0.3.4` (`libwarpcc.dylib` / `libwarpcc.so` + `warpcc` binary, searched via `WARPCC_JIT_LIB`, sibling `pkglibdir`, `~/.ftlc/lib/`, and system library paths)
+- Optional for Stage 2 analytics (`pg_warp`): `WarpDB v2.3.0` (`libwarpdb.dylib` / `libwarpdb.so`, searched via `WARPDB_LIB_PATH`, `pg_warp.warpdb_lib_path`, sibling `pkglibdir`, `~/.ftlc/lib/`, or system library paths)
 
 ```bash
 make all
@@ -241,7 +245,7 @@ SELECT count(*) FROM warp.read_parquet('/var/lib/postgresql/orders.parquet') AS 
 
 ## Running Tests and Benchmarks
 
-All 8 test suites run against isolated ephemeral `initdb` clusters and execute in GitHub Actions CI across 8 jobs (`linux-x86_64` PG 16/17/18 + `linux-x86_64-pg18-asan-ubsan`, `linux-arm64` PG 16/17/18, and `macos-arm64` PG 18):
+All 9 test suites run against isolated ephemeral `initdb` clusters and execute in GitHub Actions CI across 8 jobs (`linux-x86_64` PG 16/17/18 + `linux-x86_64-pg18-asan-ubsan`, `linux-arm64` PG 16/17/18, and `macos-arm64` PG 18):
 
 ```bash
 python3 tests/test_warpjit_correctness.py
@@ -252,10 +256,11 @@ python3 tests/test_v0_4_htap_partition_cancel.py
 python3 tests/test_v0_5_redteam_hardening.py
 python3 tests/test_v0_6_features.py
 python3 tests/test_v0_6_1_redteam.py
+python3 tests/test_v0_7_perf_tracks.py
 ```
 
 ## Credits and License
 
 - `pg_warp` is source-available under the **MIT + NO CLAUDE License (`MITNC-1.0`)**, SPDX `LicenseRef-MITNC-1.0`, Copyright (c) 2026 Charles Scott Bradley. See [LICENSE](LICENSE). `MITNC-1.0` is a source-available license, not an OSI-approved open-source license.
-- Vendored `include/warpcc_jit.h` retains its upstream **MIT License** header from `warpcc` (`v0.3.3`), an independent MIT fork of Rysana's **FTLC** (`0.5.6`) C/C++ compiler.
-- Analytical execution delegates dynamically to **WarpDB** (`libwarpdb` v2.2.2) via its C ABI (`include/warpdb_c.h`).
+- Vendored `include/warpcc_jit.h` retains its upstream **MIT License** header from `warpcc` (`v0.3.4`), an independent MIT fork of Rysana's **FTLC** (`0.5.7`) C/C++ compiler.
+- Analytical execution delegates dynamically to **WarpDB** (`libwarpdb` v2.3.0) via its C ABI (`include/warpdb_c.h`).

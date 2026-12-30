@@ -21,6 +21,7 @@ typedef struct WarpJitStepPlan
     ExprEvalOp opcode;
     bool       inlined_func;
     bool       inlined_agg;
+    bool       inlined_byref_extrema;
     bool       is_jump_target;
     /* If >= 0, this step writes directly into local register rv_<i>/rn_<i>
      * consumed exclusively by consumer_step's inlined argument consumer_arg */
@@ -29,6 +30,14 @@ typedef struct WarpJitStepPlan
     /* For inlined func steps: if >= 0, arg k comes from local register of producer step */
     int        arg_producer[2];
 } WarpJitStepPlan;
+
+typedef struct WarpJitSlotUse
+{
+    bool scan;
+    bool inner;
+    bool outer;
+    bool result;
+} WarpJitSlotUse;
 
 static bool
 warpjit_opcode_supported(ExprEvalOp opcode)
@@ -358,6 +367,7 @@ warpjit_build_plan(ExprState *state, int jit_flags, WarpJitStepPlan *plans)
         plans[i].opcode = code;
         plans[i].inlined_func = false;
         plans[i].inlined_agg = false;
+        plans[i].inlined_byref_extrema = false;
         plans[i].is_jump_target = false;
         plans[i].promoted_to_step = -1;
         plans[i].promoted_to_arg = -1;
@@ -386,6 +396,18 @@ warpjit_build_plan(ExprState *state, int jit_flags, WarpJitStepPlan *plans)
                                                 is_strict, is_non_strict))
             {
                 plans[i].inlined_agg = true;
+            }
+        }
+        else if (allow_inline &&
+                 (code == EEOP_AGG_PLAIN_TRANS_INIT_STRICT_BYREF ||
+                  code == EEOP_AGG_PLAIN_TRANS_STRICT_BYREF) &&
+                 op->d.agg_trans.pertrans != NULL &&
+                 op->d.agg_trans.pertrans->transfn_fcinfo != NULL)
+        {
+            Oid coll = op->d.agg_trans.pertrans->transfn_fcinfo->fncollation;
+            if (warpjit_op_can_inline_byref_extrema(op->d.agg_trans.pertrans->transfn_oid, coll))
+            {
+                plans[i].inlined_byref_extrema = true;
             }
         }
     }
@@ -553,7 +575,8 @@ warpjit_hash_plan(ExprState *state, int jit_flags, const WarpJitStepPlan *plans,
         warpjit_key_mix32(key, (uint32_t) pl->opcode);
         warpjit_key_mix32(key, (uint32_t) ((pl->inlined_func ? 1U : 0U) |
                                            (pl->inlined_agg ? 2U : 0U) |
-                                           (pl->is_jump_target ? 4U : 0U)));
+                                           (pl->is_jump_target ? 4U : 0U) |
+                                           (pl->inlined_byref_extrema ? 8U : 0U)));
         warpjit_key_mix32(key, (uint32_t) (pl->promoted_to_step + 1));
         warpjit_key_mix32(key, (uint32_t) (pl->arg_producer[0] + 1));
         warpjit_key_mix32(key, (uint32_t) (pl->arg_producer[1] + 1));
@@ -689,7 +712,7 @@ warpjit_hash_plan(ExprState *state, int jit_flags, const WarpJitStepPlan *plans,
                 warpjit_key_mix32(key, (uint32_t) op->d.agg_trans.setno);
                 warpjit_key_mix32(key, (uint32_t) op->d.agg_trans.transno);
                 warpjit_key_mix32(key, (uint32_t) op->d.agg_trans.setoff);
-                if (pl->inlined_agg && op->d.agg_trans.pertrans)
+                if ((pl->inlined_agg || pl->inlined_byref_extrema) && op->d.agg_trans.pertrans)
                     warpjit_key_mix32(key, (uint32_t) op->d.agg_trans.pertrans->transfn_oid);
                 break;
 
@@ -793,6 +816,119 @@ slot_macro_for_var(ExprEvalOp op)
     }
 }
 
+static WarpJitSlotUse
+warpjit_collect_slot_use(const WarpJitStepPlan *plans, int n)
+{
+    WarpJitSlotUse su = {false, false, false, false};
+
+    for (int i = 0; i < n; i++)
+    {
+        switch (plans[i].opcode)
+        {
+            case EEOP_SCAN_FETCHSOME:
+            case EEOP_SCAN_VAR:
+            case EEOP_SCAN_SYSVAR:
+                su.scan = true;
+                break;
+            case EEOP_INNER_FETCHSOME:
+            case EEOP_INNER_VAR:
+            case EEOP_INNER_SYSVAR:
+                su.inner = true;
+                break;
+            case EEOP_OUTER_FETCHSOME:
+            case EEOP_OUTER_VAR:
+            case EEOP_OUTER_SYSVAR:
+                su.outer = true;
+                break;
+            case EEOP_ASSIGN_SCAN_VAR:
+                su.scan = true;
+                su.result = true;
+                break;
+            case EEOP_ASSIGN_INNER_VAR:
+                su.inner = true;
+                su.result = true;
+                break;
+            case EEOP_ASSIGN_OUTER_VAR:
+                su.outer = true;
+                su.result = true;
+                break;
+#if WARPJIT_HAS_OLD_NEW_SLOTS
+            case EEOP_ASSIGN_OLD_VAR:
+            case EEOP_ASSIGN_NEW_VAR:
+#endif
+            case EEOP_ASSIGN_TMP:
+            case EEOP_ASSIGN_TMP_MAKE_RO:
+                su.result = true;
+                break;
+            default:
+                break;
+        }
+    }
+    return su;
+}
+
+static void
+emit_hoist_slots(WarpJitBuf *b, const WarpJitSlotUse *su, bool is_decl)
+{
+    const char *t_u8p = is_decl ? "u8* " : "";
+    const char *t_dp  = is_decl ? "Datum* " : "";
+
+    /* No __restrict between slot arrays: resultslot and scantuple may alias in custom plans. */
+    if (su->scan)
+    {
+        warpjit_buf_printf(b,
+            "  %ssl_scan = RD(u8*, ec, OFF_EC_SCAN);\n"
+            "  %ssv_scan = sl_scan ? RD(Datum*, sl_scan, OFF_TTS_VALUES) : (Datum*)0;\n"
+            "  %ssn_scan = sl_scan ? RD(u8*, sl_scan, OFF_TTS_ISNULL) : (u8*)0;\n",
+            t_u8p, t_dp, t_u8p);
+    }
+    if (su->inner)
+    {
+        warpjit_buf_printf(b,
+            "  %ssl_inner = RD(u8*, ec, OFF_EC_INNER);\n"
+            "  %ssv_inner = sl_inner ? RD(Datum*, sl_inner, OFF_TTS_VALUES) : (Datum*)0;\n"
+            "  %ssn_inner = sl_inner ? RD(u8*, sl_inner, OFF_TTS_ISNULL) : (u8*)0;\n",
+            t_u8p, t_dp, t_u8p);
+    }
+    if (su->outer)
+    {
+        warpjit_buf_printf(b,
+            "  %ssl_outer = RD(u8*, ec, OFF_EC_OUTER);\n"
+            "  %ssv_outer = sl_outer ? RD(Datum*, sl_outer, OFF_TTS_VALUES) : (Datum*)0;\n"
+            "  %ssn_outer = sl_outer ? RD(u8*, sl_outer, OFF_TTS_ISNULL) : (u8*)0;\n",
+            t_u8p, t_dp, t_u8p);
+    }
+    if (su->result)
+    {
+        warpjit_buf_printf(b,
+            "  %ssl_res = RD(u8*, es, OFF_ES_RESULTSLOT);\n"
+            "  %ssv_res = sl_res ? RD(Datum*, sl_res, OFF_TTS_VALUES) : (Datum*)0;\n"
+            "  %ssn_res = sl_res ? RD(u8*, sl_res, OFF_TTS_ISNULL) : (u8*)0;\n",
+            t_u8p, t_dp, t_u8p);
+    }
+}
+
+static const char *
+hoisted_slot_suffix(ExprEvalOp op)
+{
+    switch (op)
+    {
+        case EEOP_SCAN_FETCHSOME:
+        case EEOP_SCAN_VAR:
+        case EEOP_SCAN_SYSVAR:
+        case EEOP_ASSIGN_SCAN_VAR:  return "scan";
+        case EEOP_INNER_FETCHSOME:
+        case EEOP_INNER_VAR:
+        case EEOP_INNER_SYSVAR:
+        case EEOP_ASSIGN_INNER_VAR: return "inner";
+        case EEOP_OUTER_FETCHSOME:
+        case EEOP_OUTER_VAR:
+        case EEOP_OUTER_SYSVAR:
+        case EEOP_ASSIGN_OUTER_VAR: return "outer";
+        default:                    return NULL;
+    }
+}
+
 /* Flush cached es_rv/es_rn into state->resvalue/resnull before host helpers or pointer reads */
 static void
 emit_flush_es(WarpJitBuf *b)
@@ -803,11 +939,13 @@ emit_flush_es(WarpJitBuf *b)
 }
 
 static void
-emit_reload_es(WarpJitBuf *b)
+emit_reload_es(WarpJitBuf *b, const WarpJitSlotUse *su)
 {
     warpjit_buf_puts(b,
         "  es_rv = RD(Datum, es, OFF_ES_RESVALUE);\n"
         "  es_rn = RD(u8, es, OFF_ES_RESNULL);\n");
+    if (su)
+        emit_hoist_slots(b, su, false);
 }
 
 bool
@@ -834,6 +972,8 @@ warpjit_expr_emit_function(
         return false;
     }
 
+    WarpJitSlotUse slot_use = warpjit_collect_slot_use(plans, n);
+
     warpjit_buf_printf(b,
         "Datum %s(void* state, void* econtext, u8* isNull) {\n"
         "  u8* es = (u8*)state;\n"
@@ -842,6 +982,7 @@ warpjit_expr_emit_function(
         "  Datum es_rv = 0;\n"
         "  u8 es_rn = 0;\n",
         fn_name);
+    emit_hoist_slots(b, &slot_use, true);
 
     /* Declare promoted local registers */
     for (int i = 0; i < n; i++)
@@ -895,11 +1036,26 @@ warpjit_expr_emit_function(
             case EEOP_NEW_FETCHSOME:
 #endif
             {
-                instr_time t0, t1;
+                instr_time  t0, t1;
+                const char *suf = hoisted_slot_suffix(pl->opcode);
+                char        sl_b[32], sv_b[32], sn_b[32];
+                const char *sl_e = slot_macro_for_fetch(pl->opcode);
+                const char *sv_e = NULL;
+                const char *sn_e = NULL;
+
+                if (suf)
+                {
+                    snprintf(sl_b, sizeof(sl_b), "sl_%s", suf);
+                    snprintf(sv_b, sizeof(sv_b), "sv_%s", suf);
+                    snprintf(sn_b, sizeof(sn_b), "sn_%s", suf);
+                    sl_e = sl_b;
+                    sv_e = sv_b;
+                    sn_e = sn_b;
+                }
                 INSTR_TIME_SET_CURRENT(t0);
                 if (jit_flags & PGJIT_DEFORM)
                 {
-                    warpjit_deform_emit(b, op, slot_macro_for_fetch(pl->opcode), i);
+                    warpjit_deform_emit(b, op, sl_e, sv_e, sn_e, i);
                 }
                 else
                 {
@@ -908,7 +1064,7 @@ warpjit_expr_emit_function(
                         "    if (__builtin_expect(RD(i16, sl_%d, OFF_TTS_NVALID) < %d, 1))\n"
                         "      warpjit_slot_getsomeattrs(sl_%d, %d);\n"
                         "  }\n",
-                        i, slot_macro_for_fetch(pl->opcode), i, op->d.fetch.last_var, i, op->d.fetch.last_var);
+                        i, sl_e, i, op->d.fetch.last_var, i, op->d.fetch.last_var);
                 }
                 INSTR_TIME_SET_CURRENT(t1);
                 INSTR_TIME_SUBTRACT(t1, t0);
@@ -924,15 +1080,29 @@ warpjit_expr_emit_function(
             case EEOP_OLD_VAR:
             case EEOP_NEW_VAR:
 #endif
-                warpjit_buf_printf(b,
-                    "  { u8* sl = %s;\n"
-                    "    %s = RD(Datum*, sl, OFF_TTS_VALUES)[%d];\n"
-                    "    %s = RD(u8*, sl, OFF_TTS_ISNULL)[%d];\n"
-                    "  }\n",
-                    slot_macro_for_var(pl->opcode),
-                    rv, op->d.var.attnum,
-                    rn, op->d.var.attnum);
+            {
+                const char *suf = hoisted_slot_suffix(pl->opcode);
+                if (suf)
+                {
+                    warpjit_buf_printf(b,
+                        "  %s = sv_%s[%d];\n"
+                        "  %s = sn_%s[%d];\n",
+                        rv, suf, op->d.var.attnum,
+                        rn, suf, op->d.var.attnum);
+                }
+                else
+                {
+                    warpjit_buf_printf(b,
+                        "  { u8* sl = %s;\n"
+                        "    %s = RD(Datum*, sl, OFF_TTS_VALUES)[%d];\n"
+                        "    %s = RD(u8*, sl, OFF_TTS_ISNULL)[%d];\n"
+                        "  }\n",
+                        slot_macro_for_var(pl->opcode),
+                        rv, op->d.var.attnum,
+                        rn, op->d.var.attnum);
+                }
                 break;
+            }
 
             case EEOP_INNER_SYSVAR:
             case EEOP_OUTER_SYSVAR:
@@ -941,17 +1111,27 @@ warpjit_expr_emit_function(
             case EEOP_OLD_SYSVAR:
             case EEOP_NEW_SYSVAR:
 #endif
+            {
+                const char *suf = hoisted_slot_suffix(pl->opcode);
+                char        sl_b[32];
+                const char *sl_e = slot_macro_for_var(pl->opcode);
+                if (suf)
+                {
+                    snprintf(sl_b, sizeof(sl_b), "sl_%s", suf);
+                    sl_e = sl_b;
+                }
                 emit_flush_es(b);
                 warpjit_buf_printf(b,
                     "  ExecEvalSysVar(es, STEP(%d), ec, %s);\n",
-                    i, slot_macro_for_var(pl->opcode));
-                emit_reload_es(b);
+                    i, sl_e);
+                emit_reload_es(b, &slot_use);
                 break;
+            }
 
             case EEOP_WHOLEROW:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalWholeRowVar(es, STEP(%d), ec);\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_ASSIGN_INNER_VAR:
@@ -961,32 +1141,41 @@ warpjit_expr_emit_function(
             case EEOP_ASSIGN_OLD_VAR:
             case EEOP_ASSIGN_NEW_VAR:
 #endif
-                warpjit_buf_printf(b,
-                    "  { u8* sl = %s;\n"
-                    "    u8* rs = RD(u8*, es, OFF_ES_RESULTSLOT);\n"
-                    "    RD(Datum*, rs, OFF_TTS_VALUES)[%d] = RD(Datum*, sl, OFF_TTS_VALUES)[%d];\n"
-                    "    RD(u8*, rs, OFF_TTS_ISNULL)[%d] = RD(u8*, sl, OFF_TTS_ISNULL)[%d];\n"
-                    "  }\n",
-                    slot_macro_for_var(pl->opcode),
-                    op->d.assign_var.resultnum, op->d.assign_var.attnum,
-                    op->d.assign_var.resultnum, op->d.assign_var.attnum);
+            {
+                const char *suf = hoisted_slot_suffix(pl->opcode);
+                if (suf)
+                {
+                    warpjit_buf_printf(b,
+                        "  sv_res[%d] = sv_%s[%d];\n"
+                        "  sn_res[%d] = sn_%s[%d];\n",
+                        op->d.assign_var.resultnum, suf, op->d.assign_var.attnum,
+                        op->d.assign_var.resultnum, suf, op->d.assign_var.attnum);
+                }
+                else
+                {
+                    warpjit_buf_printf(b,
+                        "  { u8* sl = %s;\n"
+                        "    sv_res[%d] = RD(Datum*, sl, OFF_TTS_VALUES)[%d];\n"
+                        "    sn_res[%d] = RD(u8*, sl, OFF_TTS_ISNULL)[%d];\n"
+                        "  }\n",
+                        slot_macro_for_var(pl->opcode),
+                        op->d.assign_var.resultnum, op->d.assign_var.attnum,
+                        op->d.assign_var.resultnum, op->d.assign_var.attnum);
+                }
                 break;
+            }
 
             case EEOP_ASSIGN_TMP:
                 warpjit_buf_printf(b,
-                    "  { u8* rs = RD(u8*, es, OFF_ES_RESULTSLOT);\n"
-                    "    RD(Datum*, rs, OFF_TTS_VALUES)[%d] = es_rv;\n"
-                    "    RD(u8*, rs, OFF_TTS_ISNULL)[%d] = es_rn;\n"
-                    "  }\n",
+                    "  sv_res[%d] = es_rv;\n"
+                    "  sn_res[%d] = es_rn;\n",
                     op->d.assign_tmp.resultnum, op->d.assign_tmp.resultnum);
                 break;
 
             case EEOP_ASSIGN_TMP_MAKE_RO:
                 warpjit_buf_printf(b,
-                    "  { u8* rs = RD(u8*, es, OFF_ES_RESULTSLOT);\n"
-                    "    RD(u8*, rs, OFF_TTS_ISNULL)[%d] = es_rn;\n"
-                    "    RD(Datum*, rs, OFF_TTS_VALUES)[%d] = es_rn ? es_rv : wj_ro(es_rv);\n"
-                    "  }\n",
+                    "  sn_res[%d] = es_rn;\n"
+                    "  sv_res[%d] = es_rn ? es_rv : wj_ro(es_rv);\n",
                     op->d.assign_tmp.resultnum, op->d.assign_tmp.resultnum);
                 break;
 
@@ -1103,13 +1292,13 @@ warpjit_expr_emit_function(
             case EEOP_FUNCEXPR_FUSAGE:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalFuncExprFusage(es, STEP(%d), ec);\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_FUNCEXPR_STRICT_FUSAGE:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalFuncExprStrictFusage(es, STEP(%d), ec);\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_BOOL_AND_STEP_FIRST:
@@ -1201,13 +1390,13 @@ warpjit_expr_emit_function(
             case EEOP_NULLTEST_ROWISNULL:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalRowNull(es, STEP(%d), ec);\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_NULLTEST_ROWISNOTNULL:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalRowNotNull(es, STEP(%d), ec);\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_BOOLTEST_IS_TRUE:
@@ -1233,27 +1422,27 @@ warpjit_expr_emit_function(
             case EEOP_PARAM_EXEC:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalParamExec(es, STEP(%d), ec);\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_PARAM_EXTERN:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalParamExtern(es, STEP(%d), ec);\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_PARAM_CALLBACK:
                 emit_flush_es(b);
                 warpjit_buf_printf(b,
                     "  { void* pfn = RD(void*, STEP(%d), OFF_ST_CPARAM_FN); warpjit_call_evalsub(pfn, es, STEP(%d), ec); }\n", i, i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
 #if WARPJIT_HAS_PARAM_SET_AND_EXT
             case EEOP_PARAM_SET:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalParamSet(es, STEP(%d), ec);\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 #endif
 
@@ -1329,14 +1518,14 @@ warpjit_expr_emit_function(
             case EEOP_IOCOERCE:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  warpjit_exec_iocoerce(es, STEP(%d));\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
 #if WARPJIT_HAS_IOCOERCE_SAFE
             case EEOP_IOCOERCE_SAFE:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalCoerceViaIOSafe(es, STEP(%d));\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 #endif
 
@@ -1402,19 +1591,19 @@ warpjit_expr_emit_function(
             case EEOP_SQLVALUEFUNCTION:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalSQLValueFunction(es, STEP(%d));\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_CURRENTOFEXPR:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalCurrentOfExpr(es, STEP(%d));\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_NEXTVALUEEXPR:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalNextValueExpr(es, STEP(%d));\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
 #if WARPJIT_HAS_OLD_NEW_SLOTS
@@ -1429,19 +1618,19 @@ warpjit_expr_emit_function(
             case EEOP_ARRAYEXPR:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalArrayExpr(es, STEP(%d));\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_ARRAYCOERCE:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalArrayCoerce(es, STEP(%d), ec);\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_ROW:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalRow(es, STEP(%d));\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_ROWCOMPARE_STEP:
@@ -1449,7 +1638,7 @@ warpjit_expr_emit_function(
                 warpjit_buf_printf(b,
                     "  { int j_%d = -1; warpjit_exec_rowcompare_step(es, STEP(%d), &j_%d);\n",
                     i, i, i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 warpjit_buf_printf(b,
                     "    if (j_%d == %d) goto L_%d;\n"
                     "    if (j_%d == %d) goto L_%d;\n"
@@ -1461,31 +1650,31 @@ warpjit_expr_emit_function(
             case EEOP_ROWCOMPARE_FINAL:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  warpjit_exec_rowcompare_final(es, STEP(%d));\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_MINMAX:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalMinMax(es, STEP(%d));\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_FIELDSELECT:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalFieldSelect(es, STEP(%d), ec);\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_FIELDSTORE_DEFORM:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalFieldStoreDeForm(es, STEP(%d), ec);\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_FIELDSTORE_FORM:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalFieldStoreForm(es, STEP(%d), ec);\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_SBSREF_SUBSCRIPTS:
@@ -1493,7 +1682,7 @@ warpjit_expr_emit_function(
                 warpjit_buf_printf(b,
                     "  { void* sfn = RD(void*, STEP(%d), OFF_ST_SBS_SUB_FN);\n"
                     "    u8 ok = warpjit_call_evalboolsub(sfn, es, STEP(%d), ec);\n", i, i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 warpjit_buf_printf(b,
                     "    if (!ok) goto L_%d;\n"
                     "  }\n", op->d.sbsref_subscript.jumpdone);
@@ -1505,19 +1694,19 @@ warpjit_expr_emit_function(
                 emit_flush_es(b);
                 warpjit_buf_printf(b,
                     "  { void* sfn = RD(void*, STEP(%d), OFF_ST_SBS_FN); warpjit_call_evalsub(sfn, es, STEP(%d), ec); }\n", i, i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_DOMAIN_NOTNULL:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalConstraintNotNull(es, STEP(%d));\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_DOMAIN_CHECK:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalConstraintCheck(es, STEP(%d));\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
 #if WARPJIT_HAS_HASHDATUM
@@ -1575,37 +1764,37 @@ warpjit_expr_emit_function(
             case EEOP_CONVERT_ROWTYPE:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalConvertRowtype(es, STEP(%d), ec);\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_SCALARARRAYOP:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalScalarArrayOp(es, STEP(%d));\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_HASHED_SCALARARRAYOP:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalHashedScalarArrayOp(es, STEP(%d), ec);\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_XMLEXPR:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalXmlExpr(es, STEP(%d));\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_JSON_CONSTRUCTOR:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalJsonConstructor(es, STEP(%d), ec);\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_IS_JSON:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalJsonIsPredicate(es, STEP(%d));\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_AGGREF:
@@ -1618,7 +1807,7 @@ warpjit_expr_emit_function(
             case EEOP_GROUPING_FUNC:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalGroupingFunc(es, STEP(%d));\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_WINDOW_FUNC:
@@ -1634,14 +1823,14 @@ warpjit_expr_emit_function(
             case EEOP_MERGE_SUPPORT_FUNC:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalMergeSupportFunc(es, STEP(%d), ec);\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 #endif
 
             case EEOP_SUBPLAN:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalSubPlan(es, STEP(%d), ec);\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_AGG_STRICT_DESERIALIZE:
@@ -1748,6 +1937,13 @@ warpjit_expr_emit_function(
                 }
                 else
                 {
+                    bool has_extrema_guard = false;
+                    if (pl->inlined_byref_extrema)
+                    {
+                        has_extrema_guard = warpjit_op_emit_byref_extrema_guard(
+                            b, op->d.agg_trans.pertrans->transfn_oid, i);
+                    }
+
                     /* Switch CurrentMemoryContext to short-lived per-tuple tmpcontext so
                      * transfn temporary allocations (NUMERIC/text/JSONB/array) never leak
                      * into ExecutorState across millions of rows. */
@@ -1782,6 +1978,9 @@ warpjit_expr_emit_function(
                         "      RD(u8, pg_%d, OFF_PG_TNULL) = nn_%d;\n"
                         "      warpjit_mcxt_restore(oc_%d);\n",
                         i, i, i, i, i);
+
+                    if (has_extrema_guard)
+                        warpjit_buf_puts(b, "      }\n");
                 }
 
                 warpjit_buf_puts(b, "    }\n  }\n");
@@ -1805,13 +2004,13 @@ warpjit_expr_emit_function(
             case EEOP_AGG_ORDERED_TRANS_DATUM:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalAggOrderedTransDatum(es, STEP(%d), ec);\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             case EEOP_AGG_ORDERED_TRANS_TUPLE:
                 emit_flush_es(b);
                 warpjit_buf_printf(b, "  ExecEvalAggOrderedTransTuple(es, STEP(%d), ec);\n", i);
-                emit_reload_es(b);
+                emit_reload_es(b, &slot_use);
                 break;
 
             default:

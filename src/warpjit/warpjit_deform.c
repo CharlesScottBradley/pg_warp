@@ -107,11 +107,92 @@ warpjit_deform_hash(WarpJitKey *key, const ExprEvalStep *op)
     }
 }
 
+typedef struct WarpJitDeformAttr
+{
+    int    idx;
+    size_t off;
+    int16  attlen;
+    bool   attbyval;
+} WarpJitDeformAttr;
+
+static void
+warpjit_deform_emit_batch(
+    WarpJitBuf              *b,
+    const WarpJitDeformAttr *batch,
+    int                      count,
+    int                      stepno,
+    bool                     char_is_signed)
+{
+    /* Pass 1: grouped loads from __restrict tuple bytes into SSA Datum locals */
+    for (int k = 0; k < count; k++)
+    {
+        const WarpJitDeformAttr *a = &batch[k];
+        if (a->attbyval)
+        {
+            switch (a->attlen)
+            {
+                case 1:
+                    if (char_is_signed)
+                    {
+                        warpjit_buf_printf(b,
+                            "        Datum dv_%d_%d = (Datum)(i64)(*(const i8*)(tp_%d + %zu));\n",
+                            stepno, a->idx, stepno, a->off);
+                    }
+                    else
+                    {
+                        warpjit_buf_printf(b,
+                            "        Datum dv_%d_%d = (Datum)(u64)(*(const u8*)(tp_%d + %zu));\n",
+                            stepno, a->idx, stepno, a->off);
+                    }
+                    break;
+                case 2:
+                    warpjit_buf_printf(b,
+                        "        i16 lv_%d_%d; __builtin_memcpy(&lv_%d_%d, tp_%d + %zu, 2);\n"
+                        "        Datum dv_%d_%d = (Datum)(i64)lv_%d_%d;\n",
+                        stepno, a->idx, stepno, a->idx, stepno, a->off,
+                        stepno, a->idx, stepno, a->idx);
+                    break;
+                case 4:
+                    warpjit_buf_printf(b,
+                        "        i32 lv_%d_%d; __builtin_memcpy(&lv_%d_%d, tp_%d + %zu, 4);\n"
+                        "        Datum dv_%d_%d = (Datum)(i64)lv_%d_%d;\n",
+                        stepno, a->idx, stepno, a->idx, stepno, a->off,
+                        stepno, a->idx, stepno, a->idx);
+                    break;
+                case 8:
+                    warpjit_buf_printf(b,
+                        "        Datum dv_%d_%d; __builtin_memcpy(&dv_%d_%d, tp_%d + %zu, 8);\n",
+                        stepno, a->idx, stepno, a->idx, stepno, a->off);
+                    break;
+                default:
+                    break;
+            }
+        }
+        else
+        {
+            /* Fixed-length pass-by-reference (e.g., UUID, MACADDR, fixed CHAR): pointer into tuple */
+            warpjit_buf_printf(b,
+                "        Datum dv_%d_%d = (Datum)(tp_%d + %zu);\n",
+                stepno, a->idx, stepno, a->off);
+        }
+    }
+
+    /* Pass 2: contiguous stores into tts_values (zero store-to-load aliasing with tp) */
+    for (int k = 0; k < count; k++)
+    {
+        warpjit_buf_printf(b,
+            "        tv_%d[%d] = dv_%d_%d;\n",
+            stepno, batch[k].idx, stepno, batch[k].idx);
+    }
+}
+
 void
 warpjit_deform_emit(
     WarpJitBuf         *b,
     const ExprEvalStep *op,
     const char         *slot_expr,
+    const char         *vals_expr,
+    const char         *nulls_expr,
     int                 stepno)
 {
     int last_var = op->d.fetch.last_var;
@@ -136,7 +217,9 @@ warpjit_deform_emit(
                                      : "OFF_HTTS_OFF";
     bool char_is_signed = (((char) -1) < 0);
 
-    /* Guard ht != NULL && th != NULL before dereferencing t_infomask */
+    /* Guard ht != NULL && th != NULL before dereferencing t_infomask.
+     * Only tp_<step> carries __restrict: heap tuple page bytes are strictly disjoint
+     * from TupleTableSlot::tts_values / tts_isnull. */
     warpjit_buf_printf(b,
         "  { u8* sl_%d = %s;\n"
         "    if (__builtin_expect(RD(i16, sl_%d, OFF_TTS_NVALID) < %d, 1)) {\n"
@@ -145,10 +228,7 @@ warpjit_deform_emit(
         "      if (__builtin_expect(th_%d != (u8*)0 && "
         "(RD(u16, th_%d, OFF_HTHDR_INFOMASK) & HEAP_FAST_MASK) == 0u && "
         "(RD(u16, th_%d, OFF_HTHDR_INFOMASK2) & HEAP_NATTS_M) >= %du, 1)) {\n"
-        "        u8* tp_%d = th_%d + (usize)RD(u8, th_%d, OFF_HTHDR_HOFF);\n"
-        "        Datum* tv_%d = RD(Datum*, sl_%d, OFF_TTS_VALUES);\n"
-        "        u8* tn_%d = RD(u8*, sl_%d, OFF_TTS_ISNULL);\n"
-        "        __builtin_memset(tn_%d, 0, %d);\n",
+        "        const u8* __restrict tp_%d = th_%d + (usize)RD(u8, th_%d, OFF_HTHDR_HOFF);\n",
         stepno, slot_expr,
         stepno, last_var,
         stepno, stepno, tup_off_macro,
@@ -156,64 +236,52 @@ warpjit_deform_emit(
         stepno,
         stepno,
         stepno, (unsigned int) last_var,
-        stepno, stepno, stepno,
-        stepno, stepno,
-        stepno, stepno,
-        stepno, last_var);
+        stepno, stepno, stepno);
 
-    size_t off = 0;
+    if (vals_expr && nulls_expr)
+    {
+        warpjit_buf_printf(b,
+            "        Datum* tv_%d = %s;\n"
+            "        u8* tn_%d = %s;\n"
+            "        __builtin_memset(tn_%d, 0, %d);\n",
+            stepno, vals_expr,
+            stepno, nulls_expr,
+            stepno, last_var);
+    }
+    else
+    {
+        warpjit_buf_printf(b,
+            "        Datum* tv_%d = RD(Datum*, sl_%d, OFF_TTS_VALUES);\n"
+            "        u8* tn_%d = RD(u8*, sl_%d, OFF_TTS_ISNULL);\n"
+            "        __builtin_memset(tn_%d, 0, %d);\n",
+            stepno, stepno,
+            stepno, stepno,
+            stepno, last_var);
+    }
+
+    size_t            off = 0;
+    WarpJitDeformAttr batch[4];
+    int               nb = 0;
+
     for (int i = 0; i < last_var; i++)
     {
         Form_pg_attribute att = TupleDescAttr(desc, i);
         off = warpjit_align_offset(off, att->attalign);
-
-        if (att->attbyval)
-        {
-            switch (att->attlen)
-            {
-                case 1:
-                    /* Match host CharGetDatum signedness (signed on x86_64/macOS, unsigned on Linux ARM64) */
-                    if (char_is_signed)
-                    {
-                        warpjit_buf_printf(b,
-                            "        tv_%d[%d] = (Datum)(i64)(*(i8*)(tp_%d + %zu));\n",
-                            stepno, i, stepno, off);
-                    }
-                    else
-                    {
-                        warpjit_buf_printf(b,
-                            "        tv_%d[%d] = (Datum)(u64)(*(u8*)(tp_%d + %zu));\n",
-                            stepno, i, stepno, off);
-                    }
-                    break;
-                case 2:
-                    warpjit_buf_printf(b,
-                        "        { i16 v; __builtin_memcpy(&v, tp_%d + %zu, 2); tv_%d[%d] = (Datum)(i64)v; }\n",
-                        stepno, off, stepno, i);
-                    break;
-                case 4:
-                    warpjit_buf_printf(b,
-                        "        { i32 v; __builtin_memcpy(&v, tp_%d + %zu, 4); tv_%d[%d] = (Datum)(i64)v; }\n",
-                        stepno, off, stepno, i);
-                    break;
-                case 8:
-                    warpjit_buf_printf(b,
-                        "        { Datum v; __builtin_memcpy(&v, tp_%d + %zu, 8); tv_%d[%d] = v; }\n",
-                        stepno, off, stepno, i);
-                    break;
-                default:
-                    break;
-            }
-        }
-        else
-        {
-            /* Fixed-length pass-by-reference (e.g., UUID, MACADDR, fixed CHAR): pointer into tuple */
-            warpjit_buf_printf(b,
-                "        tv_%d[%d] = (Datum)(tp_%d + %zu);\n",
-                stepno, i, stepno, off);
-        }
+        batch[nb].idx = i;
+        batch[nb].off = off;
+        batch[nb].attlen = att->attlen;
+        batch[nb].attbyval = att->attbyval;
+        nb++;
         off += (size_t) att->attlen;
+
+        if (nb == 4)
+        {
+            warpjit_deform_emit_batch(b, batch, nb, stepno, char_is_signed);
+            nb = 0;
+        }
     }
+    if (nb > 0)
+        warpjit_deform_emit_batch(b, batch, nb, stepno, char_is_signed);
 
     warpjit_buf_printf(b,
         "        RD(i16, sl_%d, OFF_TTS_NVALID) = (i16)%d;\n"

@@ -179,7 +179,7 @@ ifeq ($(UNAME_S),Darwin)
 else
   DIST_OS_ARCH := linux-$(shell uname -m)
 endif
-DIST_VERSION ?= v0.6.3
+DIST_VERSION ?= v0.7.0
 DIST_DIR     ?= dist
 DIST_NAME    := pg_warp-$(DIST_VERSION)-pg$(PG_MAJOR)-$(DIST_OS_ARCH)
 
@@ -225,6 +225,7 @@ dist: all
 
 test: all
 	python3 tests/test_warpjit_correctness.py
+	python3 tests/test_v0_7_perf_tracks.py
 	python3 tests/test_pg_warp_bridge.py
 	python3 tests/test_incremental_sync.py
 	python3 tests/test_deparse_coverage.py

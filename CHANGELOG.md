@@ -2,6 +2,25 @@
 
 All notable changes to `pg_warp` are documented in this file.
 
+## [0.7.0] - 2026-12-30
+
+### FTLC 0.5.7 `warpjit` Performance Tracks & `WarpDB v2.3.0` Roll-Forward
+- **Track 3A: `__restrict` 4-Way Load-Grouped Tuple Deformer (`src/warpjit/{warpjit_abi.h,warpjit_deform.c}`):**
+  - Marked the disjoint heap tuple byte pointer as `const u8* __restrict tp_<step>` (the sole `__restrict` pointer in emitted deform code, preserving strict aliasing safety) and grouped fixed-width column decodes into 4-attribute load-before-store batches (`WarpJitDeformAttr batch[4]`), loading scalar `Datum` values into SSA temporaries before writing contiguous `tv[idx]` / `tn[idx]` slots so FTLC `0.5.7` emits paired ARM64 `stp` writes and zero redundant `tp` reloads.
+- **Track 3B: Function-Entry Tuple Slot Pointer Hoisting (`src/warpjit/warpjit_expr.c`):**
+  - Added `WarpJitSlotUse` scanning (`scan`, `inner`, `outer`, `result`; `OLD`/`NEW` returning slots stay unhoisted) and `emit_hoist_slots()` to hoist `sl_*`, `sv_*`, and `sn_*` once at function entry with null guards and zero `__restrict` between slots (safe when `resultslot == scantuple`), passing hoisted pointers into `warpjit_deform_emit()` and refreshing active slots inside `emit_reload_es()` after external helpers (`EEOP_SUBPLAN`, `EEOP_WHOLEROW`, etc.).
+- **Track 4A: Inlined By-Value `DATE` and `TIMESTAMP`/`TIMESTAMPTZ` Aggregate Transitions (`src/warpjit/warpjit_ops.c`):**
+  - Added `F_DATE_LARGER`, `F_DATE_SMALLER`, `F_TIMESTAMP_LARGER`, `F_TIMESTAMP_SMALLER`, `F_TIMESTAMPTZ_LARGER`, and `F_TIMESTAMPTZ_SMALLER` to `warpjit_op_can_inline_agg_trans()` and `warpjit_op_emit_agg_trans()` (exact signed `i32`/`i64` semantics including `+/-infinity`), eliminating per-row `CurrentMemoryContext` switching and `FunctionCall` overhead.
+- **Track 4B: Public-ABI Pass-By-Reference `NUMERIC` and `C`/`POSIX` `TEXT` Extrema Fast Paths (`src/warpjit/{warpjit_abi.h,warpjit_host.c,warpjit_ops.c,warpjit_expr.c}`):**
+  - Added inline `wj_num_short_keep_extrema()` (preserving PostgreSQL's exact `dscale` tie-breaking on `cmp == 0` by keeping `cur` only when both short-header numerics share identical `dscale` bits `0x1F80u`, delegating `NaN`, `+/-Infinity`, long numerics, TOAST, and mismatched-`dscale` ties to PostgreSQL's slow path) and `wj_text_cmp_fast()` (1-byte/4-byte short-varlena bytewise `memcmp`, falling back on compressed/external TOAST).
+  - Implemented zero-ICU public syscache `warpjit_collation_is_c(Oid collid)` (`DATABASEOID` + `COLLOID`, compatible across PG 16, 17, and 18 without `<unicode/ucol.h>`), gated `F_TEXT_SMALLER`/`F_TEXT_LARGER` strictly on `C`/`POSIX` collations, and mixed the `inlined_byref_extrema` bit plus `transfn_oid` into `warpjit_hash_plan()` so C-collation and locale-collation plans never collide in L1 or zygote caches.
+- **`WarpDB v2.3.0` Runtime Alignment & Extension Upgrade Chain (`deps.env`, `pg_warp.control`, `sql/pg_warp--{0.6.3--0.7.0,0.7.0}.sql`, `scripts/{install.sh,demo.py}`, `.github/workflows/{ci,release}.yml`):**
+  - Rolled `deps.env` programmatically to `WarpDB v2.3.0` (`SHA256SUMS.txt` verified across `darwin-arm64`, `linux-aarch64`, and `linux-x86_64`) while keeping `warpcc v0.3.4` (`FTLC 0.5.7` base) and C ABI v2 unchanged.
+  - Added clean `0.6.3 -> 0.7.0` upgrade script and verified the full `0.1 -> ... -> 0.7.0` upgrade chain across PostgreSQL 16, 17, and 18.
+- **Verification & Locked v0.7.0 Benchmarks (`tests/test_v0_7_perf_tracks.py`, `bench/run_warpjit_bench.py`, `results/v0_7_warpjit_{macos,linux_a64}.json`, `docs/V0_7_VERDICT.md`):**
+  - Added `tests/test_v0_7_perf_tracks.py` covering ARM64 paired-`stp` disassembly proofs, single entry `OFF_EC_SCAN` load checks, collation cache isolation, `NUMERIC` `dscale` tie-breaking, and full differential parity against `jit = off` across all 8 CI jobs (including ASan/UBSan).
+  - Expanded `bench/run_warpjit_bench.py` with `date_ts_agg` and `text_c_extrema` on a separate `t_ext_*` table and locked `results/v0_7_warpjit_{macos,linux_a64}.json` (`+6.3%` 8-query L1 speedup over `v0.6.3` in controlled same-cluster 5M ARM64 Linux A/B, including `+15.5%` on `text_c_extrema`, `+13.1%` on `date_ts_agg`, `+10.3%` on `short_numeric_agg`, `+4.3%` on `case_branch_eval`, and `+3.2%` on `wide_deform_agg`).
+
 ## [0.6.3] - 2026-12-30
 
 ### FTLC 0.5.7 / `warpcc v0.3.4` & `WarpDB v2.2.3` Alignment

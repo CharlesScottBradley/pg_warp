@@ -163,6 +163,11 @@ bool warpjit_op_emit_agg_trans(
     Oid         transfn_oid,
     int         stepno,
     bool        is_non_strict);
+bool warpjit_op_can_inline_byref_extrema(Oid transfn_oid, Oid collation);
+bool warpjit_op_emit_byref_extrema_guard(
+    WarpJitBuf *b,
+    Oid         transfn_oid,
+    int         stepno);
 
 /* Tuple deforming codegen (warpjit_deform.c) */
 bool warpjit_deform_can_inline(const ExprEvalStep *op);
@@ -171,6 +176,8 @@ void warpjit_deform_emit(
     WarpJitBuf         *b,
     const ExprEvalStep *op,
     const char         *slot_expr,
+    const char         *vals_expr,
+    const char         *nulls_expr,
     int                 stepno);
 
 /* Expression compiler (warpjit_expr.c) */

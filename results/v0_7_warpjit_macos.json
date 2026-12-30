@@ -1,0 +1,3989 @@
+{
+  "version": "0.7.0",
+  "benchmark": "warpjit_provider_comparison",
+  "platform": "Apple M5 Max (18 cores)",
+  "os": "Darwin",
+  "arch": "arm64",
+  "postgresql_version": "18.6 (Homebrew)",
+  "shared_buffers": "1GB",
+  "scales": [
+    10000,
+    100000,
+    1000000,
+    5000000
+  ],
+  "workloads_dense": [
+    "arith_filter_agg",
+    "wide_deform_agg",
+    "hash_group_agg",
+    "case_branch_eval"
+  ],
+  "workloads_mixed": [
+    "nullable_text_filter_agg",
+    "short_numeric_agg",
+    "date_ts_agg",
+    "text_c_extrema"
+  ],
+  "jit_off": {
+    "available": true,
+    "regime": "stock",
+    "scales": {
+      "10000": {
+        "arith_filter_agg": {
+          "kind": "dense",
+          "warm": {
+            "exec_ms": 0.702,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.702,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 0.702,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.702,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 0.702,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.702,
+            "jit_functions": 0
+          }
+        },
+        "wide_deform_agg": {
+          "kind": "dense",
+          "warm": {
+            "exec_ms": 0.613,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.613,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 0.613,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.613,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 0.613,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.613,
+            "jit_functions": 0
+          }
+        },
+        "hash_group_agg": {
+          "kind": "dense",
+          "warm": {
+            "exec_ms": 0.965,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.965,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 0.965,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.965,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 0.965,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.965,
+            "jit_functions": 0
+          }
+        },
+        "case_branch_eval": {
+          "kind": "dense",
+          "warm": {
+            "exec_ms": 0.647,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.647,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 0.647,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.647,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 0.647,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.647,
+            "jit_functions": 0
+          }
+        },
+        "nullable_text_filter_agg": {
+          "kind": "mixed",
+          "warm": {
+            "exec_ms": 0.691,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.691,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 0.691,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.691,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 0.691,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.691,
+            "jit_functions": 0
+          }
+        },
+        "short_numeric_agg": {
+          "kind": "mixed",
+          "warm": {
+            "exec_ms": 1.315,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 1.315,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 1.315,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 1.315,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 1.315,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 1.315,
+            "jit_functions": 0
+          }
+        },
+        "date_ts_agg": {
+          "kind": "mixed",
+          "warm": {
+            "exec_ms": 0.487,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.487,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 0.487,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.487,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 0.487,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.487,
+            "jit_functions": 0
+          }
+        },
+        "text_c_extrema": {
+          "kind": "mixed",
+          "warm": {
+            "exec_ms": 0.545,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.545,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 0.545,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.545,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 0.545,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 0.545,
+            "jit_functions": 0
+          }
+        }
+      },
+      "100000": {
+        "arith_filter_agg": {
+          "kind": "dense",
+          "warm": {
+            "exec_ms": 7.427,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 7.427,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 7.427,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 7.427,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 7.427,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 7.427,
+            "jit_functions": 0
+          }
+        },
+        "wide_deform_agg": {
+          "kind": "dense",
+          "warm": {
+            "exec_ms": 6.004,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 6.004,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 6.004,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 6.004,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 6.004,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 6.004,
+            "jit_functions": 0
+          }
+        },
+        "hash_group_agg": {
+          "kind": "dense",
+          "warm": {
+            "exec_ms": 9.882,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 9.882,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 9.882,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 9.882,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 9.882,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 9.882,
+            "jit_functions": 0
+          }
+        },
+        "case_branch_eval": {
+          "kind": "dense",
+          "warm": {
+            "exec_ms": 6.397,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 6.397,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 6.397,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 6.397,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 6.397,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 6.397,
+            "jit_functions": 0
+          }
+        },
+        "nullable_text_filter_agg": {
+          "kind": "mixed",
+          "warm": {
+            "exec_ms": 6.759,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 6.759,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 6.759,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 6.759,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 6.759,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 6.759,
+            "jit_functions": 0
+          }
+        },
+        "short_numeric_agg": {
+          "kind": "mixed",
+          "warm": {
+            "exec_ms": 10.833,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 10.833,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 10.833,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 10.833,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 10.833,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 10.833,
+            "jit_functions": 0
+          }
+        },
+        "date_ts_agg": {
+          "kind": "mixed",
+          "warm": {
+            "exec_ms": 5.148,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 5.148,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 5.148,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 5.148,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 5.148,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 5.148,
+            "jit_functions": 0
+          }
+        },
+        "text_c_extrema": {
+          "kind": "mixed",
+          "warm": {
+            "exec_ms": 6.173,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 6.173,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 6.173,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 6.173,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 6.173,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 6.173,
+            "jit_functions": 0
+          }
+        }
+      },
+      "1000000": {
+        "arith_filter_agg": {
+          "kind": "dense",
+          "warm": {
+            "exec_ms": 72.762,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 72.762,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 72.762,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 72.762,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 72.762,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 72.762,
+            "jit_functions": 0
+          }
+        },
+        "wide_deform_agg": {
+          "kind": "dense",
+          "warm": {
+            "exec_ms": 61.448,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 61.448,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 61.448,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 61.448,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 61.448,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 61.448,
+            "jit_functions": 0
+          }
+        },
+        "hash_group_agg": {
+          "kind": "dense",
+          "warm": {
+            "exec_ms": 100.284,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 100.284,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 100.284,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 100.284,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 100.284,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 100.284,
+            "jit_functions": 0
+          }
+        },
+        "case_branch_eval": {
+          "kind": "dense",
+          "warm": {
+            "exec_ms": 62.647,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 62.647,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 62.647,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 62.647,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 62.647,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 62.647,
+            "jit_functions": 0
+          }
+        },
+        "nullable_text_filter_agg": {
+          "kind": "mixed",
+          "warm": {
+            "exec_ms": 64.448,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 64.448,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 64.448,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 64.448,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 64.448,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 64.448,
+            "jit_functions": 0
+          }
+        },
+        "short_numeric_agg": {
+          "kind": "mixed",
+          "warm": {
+            "exec_ms": 110.844,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 110.844,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 110.844,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 110.844,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 110.844,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 110.844,
+            "jit_functions": 0
+          }
+        },
+        "date_ts_agg": {
+          "kind": "mixed",
+          "warm": {
+            "exec_ms": 50.668,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 50.668,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 50.668,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 50.668,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 50.668,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 50.668,
+            "jit_functions": 0
+          }
+        },
+        "text_c_extrema": {
+          "kind": "mixed",
+          "warm": {
+            "exec_ms": 57.899,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 57.899,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 57.899,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 57.899,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 57.899,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 57.899,
+            "jit_functions": 0
+          }
+        }
+      },
+      "5000000": {
+        "arith_filter_agg": {
+          "kind": "dense",
+          "warm": {
+            "exec_ms": 373.416,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 373.416,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 373.416,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 373.416,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 373.416,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 373.416,
+            "jit_functions": 0
+          }
+        },
+        "wide_deform_agg": {
+          "kind": "dense",
+          "warm": {
+            "exec_ms": 312.327,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 312.327,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 312.327,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 312.327,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 312.327,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 312.327,
+            "jit_functions": 0
+          }
+        },
+        "hash_group_agg": {
+          "kind": "dense",
+          "warm": {
+            "exec_ms": 507.857,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 507.857,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 507.857,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 507.857,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 507.857,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 507.857,
+            "jit_functions": 0
+          }
+        },
+        "case_branch_eval": {
+          "kind": "dense",
+          "warm": {
+            "exec_ms": 313.602,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 313.602,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 313.602,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 313.602,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 313.602,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 313.602,
+            "jit_functions": 0
+          }
+        },
+        "nullable_text_filter_agg": {
+          "kind": "mixed",
+          "warm": {
+            "exec_ms": 324.88,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 324.88,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 324.88,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 324.88,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 324.88,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 324.88,
+            "jit_functions": 0
+          }
+        },
+        "short_numeric_agg": {
+          "kind": "mixed",
+          "warm": {
+            "exec_ms": 553.141,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 553.141,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 553.141,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 553.141,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 553.141,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 553.141,
+            "jit_functions": 0
+          }
+        },
+        "date_ts_agg": {
+          "kind": "mixed",
+          "warm": {
+            "exec_ms": 255.388,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 255.388,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 255.388,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 255.388,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 255.388,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 255.388,
+            "jit_functions": 0
+          }
+        },
+        "text_c_extrema": {
+          "kind": "mixed",
+          "warm": {
+            "exec_ms": 265.888,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 265.888,
+            "jit_functions": 0
+          },
+          "cold_compile": {
+            "exec_ms": 265.888,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 265.888,
+            "jit_functions": 0
+          },
+          "fresh_backend": {
+            "exec_ms": 265.888,
+            "jit_total_ms": 0.0,
+            "jit_gen_ms": 0.0,
+            "jit_inlining_ms": 0.0,
+            "jit_opt_ms": 0.0,
+            "jit_em_ms": 0.0,
+            "run_only_ms": 265.888,
+            "jit_functions": 0
+          }
+        }
+      }
+    }
+  },
+  "regimes": {
+    "forced": {
+      "warpjit": {
+        "available": true,
+        "regime": "forced",
+        "scales": {
+          "10000": {
+            "arith_filter_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 1.754,
+                "jit_total_ms": 0.188,
+                "jit_gen_ms": 0.062,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.092,
+                "jit_em_ms": 0.035,
+                "run_only_ms": 1.57,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 4.75,
+                "jit_total_ms": 4.261,
+                "jit_gen_ms": 0.06,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 4.184,
+                "jit_em_ms": 0.019,
+                "run_only_ms": 0.489,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 0.743,
+                "jit_total_ms": 0.266,
+                "jit_gen_ms": 0.057,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.188,
+                "jit_em_ms": 0.019,
+                "run_only_ms": 0.474,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 0.425,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.425,
+                "jit_functions": 3
+              }
+            },
+            "wide_deform_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 2.1,
+                "jit_total_ms": 0.208,
+                "jit_gen_ms": 0.047,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.11,
+                "jit_em_ms": 0.051,
+                "run_only_ms": 1.772,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 4.341,
+                "jit_total_ms": 3.83,
+                "jit_gen_ms": 0.042,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.768,
+                "jit_em_ms": 0.021,
+                "run_only_ms": 0.496,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 0.583,
+                "jit_total_ms": 0.147,
+                "jit_gen_ms": 0.041,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.08,
+                "jit_em_ms": 0.02,
+                "run_only_ms": 0.434,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 0.422,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.422,
+                "jit_functions": 3
+              }
+            },
+            "hash_group_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 2.767,
+                "jit_total_ms": 0.258,
+                "jit_gen_ms": 0.062,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.127,
+                "jit_em_ms": 0.051,
+                "run_only_ms": 2.142,
+                "jit_functions": 6
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 4.351,
+                "jit_total_ms": 3.666,
+                "jit_gen_ms": 0.053,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.597,
+                "jit_em_ms": 0.017,
+                "run_only_ms": 0.685,
+                "jit_functions": 6
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 0.804,
+                "jit_total_ms": 0.128,
+                "jit_gen_ms": 0.036,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.079,
+                "jit_em_ms": 0.016,
+                "run_only_ms": 0.678,
+                "jit_functions": 6
+              },
+              "warm_l1_cached": {
+                "exec_ms": 0.665,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.665,
+                "jit_functions": 6
+              }
+            },
+            "case_branch_eval": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 1.797,
+                "jit_total_ms": 0.172,
+                "jit_gen_ms": 0.043,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.094,
+                "jit_em_ms": 0.036,
+                "run_only_ms": 1.605,
+                "jit_functions": 2
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 4.155,
+                "jit_total_ms": 3.691,
+                "jit_gen_ms": 0.04,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.635,
+                "jit_em_ms": 0.016,
+                "run_only_ms": 0.47,
+                "jit_functions": 2
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 0.549,
+                "jit_total_ms": 0.127,
+                "jit_gen_ms": 0.036,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.075,
+                "jit_em_ms": 0.014,
+                "run_only_ms": 0.42,
+                "jit_functions": 2
+              },
+              "warm_l1_cached": {
+                "exec_ms": 0.404,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.404,
+                "jit_functions": 2
+              }
+            },
+            "nullable_text_filter_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 1.827,
+                "jit_total_ms": 0.143,
+                "jit_gen_ms": 0.03,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.081,
+                "jit_em_ms": 0.036,
+                "run_only_ms": 1.684,
+                "jit_functions": 5
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 4.068,
+                "jit_total_ms": 3.491,
+                "jit_gen_ms": 0.028,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.445,
+                "jit_em_ms": 0.018,
+                "run_only_ms": 0.552,
+                "jit_functions": 5
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 0.672,
+                "jit_total_ms": 0.12,
+                "jit_gen_ms": 0.023,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.079,
+                "jit_em_ms": 0.018,
+                "run_only_ms": 0.546,
+                "jit_functions": 5
+              },
+              "warm_l1_cached": {
+                "exec_ms": 0.513,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.513,
+                "jit_functions": 5
+              }
+            },
+            "short_numeric_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 2.163,
+                "jit_total_ms": 0.168,
+                "jit_gen_ms": 0.032,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.1,
+                "jit_em_ms": 0.044,
+                "run_only_ms": 1.965,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 4.458,
+                "jit_total_ms": 3.644,
+                "jit_gen_ms": 0.029,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.597,
+                "jit_em_ms": 0.018,
+                "run_only_ms": 0.832,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 0.94,
+                "jit_total_ms": 0.118,
+                "jit_gen_ms": 0.028,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.074,
+                "jit_em_ms": 0.015,
+                "run_only_ms": 0.83,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 0.842,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.842,
+                "jit_functions": 3
+              }
+            },
+            "date_ts_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 1.558,
+                "jit_total_ms": 0.15,
+                "jit_gen_ms": 0.033,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.077,
+                "jit_em_ms": 0.045,
+                "run_only_ms": 1.41,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 3.745,
+                "jit_total_ms": 3.325,
+                "jit_gen_ms": 0.028,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.281,
+                "jit_em_ms": 0.015,
+                "run_only_ms": 0.419,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 0.502,
+                "jit_total_ms": 0.102,
+                "jit_gen_ms": 0.027,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.063,
+                "jit_em_ms": 0.014,
+                "run_only_ms": 0.398,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 0.386,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.386,
+                "jit_functions": 3
+              }
+            },
+            "text_c_extrema": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 1.566,
+                "jit_total_ms": 0.139,
+                "jit_gen_ms": 0.029,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.073,
+                "jit_em_ms": 0.037,
+                "run_only_ms": 1.43,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 3.956,
+                "jit_total_ms": 3.508,
+                "jit_gen_ms": 0.022,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.472,
+                "jit_em_ms": 0.017,
+                "run_only_ms": 0.449,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 0.527,
+                "jit_total_ms": 0.095,
+                "jit_gen_ms": 0.02,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.064,
+                "jit_em_ms": 0.013,
+                "run_only_ms": 0.432,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 0.416,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.416,
+                "jit_functions": 3
+              }
+            }
+          },
+          "100000": {
+            "arith_filter_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 6.402,
+                "jit_total_ms": 0.175,
+                "jit_gen_ms": 0.061,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.087,
+                "jit_em_ms": 0.033,
+                "run_only_ms": 6.233,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 8.169,
+                "jit_total_ms": 3.957,
+                "jit_gen_ms": 0.058,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.878,
+                "jit_em_ms": 0.021,
+                "run_only_ms": 4.212,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 4.408,
+                "jit_total_ms": 0.163,
+                "jit_gen_ms": 0.052,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.094,
+                "jit_em_ms": 0.019,
+                "run_only_ms": 4.242,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 4.148,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 4.148,
+                "jit_functions": 3
+              }
+            },
+            "wide_deform_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 6.846,
+                "jit_total_ms": 0.173,
+                "jit_gen_ms": 0.046,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.089,
+                "jit_em_ms": 0.038,
+                "run_only_ms": 6.669,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 7.742,
+                "jit_total_ms": 3.578,
+                "jit_gen_ms": 0.044,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.512,
+                "jit_em_ms": 0.021,
+                "run_only_ms": 4.164,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 4.281,
+                "jit_total_ms": 0.148,
+                "jit_gen_ms": 0.031,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.089,
+                "jit_em_ms": 0.02,
+                "run_only_ms": 4.147,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 4.148,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 4.148,
+                "jit_functions": 3
+              }
+            },
+            "hash_group_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 8.88,
+                "jit_total_ms": 0.192,
+                "jit_gen_ms": 0.059,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.097,
+                "jit_em_ms": 0.035,
+                "run_only_ms": 8.667,
+                "jit_functions": 6
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 11.067,
+                "jit_total_ms": 4.24,
+                "jit_gen_ms": 0.055,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 4.178,
+                "jit_em_ms": 0.023,
+                "run_only_ms": 6.652,
+                "jit_functions": 6
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 6.555,
+                "jit_total_ms": 0.171,
+                "jit_gen_ms": 0.053,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.094,
+                "jit_em_ms": 0.019,
+                "run_only_ms": 6.383,
+                "jit_functions": 6
+              },
+              "warm_l1_cached": {
+                "exec_ms": 6.316,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 6.316,
+                "jit_functions": 6
+              }
+            },
+            "case_branch_eval": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 5.94,
+                "jit_total_ms": 0.16,
+                "jit_gen_ms": 0.042,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.087,
+                "jit_em_ms": 0.032,
+                "run_only_ms": 5.774,
+                "jit_functions": 2
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 7.987,
+                "jit_total_ms": 3.806,
+                "jit_gen_ms": 0.041,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.749,
+                "jit_em_ms": 0.019,
+                "run_only_ms": 4.202,
+                "jit_functions": 2
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 4.19,
+                "jit_total_ms": 0.141,
+                "jit_gen_ms": 0.039,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.091,
+                "jit_em_ms": 0.017,
+                "run_only_ms": 4.036,
+                "jit_functions": 2
+              },
+              "warm_l1_cached": {
+                "exec_ms": 4.135,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 4.135,
+                "jit_functions": 2
+              }
+            },
+            "nullable_text_filter_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 6.764,
+                "jit_total_ms": 0.136,
+                "jit_gen_ms": 0.03,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.075,
+                "jit_em_ms": 0.033,
+                "run_only_ms": 6.629,
+                "jit_functions": 5
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 9.372,
+                "jit_total_ms": 3.91,
+                "jit_gen_ms": 0.03,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.861,
+                "jit_em_ms": 0.029,
+                "run_only_ms": 5.359,
+                "jit_functions": 5
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 5.151,
+                "jit_total_ms": 0.124,
+                "jit_gen_ms": 0.027,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.074,
+                "jit_em_ms": 0.023,
+                "run_only_ms": 4.995,
+                "jit_functions": 5
+              },
+              "warm_l1_cached": {
+                "exec_ms": 5.014,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 5.014,
+                "jit_functions": 5
+              }
+            },
+            "short_numeric_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 9.534,
+                "jit_total_ms": 0.152,
+                "jit_gen_ms": 0.032,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.086,
+                "jit_em_ms": 0.042,
+                "run_only_ms": 9.382,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 11.042,
+                "jit_total_ms": 3.616,
+                "jit_gen_ms": 0.027,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.571,
+                "jit_em_ms": 0.018,
+                "run_only_ms": 7.426,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 7.684,
+                "jit_total_ms": 0.124,
+                "jit_gen_ms": 0.023,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.081,
+                "jit_em_ms": 0.017,
+                "run_only_ms": 7.56,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 7.421,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 7.421,
+                "jit_functions": 3
+              }
+            },
+            "date_ts_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 5.383,
+                "jit_total_ms": 0.137,
+                "jit_gen_ms": 0.033,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.072,
+                "jit_em_ms": 0.032,
+                "run_only_ms": 5.247,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 7.187,
+                "jit_total_ms": 3.307,
+                "jit_gen_ms": 0.022,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.274,
+                "jit_em_ms": 0.016,
+                "run_only_ms": 3.88,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 3.94,
+                "jit_total_ms": 0.103,
+                "jit_gen_ms": 0.019,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.068,
+                "jit_em_ms": 0.014,
+                "run_only_ms": 3.837,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 3.902,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 3.902,
+                "jit_functions": 3
+              }
+            },
+            "text_c_extrema": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 5.643,
+                "jit_total_ms": 0.14,
+                "jit_gen_ms": 0.026,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.077,
+                "jit_em_ms": 0.034,
+                "run_only_ms": 5.496,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 8.061,
+                "jit_total_ms": 3.947,
+                "jit_gen_ms": 0.026,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.899,
+                "jit_em_ms": 0.019,
+                "run_only_ms": 4.119,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 4.169,
+                "jit_total_ms": 0.113,
+                "jit_gen_ms": 0.023,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.073,
+                "jit_em_ms": 0.016,
+                "run_only_ms": 4.06,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 4.109,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 4.109,
+                "jit_functions": 3
+              }
+            }
+          },
+          "1000000": {
+            "arith_filter_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 51.731,
+                "jit_total_ms": 0.187,
+                "jit_gen_ms": 0.059,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.095,
+                "jit_em_ms": 0.033,
+                "run_only_ms": 51.543,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 48.902,
+                "jit_total_ms": 4.308,
+                "jit_gen_ms": 0.06,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 4.23,
+                "jit_em_ms": 0.018,
+                "run_only_ms": 44.681,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 45.247,
+                "jit_total_ms": 0.197,
+                "jit_gen_ms": 0.056,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.119,
+                "jit_em_ms": 0.02,
+                "run_only_ms": 45.058,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 44.979,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 44.979,
+                "jit_functions": 3
+              }
+            },
+            "wide_deform_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 52.48,
+                "jit_total_ms": 0.183,
+                "jit_gen_ms": 0.049,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.094,
+                "jit_em_ms": 0.038,
+                "run_only_ms": 52.312,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 49.803,
+                "jit_total_ms": 3.939,
+                "jit_gen_ms": 0.044,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.886,
+                "jit_em_ms": 0.019,
+                "run_only_ms": 45.864,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 45.729,
+                "jit_total_ms": 0.183,
+                "jit_gen_ms": 0.047,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.116,
+                "jit_em_ms": 0.02,
+                "run_only_ms": 45.546,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 46.151,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 46.151,
+                "jit_functions": 3
+              }
+            },
+            "hash_group_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 75.044,
+                "jit_total_ms": 0.209,
+                "jit_gen_ms": 0.062,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.098,
+                "jit_em_ms": 0.035,
+                "run_only_ms": 74.835,
+                "jit_functions": 6
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 72.11,
+                "jit_total_ms": 4.327,
+                "jit_gen_ms": 0.048,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 4.257,
+                "jit_em_ms": 0.022,
+                "run_only_ms": 67.779,
+                "jit_functions": 6
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 67.533,
+                "jit_total_ms": 0.222,
+                "jit_gen_ms": 0.06,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.143,
+                "jit_em_ms": 0.024,
+                "run_only_ms": 67.318,
+                "jit_functions": 6
+              },
+              "warm_l1_cached": {
+                "exec_ms": 67.78,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 67.78,
+                "jit_functions": 6
+              }
+            },
+            "case_branch_eval": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 52.973,
+                "jit_total_ms": 0.211,
+                "jit_gen_ms": 0.047,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.114,
+                "jit_em_ms": 0.047,
+                "run_only_ms": 52.807,
+                "jit_functions": 2
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 51.728,
+                "jit_total_ms": 4.484,
+                "jit_gen_ms": 0.042,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 4.416,
+                "jit_em_ms": 0.026,
+                "run_only_ms": 47.244,
+                "jit_functions": 2
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 45.379,
+                "jit_total_ms": 0.193,
+                "jit_gen_ms": 0.041,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.121,
+                "jit_em_ms": 0.029,
+                "run_only_ms": 45.186,
+                "jit_functions": 2
+              },
+              "warm_l1_cached": {
+                "exec_ms": 46.321,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 46.321,
+                "jit_functions": 2
+              }
+            },
+            "nullable_text_filter_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 56.99,
+                "jit_total_ms": 0.167,
+                "jit_gen_ms": 0.031,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.097,
+                "jit_em_ms": 0.038,
+                "run_only_ms": 56.823,
+                "jit_functions": 5
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 55.919,
+                "jit_total_ms": 4.186,
+                "jit_gen_ms": 0.03,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 4.136,
+                "jit_em_ms": 0.022,
+                "run_only_ms": 51.823,
+                "jit_functions": 5
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 51.947,
+                "jit_total_ms": 0.163,
+                "jit_gen_ms": 0.03,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.109,
+                "jit_em_ms": 0.022,
+                "run_only_ms": 51.795,
+                "jit_functions": 5
+              },
+              "warm_l1_cached": {
+                "exec_ms": 51.605,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 51.605,
+                "jit_functions": 5
+              }
+            },
+            "short_numeric_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 81.76,
+                "jit_total_ms": 0.18,
+                "jit_gen_ms": 0.033,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.098,
+                "jit_em_ms": 0.046,
+                "run_only_ms": 81.58,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 79.269,
+                "jit_total_ms": 4.269,
+                "jit_gen_ms": 0.032,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 4.212,
+                "jit_em_ms": 0.025,
+                "run_only_ms": 75.162,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 79.371,
+                "jit_total_ms": 0.173,
+                "jit_gen_ms": 0.031,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.111,
+                "jit_em_ms": 0.025,
+                "run_only_ms": 79.198,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 76.777,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 76.777,
+                "jit_functions": 3
+              }
+            },
+            "date_ts_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 45.894,
+                "jit_total_ms": 0.175,
+                "jit_gen_ms": 0.036,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.099,
+                "jit_em_ms": 0.037,
+                "run_only_ms": 45.719,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 45.426,
+                "jit_total_ms": 3.894,
+                "jit_gen_ms": 0.029,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.835,
+                "jit_em_ms": 0.022,
+                "run_only_ms": 41.532,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 42.002,
+                "jit_total_ms": 0.178,
+                "jit_gen_ms": 0.03,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.122,
+                "jit_em_ms": 0.023,
+                "run_only_ms": 41.756,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 41.345,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 41.345,
+                "jit_functions": 3
+              }
+            },
+            "text_c_extrema": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 48.694,
+                "jit_total_ms": 0.177,
+                "jit_gen_ms": 0.031,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.098,
+                "jit_em_ms": 0.047,
+                "run_only_ms": 48.517,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 51.898,
+                "jit_total_ms": 4.843,
+                "jit_gen_ms": 0.026,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 4.792,
+                "jit_em_ms": 0.026,
+                "run_only_ms": 46.639,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 44.23,
+                "jit_total_ms": 0.183,
+                "jit_gen_ms": 0.026,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.13,
+                "jit_em_ms": 0.022,
+                "run_only_ms": 44.068,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 44.846,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 44.846,
+                "jit_functions": 3
+              }
+            }
+          },
+          "5000000": {
+            "arith_filter_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 263.315,
+                "jit_total_ms": 0.22,
+                "jit_gen_ms": 0.064,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.109,
+                "jit_em_ms": 0.047,
+                "run_only_ms": 263.095,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 247.305,
+                "jit_total_ms": 4.509,
+                "jit_gen_ms": 0.064,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 4.432,
+                "jit_em_ms": 0.02,
+                "run_only_ms": 243.019,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 251.329,
+                "jit_total_ms": 0.203,
+                "jit_gen_ms": 0.064,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.121,
+                "jit_em_ms": 0.025,
+                "run_only_ms": 251.057,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 236.348,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 236.348,
+                "jit_functions": 3
+              }
+            },
+            "wide_deform_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 263.269,
+                "jit_total_ms": 0.211,
+                "jit_gen_ms": 0.049,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.114,
+                "jit_em_ms": 0.047,
+                "run_only_ms": 263.058,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 231.687,
+                "jit_total_ms": 4.137,
+                "jit_gen_ms": 0.046,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 4.074,
+                "jit_em_ms": 0.02,
+                "run_only_ms": 227.55,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 226.938,
+                "jit_total_ms": 0.185,
+                "jit_gen_ms": 0.045,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.117,
+                "jit_em_ms": 0.022,
+                "run_only_ms": 226.752,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 233.838,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 233.838,
+                "jit_functions": 3
+              }
+            },
+            "hash_group_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 366.182,
+                "jit_total_ms": 0.197,
+                "jit_gen_ms": 0.063,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.097,
+                "jit_em_ms": 0.039,
+                "run_only_ms": 365.978,
+                "jit_functions": 6
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 353.831,
+                "jit_total_ms": 4.247,
+                "jit_gen_ms": 0.059,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 4.169,
+                "jit_em_ms": 0.02,
+                "run_only_ms": 349.59,
+                "jit_functions": 6
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 359.552,
+                "jit_total_ms": 0.217,
+                "jit_gen_ms": 0.056,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.134,
+                "jit_em_ms": 0.026,
+                "run_only_ms": 359.344,
+                "jit_functions": 6
+              },
+              "warm_l1_cached": {
+                "exec_ms": 348.763,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 348.763,
+                "jit_functions": 6
+              }
+            },
+            "case_branch_eval": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 246.317,
+                "jit_total_ms": 0.172,
+                "jit_gen_ms": 0.048,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.089,
+                "jit_em_ms": 0.036,
+                "run_only_ms": 246.145,
+                "jit_functions": 2
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 238.612,
+                "jit_total_ms": 4.274,
+                "jit_gen_ms": 0.043,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 4.211,
+                "jit_em_ms": 0.019,
+                "run_only_ms": 234.259,
+                "jit_functions": 2
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 228.981,
+                "jit_total_ms": 0.194,
+                "jit_gen_ms": 0.041,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.126,
+                "jit_em_ms": 0.026,
+                "run_only_ms": 228.786,
+                "jit_functions": 2
+              },
+              "warm_l1_cached": {
+                "exec_ms": 224.094,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 224.094,
+                "jit_functions": 2
+              }
+            },
+            "nullable_text_filter_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 284.918,
+                "jit_total_ms": 0.2,
+                "jit_gen_ms": 0.033,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.105,
+                "jit_em_ms": 0.05,
+                "run_only_ms": 284.718,
+                "jit_functions": 5
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 268.511,
+                "jit_total_ms": 3.879,
+                "jit_gen_ms": 0.029,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.829,
+                "jit_em_ms": 0.019,
+                "run_only_ms": 264.612,
+                "jit_functions": 5
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 263.673,
+                "jit_total_ms": 0.162,
+                "jit_gen_ms": 0.029,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.108,
+                "jit_em_ms": 0.024,
+                "run_only_ms": 263.511,
+                "jit_functions": 5
+              },
+              "warm_l1_cached": {
+                "exec_ms": 261.028,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 261.028,
+                "jit_functions": 5
+              }
+            },
+            "short_numeric_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 399.381,
+                "jit_total_ms": 0.15,
+                "jit_gen_ms": 0.032,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.082,
+                "jit_em_ms": 0.04,
+                "run_only_ms": 399.134,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 379.11,
+                "jit_total_ms": 4.083,
+                "jit_gen_ms": 0.032,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 4.029,
+                "jit_em_ms": 0.021,
+                "run_only_ms": 374.78,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 365.651,
+                "jit_total_ms": 0.161,
+                "jit_gen_ms": 0.03,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.107,
+                "jit_em_ms": 0.022,
+                "run_only_ms": 365.494,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 379.182,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 379.182,
+                "jit_functions": 3
+              }
+            },
+            "date_ts_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 214.783,
+                "jit_total_ms": 0.146,
+                "jit_gen_ms": 0.035,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.076,
+                "jit_em_ms": 0.035,
+                "run_only_ms": 214.63,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 197.349,
+                "jit_total_ms": 3.655,
+                "jit_gen_ms": 0.03,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.607,
+                "jit_em_ms": 0.018,
+                "run_only_ms": 193.694,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 193.714,
+                "jit_total_ms": 0.177,
+                "jit_gen_ms": 0.03,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.111,
+                "jit_em_ms": 0.028,
+                "run_only_ms": 193.561,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 197.405,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 197.405,
+                "jit_functions": 3
+              }
+            },
+            "text_c_extrema": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 226.955,
+                "jit_total_ms": 0.152,
+                "jit_gen_ms": 0.03,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.082,
+                "jit_em_ms": 0.038,
+                "run_only_ms": 226.801,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 208.772,
+                "jit_total_ms": 3.755,
+                "jit_gen_ms": 0.026,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.711,
+                "jit_em_ms": 0.02,
+                "run_only_ms": 204.544,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 206.19,
+                "jit_total_ms": 0.158,
+                "jit_gen_ms": 0.025,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.11,
+                "jit_em_ms": 0.022,
+                "run_only_ms": 206.031,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 207.518,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 207.518,
+                "jit_functions": 3
+              }
+            }
+          }
+        }
+      },
+      "llvmjit": {
+        "available": false
+      },
+      "summary": {
+        "10000": {
+          "jit_off_total_ms": 5.96,
+          "warpjit_nocache_total_ms": 33.82,
+          "warpjit_nocache_jit_ms": 29.42,
+          "warpjit_zygote_total_ms": 5.32,
+          "warpjit_zygote_jit_ms": 1.1,
+          "warpjit_l1_total_ms": 4.07,
+          "warpjit_l1_jit_ms": 0.0,
+          "speedup_nocache_vs_off": 0.18,
+          "speedup_zygote_vs_off": 1.12,
+          "speedup_l1_vs_off": 1.46
+        },
+        "100000": {
+          "jit_off_total_ms": 58.62,
+          "warpjit_nocache_total_ms": 70.63,
+          "warpjit_nocache_jit_ms": 30.36,
+          "warpjit_zygote_total_ms": 40.38,
+          "warpjit_zygote_jit_ms": 1.09,
+          "warpjit_l1_total_ms": 39.19,
+          "warpjit_l1_jit_ms": 0.0,
+          "speedup_nocache_vs_off": 0.83,
+          "speedup_zygote_vs_off": 1.45,
+          "speedup_l1_vs_off": 1.5
+        },
+        "1000000": {
+          "jit_off_total_ms": 581.0,
+          "warpjit_nocache_total_ms": 455.06,
+          "warpjit_nocache_jit_ms": 34.25,
+          "warpjit_zygote_total_ms": 421.44,
+          "warpjit_zygote_jit_ms": 1.49,
+          "warpjit_l1_total_ms": 419.8,
+          "warpjit_l1_jit_ms": 0.0,
+          "speedup_nocache_vs_off": 1.28,
+          "speedup_zygote_vs_off": 1.38,
+          "speedup_l1_vs_off": 1.38
+        },
+        "5000000": {
+          "jit_off_total_ms": 2906.5,
+          "warpjit_nocache_total_ms": 2125.18,
+          "warpjit_nocache_jit_ms": 32.54,
+          "warpjit_zygote_total_ms": 2096.03,
+          "warpjit_zygote_jit_ms": 1.46,
+          "warpjit_l1_total_ms": 2088.18,
+          "warpjit_l1_jit_ms": 0.0,
+          "speedup_nocache_vs_off": 1.37,
+          "speedup_zygote_vs_off": 1.39,
+          "speedup_l1_vs_off": 1.39
+        }
+      }
+    },
+    "stock": {
+      "warpjit": {
+        "available": true,
+        "regime": "stock",
+        "scales": {
+          "10000": {
+            "arith_filter_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 0.858,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.858,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 0.712,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.712,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 0.712,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.712,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 0.712,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.712,
+                "jit_functions": 0
+              }
+            },
+            "wide_deform_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 0.74,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.74,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 0.604,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.604,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 0.614,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.614,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 0.607,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.607,
+                "jit_functions": 0
+              }
+            },
+            "hash_group_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 1.144,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 1.144,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 0.995,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.995,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 1.005,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 1.005,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 0.986,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.986,
+                "jit_functions": 0
+              }
+            },
+            "case_branch_eval": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 0.766,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.766,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 0.642,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.642,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 0.642,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.642,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 0.603,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.603,
+                "jit_functions": 0
+              }
+            },
+            "nullable_text_filter_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 0.766,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.766,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 0.636,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.636,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 0.661,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.661,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 0.637,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.637,
+                "jit_functions": 0
+              }
+            },
+            "short_numeric_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 1.299,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 1.299,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 1.255,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 1.255,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 1.145,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 1.145,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 1.19,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 1.19,
+                "jit_functions": 0
+              }
+            },
+            "date_ts_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 0.605,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.605,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 0.5,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.5,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 0.495,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.495,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 0.499,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.499,
+                "jit_functions": 0
+              }
+            },
+            "text_c_extrema": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 0.616,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.616,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 0.512,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.512,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 0.536,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.536,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 0.531,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 0.531,
+                "jit_functions": 0
+              }
+            }
+          },
+          "100000": {
+            "arith_filter_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 8.469,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 8.469,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 7.049,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 7.049,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 7.14,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 7.14,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 7.123,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 7.123,
+                "jit_functions": 0
+              }
+            },
+            "wide_deform_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 6.798,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 6.798,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 5.71,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 5.71,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 5.944,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 5.944,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 5.747,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 5.747,
+                "jit_functions": 0
+              }
+            },
+            "hash_group_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 10.727,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 10.727,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 9.578,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 9.578,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 9.916,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 9.916,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 9.691,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 9.691,
+                "jit_functions": 0
+              }
+            },
+            "case_branch_eval": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 6.872,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 6.872,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 6.339,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 6.339,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 6.369,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 6.369,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 6.312,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 6.312,
+                "jit_functions": 0
+              }
+            },
+            "nullable_text_filter_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 7.101,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 7.101,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 6.796,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 6.796,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 6.859,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 6.859,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 6.47,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 6.47,
+                "jit_functions": 0
+              }
+            },
+            "short_numeric_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 13.728,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 13.728,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 11.603,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 11.603,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 10.874,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 10.874,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 11.324,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 11.324,
+                "jit_functions": 0
+              }
+            },
+            "date_ts_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 5.283,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 5.283,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 4.851,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 4.851,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 4.881,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 4.881,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 4.749,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 4.749,
+                "jit_functions": 0
+              }
+            },
+            "text_c_extrema": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 6.896,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 6.896,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 5.085,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 5.085,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 5.445,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 5.445,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 5.202,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 5.202,
+                "jit_functions": 0
+              }
+            }
+          },
+          "1000000": {
+            "arith_filter_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 81.462,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 81.462,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 74.159,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 74.159,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 74.216,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 74.216,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 73.572,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 73.572,
+                "jit_functions": 0
+              }
+            },
+            "wide_deform_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 68.121,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 68.121,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 60.249,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 60.249,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 61.58,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 61.58,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 60.631,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 60.631,
+                "jit_functions": 0
+              }
+            },
+            "hash_group_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 106.378,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 106.378,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 102.09,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 102.09,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 102.612,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 102.612,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 100.845,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 100.845,
+                "jit_functions": 0
+              }
+            },
+            "case_branch_eval": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 70.674,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 70.674,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 65.454,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 65.454,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 62.273,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 62.273,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 65.535,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 65.535,
+                "jit_functions": 0
+              }
+            },
+            "nullable_text_filter_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 69.099,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 69.099,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 63.598,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 63.598,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 66.624,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 66.624,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 63.804,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 63.804,
+                "jit_functions": 0
+              }
+            },
+            "short_numeric_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 121.347,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 121.347,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 112.95,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 112.95,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 113.612,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 113.612,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 118.337,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 118.337,
+                "jit_functions": 0
+              }
+            },
+            "date_ts_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 53.161,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 53.161,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 51.99,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 51.99,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 50.575,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 50.575,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 49.933,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 49.933,
+                "jit_functions": 0
+              }
+            },
+            "text_c_extrema": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 55.429,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 55.429,
+                "jit_functions": 0
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 55.776,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 55.776,
+                "jit_functions": 0
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 55.898,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 55.898,
+                "jit_functions": 0
+              },
+              "warm_l1_cached": {
+                "exec_ms": 55.964,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 55.964,
+                "jit_functions": 0
+              }
+            }
+          },
+          "5000000": {
+            "arith_filter_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 355.484,
+                "jit_total_ms": 0.205,
+                "jit_gen_ms": 0.053,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.115,
+                "jit_em_ms": 0.037,
+                "run_only_ms": 355.285,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 320.56,
+                "jit_total_ms": 4.754,
+                "jit_gen_ms": 0.054,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 4.681,
+                "jit_em_ms": 0.021,
+                "run_only_ms": 315.806,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 316.064,
+                "jit_total_ms": 0.207,
+                "jit_gen_ms": 0.055,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.128,
+                "jit_em_ms": 0.023,
+                "run_only_ms": 315.857,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 311.739,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 311.739,
+                "jit_functions": 3
+              }
+            },
+            "wide_deform_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 309.598,
+                "jit_total_ms": 0.326,
+                "jit_gen_ms": 0.046,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.237,
+                "jit_em_ms": 0.041,
+                "run_only_ms": 309.392,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 275.997,
+                "jit_total_ms": 4.403,
+                "jit_gen_ms": 0.043,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 4.338,
+                "jit_em_ms": 0.021,
+                "run_only_ms": 271.594,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 296.919,
+                "jit_total_ms": 0.213,
+                "jit_gen_ms": 0.045,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.144,
+                "jit_em_ms": 0.025,
+                "run_only_ms": 296.724,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 277.982,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 277.982,
+                "jit_functions": 3
+              }
+            },
+            "hash_group_agg": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 456.564,
+                "jit_total_ms": 0.26,
+                "jit_gen_ms": 0.06,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.156,
+                "jit_em_ms": 0.039,
+                "run_only_ms": 456.361,
+                "jit_functions": 6
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 438.62,
+                "jit_total_ms": 4.545,
+                "jit_gen_ms": 0.067,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 4.392,
+                "jit_em_ms": 0.024,
+                "run_only_ms": 434.057,
+                "jit_functions": 6
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 419.819,
+                "jit_total_ms": 0.228,
+                "jit_gen_ms": 0.06,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.139,
+                "jit_em_ms": 0.027,
+                "run_only_ms": 419.572,
+                "jit_functions": 6
+              },
+              "warm_l1_cached": {
+                "exec_ms": 420.978,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 420.978,
+                "jit_functions": 6
+              }
+            },
+            "case_branch_eval": {
+              "kind": "dense",
+              "fresh_backend": {
+                "exec_ms": 315.525,
+                "jit_total_ms": 0.218,
+                "jit_gen_ms": 0.039,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.138,
+                "jit_em_ms": 0.041,
+                "run_only_ms": 315.345,
+                "jit_functions": 2
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 267.291,
+                "jit_total_ms": 4.407,
+                "jit_gen_ms": 0.042,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 4.346,
+                "jit_em_ms": 0.02,
+                "run_only_ms": 262.884,
+                "jit_functions": 2
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 278.699,
+                "jit_total_ms": 0.194,
+                "jit_gen_ms": 0.037,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.134,
+                "jit_em_ms": 0.023,
+                "run_only_ms": 278.448,
+                "jit_functions": 2
+              },
+              "warm_l1_cached": {
+                "exec_ms": 266.699,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 266.699,
+                "jit_functions": 2
+              }
+            },
+            "nullable_text_filter_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 347.001,
+                "jit_total_ms": 0.203,
+                "jit_gen_ms": 0.028,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.14,
+                "jit_em_ms": 0.039,
+                "run_only_ms": 342.792,
+                "jit_functions": 5
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 316.497,
+                "jit_total_ms": 3.926,
+                "jit_gen_ms": 0.025,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.88,
+                "jit_em_ms": 0.021,
+                "run_only_ms": 312.455,
+                "jit_functions": 5
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 334.64,
+                "jit_total_ms": 0.182,
+                "jit_gen_ms": 0.025,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.129,
+                "jit_em_ms": 0.025,
+                "run_only_ms": 334.458,
+                "jit_functions": 5
+              },
+              "warm_l1_cached": {
+                "exec_ms": 330.785,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 330.785,
+                "jit_functions": 5
+              }
+            },
+            "short_numeric_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 573.693,
+                "jit_total_ms": 0.201,
+                "jit_gen_ms": 0.027,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.136,
+                "jit_em_ms": 0.038,
+                "run_only_ms": 569.824,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 556.506,
+                "jit_total_ms": 3.879,
+                "jit_gen_ms": 0.026,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.833,
+                "jit_em_ms": 0.021,
+                "run_only_ms": 552.628,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 561.947,
+                "jit_total_ms": 0.202,
+                "jit_gen_ms": 0.028,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.149,
+                "jit_em_ms": 0.024,
+                "run_only_ms": 561.745,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 542.662,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 542.662,
+                "jit_functions": 3
+              }
+            },
+            "date_ts_agg": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 253.843,
+                "jit_total_ms": 0.164,
+                "jit_gen_ms": 0.035,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.091,
+                "jit_em_ms": 0.038,
+                "run_only_ms": 250.972,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 239.402,
+                "jit_total_ms": 3.922,
+                "jit_gen_ms": 0.031,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 3.861,
+                "jit_em_ms": 0.02,
+                "run_only_ms": 235.48,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 241.958,
+                "jit_total_ms": 0.175,
+                "jit_gen_ms": 0.032,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.12,
+                "jit_em_ms": 0.025,
+                "run_only_ms": 241.781,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 240.856,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 240.856,
+                "jit_functions": 3
+              }
+            },
+            "text_c_extrema": {
+              "kind": "mixed",
+              "fresh_backend": {
+                "exec_ms": 277.526,
+                "jit_total_ms": 0.161,
+                "jit_gen_ms": 0.029,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.088,
+                "jit_em_ms": 0.043,
+                "run_only_ms": 275.756,
+                "jit_functions": 3
+              },
+              "cold_compile_nocache": {
+                "exec_ms": 262.788,
+                "jit_total_ms": 4.369,
+                "jit_gen_ms": 0.026,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 4.319,
+                "jit_em_ms": 0.025,
+                "run_only_ms": 258.419,
+                "jit_functions": 3
+              },
+              "zygote_shared_cache": {
+                "exec_ms": 254.225,
+                "jit_total_ms": 0.167,
+                "jit_gen_ms": 0.026,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.117,
+                "jit_em_ms": 0.024,
+                "run_only_ms": 254.058,
+                "jit_functions": 3
+              },
+              "warm_l1_cached": {
+                "exec_ms": 254.88,
+                "jit_total_ms": 0.0,
+                "jit_gen_ms": 0.0,
+                "jit_inlining_ms": 0.0,
+                "jit_opt_ms": 0.0,
+                "jit_em_ms": 0.0,
+                "run_only_ms": 254.88,
+                "jit_functions": 3
+              }
+            }
+          }
+        }
+      },
+      "llvmjit": {
+        "available": false
+      },
+      "summary": {
+        "10000": {
+          "jit_off_total_ms": 5.96,
+          "warpjit_nocache_total_ms": 5.86,
+          "warpjit_nocache_jit_ms": 0.0,
+          "warpjit_zygote_total_ms": 5.81,
+          "warpjit_zygote_jit_ms": 0.0,
+          "warpjit_l1_total_ms": 5.76,
+          "warpjit_l1_jit_ms": 0.0,
+          "speedup_nocache_vs_off": 1.02,
+          "speedup_zygote_vs_off": 1.03,
+          "speedup_l1_vs_off": 1.03
+        },
+        "100000": {
+          "jit_off_total_ms": 58.62,
+          "warpjit_nocache_total_ms": 57.01,
+          "warpjit_nocache_jit_ms": 0.0,
+          "warpjit_zygote_total_ms": 57.43,
+          "warpjit_zygote_jit_ms": 0.0,
+          "warpjit_l1_total_ms": 56.62,
+          "warpjit_l1_jit_ms": 0.0,
+          "speedup_nocache_vs_off": 1.03,
+          "speedup_zygote_vs_off": 1.02,
+          "speedup_l1_vs_off": 1.04
+        },
+        "1000000": {
+          "jit_off_total_ms": 581.0,
+          "warpjit_nocache_total_ms": 586.27,
+          "warpjit_nocache_jit_ms": 0.0,
+          "warpjit_zygote_total_ms": 587.39,
+          "warpjit_zygote_jit_ms": 0.0,
+          "warpjit_l1_total_ms": 588.62,
+          "warpjit_l1_jit_ms": 0.0,
+          "speedup_nocache_vs_off": 0.99,
+          "speedup_zygote_vs_off": 0.99,
+          "speedup_l1_vs_off": 0.99
+        },
+        "5000000": {
+          "jit_off_total_ms": 2906.5,
+          "warpjit_nocache_total_ms": 2677.66,
+          "warpjit_nocache_jit_ms": 34.21,
+          "warpjit_zygote_total_ms": 2704.27,
+          "warpjit_zygote_jit_ms": 1.57,
+          "warpjit_l1_total_ms": 2646.58,
+          "warpjit_l1_jit_ms": 0.0,
+          "speedup_nocache_vs_off": 1.09,
+          "speedup_zygote_vs_off": 1.07,
+          "speedup_l1_vs_off": 1.1
+        }
+      }
+    }
+  }
+}

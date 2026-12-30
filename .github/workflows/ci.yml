@@ -130,8 +130,8 @@ jobs:
           test -f "${STAGE}${PKGLIB}/pg_warp.${{ matrix.lib_ext }}"
           test -f "${STAGE}${SHAREDIR}/extension/pg_warp.control"
           test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.6.1.sql"
-          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.6.3.sql"
-          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.6.2--0.6.3.sql"
+          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.7.0.sql"
+          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.6.3--0.7.0.sql"
           make PG_CONFIG="${PG_BIN_DIR}/pg_config" DESTDIR="${STAGE}" uninstall
           test ! -f "${STAGE}${PKGLIB}/pg_warp.${{ matrix.lib_ext }}"
 
@@ -146,12 +146,13 @@ jobs:
             ! otool -L build/warpjit.dylib build/pg_warp.dylib | grep -E "libwarpdb|libwarpcc"
           fi
 
-      - name: Run all 8 test suites (including v0.5 hardening, v0.6 features, & v0.6.1 red-team)
+      - name: Run all 9 test suites (including v0.5 hardening, v0.6 features, v0.6.1 red-team, & v0.7 perf tracks)
         shell: bash
         run: |
           set -euo pipefail
           PY=/tmp/pgwarp_venv/bin/python
           "$PY" tests/test_warpjit_correctness.py
+          "$PY" tests/test_v0_7_perf_tracks.py
           "$PY" tests/test_pg_warp_bridge.py
           "$PY" tests/test_incremental_sync.py
           "$PY" tests/test_deparse_coverage.py
@@ -201,6 +202,7 @@ jobs:
           export ASAN_OPTIONS="detect_leaks=0:verify_asan_link_order=0:halt_on_error=1:print_stacktrace=1"
           export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
           python3 tests/test_warpjit_correctness.py
+          python3 tests/test_v0_7_perf_tracks.py
           python3 tests/test_pg_warp_bridge.py
           python3 tests/test_v0_5_redteam_hardening.py
           python3 tests/test_v0_6_features.py
@@ -255,14 +257,14 @@ jobs:
           PY=/tmp/pgwarp_venv/bin/python
           mkdir -p bench-out /tmp/tpch_sf1
           "$PY" bench/export_tpch_sf1_data.py --out-dir /tmp/tpch_sf1
-          "$PY" bench/run_warpjit_bench.py --out bench-out/v0_6_warpjit_linux_x64.json --version 0.6.3
-          "$PY" bench/run_tpch_22_bench.py --data-dir /tmp/tpch_sf1 --out-json bench-out/v0_6_tpch_linux_x64.json --label linux_x86_64 --version 0.6.3
-          "$PY" bench/run_incremental_bench.py --out-json bench-out/v0_6_incremental_linux_x64.json --label linux_x86_64 --version 0.6.3
+          "$PY" bench/run_warpjit_bench.py --out bench-out/v0_7_warpjit_linux_x64.json --version 0.7.0
+          "$PY" bench/run_tpch_22_bench.py --data-dir /tmp/tpch_sf1 --out-json bench-out/v0_7_tpch_linux_x64.json --label linux_x86_64 --version 0.7.0
+          "$PY" bench/run_incremental_bench.py --out-json bench-out/v0_7_incremental_linux_x64.json --label linux_x86_64 --version 0.7.0
           ls -lh bench-out/
 
       - name: Upload native x86_64 benchmark artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: v0_6_2_bench_linux_x64
-          path: bench-out/v0_6_*_linux_x64.json
+          name: v0_7_0_bench_linux_x64
+          path: bench-out/v0_7_*_linux_x64.json
           retention-days: 14

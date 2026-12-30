@@ -10,9 +10,93 @@
 
 #include "warpjit_abi.h"
 
+#include "catalog/pg_collation.h"
 #include "catalog/pg_collation_d.h"
+#include "catalog/pg_database.h"
+#include "miscadmin.h"
+#include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
+#include "utils/syscache.h"
+
+static bool
+warpjit_locale_str_is_c_order(const char *loc)
+{
+    if (!loc || !loc[0])
+        return false;
+    return strcmp(loc, "C") == 0 ||
+           strcmp(loc, "POSIX") == 0 ||
+           strcmp(loc, "C.UTF-8") == 0 ||
+           strcmp(loc, "C.utf8") == 0;
+}
+
+/* Public-catalog C/POSIX/C.UTF-8 bytewise collation check across PG 16/17/18
+ * with zero ICU header dependency. Never returns true for locale-ordered collations. */
+static bool
+warpjit_collation_is_c(Oid collid)
+{
+    if (!OidIsValid(collid))
+        return false;
+    if (collid == C_COLLATION_OID)
+        return true;
+
+    if (collid == DEFAULT_COLLATION_OID)
+    {
+        HeapTuple tup = SearchSysCache1(DATABASEOID, ObjectIdGetDatum(MyDatabaseId));
+        if (!HeapTupleIsValid(tup))
+            return false;
+        Form_pg_database db = (Form_pg_database) GETSTRUCT(tup);
+        char             prov = db->datlocprovider;
+        bool             ok = false;
+
+#ifdef COLLPROVIDER_BUILTIN
+        if (prov == COLLPROVIDER_BUILTIN)
+            ok = true;
+#endif
+        if (!ok && prov == COLLPROVIDER_LIBC)
+        {
+            bool  isnull = false;
+            Datum d = SysCacheGetAttr(DATABASEOID, tup, Anum_pg_database_datcollate, &isnull);
+            if (!isnull)
+            {
+                char *cs = TextDatumGetCString(d);
+                ok = warpjit_locale_str_is_c_order(cs);
+                pfree(cs);
+            }
+        }
+        ReleaseSysCache(tup);
+        return ok;
+    }
+
+    HeapTuple tup = SearchSysCache1(COLLOID, ObjectIdGetDatum(collid));
+    if (!HeapTupleIsValid(tup))
+        return false;
+    Form_pg_collation form = (Form_pg_collation) GETSTRUCT(tup);
+    bool              ok = false;
+
+    if (form->collisdeterministic)
+    {
+#ifdef COLLPROVIDER_BUILTIN
+        if (form->collprovider == COLLPROVIDER_BUILTIN)
+            ok = true;
+#endif
+        if (!ok && form->collprovider == COLLPROVIDER_LIBC)
+        {
+            bool  isnull = false;
+            Datum d = SysCacheGetAttr(COLLOID, tup, Anum_pg_collation_collcollate, &isnull);
+            if (!isnull)
+            {
+                char *cs = TextDatumGetCString(d);
+                ok = warpjit_locale_str_is_c_order(cs);
+                pfree(cs);
+            }
+            if (!ok)
+                ok = warpjit_locale_str_is_c_order(NameStr(form->collname));
+        }
+    }
+    ReleaseSysCache(tup);
+    return ok;
+}
 
 static bool
 warpjit_collation_is_deterministic(Oid collid)
@@ -1078,6 +1162,12 @@ warpjit_op_can_inline_agg_trans(Oid transfn_oid, bool is_strict_byval, bool is_n
             case F_FLOAT4SMALLER:
             case F_FLOAT8LARGER:
             case F_FLOAT8SMALLER:
+            case F_DATE_LARGER:
+            case F_DATE_SMALLER:
+            case F_TIMESTAMP_LARGER:
+            case F_TIMESTAMP_SMALLER:
+            case F_TIMESTAMPTZ_LARGER:
+            case F_TIMESTAMPTZ_SMALLER:
                 return true;
             default:
                 return false;
@@ -1149,6 +1239,12 @@ warpjit_op_emit_agg_trans(
         case F_FLOAT4SMALLER:
         case F_FLOAT8LARGER:
         case F_FLOAT8SMALLER:
+        case F_DATE_LARGER:
+        case F_DATE_SMALLER:
+        case F_TIMESTAMP_LARGER:
+        case F_TIMESTAMP_SMALLER:
+        case F_TIMESTAMPTZ_LARGER:
+        case F_TIMESTAMPTZ_SMALLER:
         {
             char a0[64], a1[64], rv[64], rn[64];
             snprintf(a0, sizeof(a0), "RD(Datum, pg_%d, OFF_PG_TVAL)", stepno);
@@ -1157,6 +1253,72 @@ warpjit_op_emit_agg_trans(
             snprintf(rn, sizeof(rn), "RD(u8, pg_%d, OFF_PG_TNULL)", stepno);
             return warpjit_op_emit_func(b, transfn_oid, 2, a0, a1, rv, rn, stepno, false);
         }
+        default:
+            return false;
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Public-ABI pass-by-ref extrema fast path (MIN/MAX on NUMERIC and C/POSIX TEXT)
+ * ------------------------------------------------------------------------- */
+bool
+warpjit_op_can_inline_byref_extrema(Oid transfn_oid, Oid collation)
+{
+    if (!warpjit_guc_inline_ops)
+        return false;
+
+    switch (transfn_oid)
+    {
+        case F_NUMERIC_SMALLER:
+        case F_NUMERIC_LARGER:
+            return true;
+        case F_TEXT_SMALLER:
+        case F_TEXT_LARGER:
+            return warpjit_collation_is_c(collation);
+        default:
+            return false;
+    }
+}
+
+bool
+warpjit_op_emit_byref_extrema_guard(
+    WarpJitBuf *b,
+    Oid         transfn_oid,
+    int         stepno)
+{
+    switch (transfn_oid)
+    {
+        case F_NUMERIC_SMALLER:
+        case F_NUMERIC_LARGER:
+            /* Keep cur when strictly better, or equal with identical dscale (matching PG
+             * numeric_smaller/larger returning arg on cmp == 0). NaN/Inf/long/TOAST
+             * returns 0 and executes PostgreSQL's exact slow path. */
+            warpjit_buf_printf(b,
+                "      Datum cur_%d = RD(Datum, pg_%d, OFF_PG_TVAL);\n"
+                "      Datum arg_%d = RD(Datum, fc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL);\n"
+                "      if (__builtin_expect(wj_num_short_keep_extrema(cur_%d, arg_%d, %d), 1)) {\n"
+                "      } else {\n",
+                stepno, stepno,
+                stepno, stepno,
+                stepno, stepno, (transfn_oid == F_NUMERIC_LARGER) ? 1 : 0);
+            return true;
+
+        case F_TEXT_SMALLER:
+        case F_TEXT_LARGER:
+            /* Under C/POSIX collation, cmp == 0 means byte-for-byte identical strings. */
+            warpjit_buf_printf(b,
+                "      Datum cur_%d = RD(Datum, pg_%d, OFF_PG_TVAL);\n"
+                "      Datum arg_%d = RD(Datum, fc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL);\n"
+                "      i32 cmp_%d = 0;\n"
+                "      if (__builtin_expect(wj_text_cmp_fast(cur_%d, arg_%d, &cmp_%d) && (cmp_%d %s 0), 1)) {\n"
+                "      } else {\n",
+                stepno, stepno,
+                stepno, stepno,
+                stepno,
+                stepno, stepno, stepno, stepno,
+                (transfn_oid == F_TEXT_LARGER) ? ">=" : "<=");
+            return true;
+
         default:
             return false;
     }

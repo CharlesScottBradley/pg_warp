@@ -80,6 +80,18 @@ MIXED_WORKLOADS = [
         "FROM {tbl_mix} "
         "WHERE price >= 10.00 AND tax IS NOT NULL;",
     ),
+    (
+        "date_ts_agg",
+        "SELECT count(*), min(ev_date), max(ev_date), min(ev_ts), max(ev_ts) "
+        "FROM {tbl_ext} "
+        "WHERE ev_date >= DATE '2020-01-15';",
+    ),
+    (
+        "text_c_extrema",
+        "SELECT count(*), min(code COLLATE \"C\"), max(code COLLATE \"C\") "
+        "FROM {tbl_ext} "
+        "WHERE ev_date >= DATE '2020-01-15';",
+    ),
 ]
 
 
@@ -88,6 +100,7 @@ def setup_tables(pg: EphemeralPG, scales: list[int]) -> None:
     for n in scales:
         tbl = f"t_bench_{n}"
         tbl_mix = f"t_mix_{n}"
+        tbl_ext = f"t_ext_{n}"
         parts.append(
             f"""
             CREATE UNLOGGED TABLE {tbl} (
@@ -141,6 +154,22 @@ def setup_tables(pg: EphemeralPG, scales: list[int]) -> None:
             FROM generate_series(1, {n}) g;
             VACUUM FREEZE {tbl_mix};
             ANALYZE {tbl_mix};
+
+            CREATE UNLOGGED TABLE {tbl_ext} (
+                id      int4 NOT NULL,
+                ev_date date NOT NULL,
+                ev_ts   timestamp NOT NULL,
+                code    text NOT NULL
+            );
+            INSERT INTO {tbl_ext}
+            SELECT
+                g,
+                DATE '2020-01-01' + ((g * 37) % 1000),
+                TIMESTAMP '2020-01-01 00:00:00' + (((g * 97) % 864000) || ' seconds')::interval,
+                'K' || lpad(((g * 131) % 99991)::text, 6, '0')
+            FROM generate_series(1, {n}) g;
+            VACUUM FREEZE {tbl_ext};
+            ANALYZE {tbl_ext};
             """
         )
     pg.psql("\n".join(parts))
@@ -292,7 +321,10 @@ def run_provider_suite(
 
         setup_tables(pg, scales)
         for n in scales:
-            pg.psql(f"SET jit = off; SELECT count(*) FROM t_bench_{n}; SELECT count(*) FROM t_mix_{n};")
+            pg.psql(
+                f"SET jit = off; SELECT count(*) FROM t_bench_{n}; "
+                f"SELECT count(*) FROM t_mix_{n}; SELECT count(*) FROM t_ext_{n};"
+            )
 
         out["available"] = True
         out["regime"] = regime
@@ -304,8 +336,9 @@ def run_provider_suite(
             out["scales"][sk] = {}
             tbl = f"t_bench_{n}"
             tbl_mix = f"t_mix_{n}"
+            tbl_ext = f"t_ext_{n}"
             for wname, tmpl, wkind in all_workloads:
-                sql = tmpl.format(tbl=tbl, tbl_mix=tbl_mix)
+                sql = tmpl.format(tbl=tbl, tbl_mix=tbl_mix, tbl_ext=tbl_ext)
                 if provider == "off":
                     warm = measure_warm_session(pg, sess_sql, sql, warmup=1, trials=warm_trials)
                     out["scales"][sk][wname] = {"kind": wkind, "warm": warm, "cold_compile": warm, "fresh_backend": warm}

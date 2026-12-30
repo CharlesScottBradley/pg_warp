@@ -191,7 +191,7 @@ def main() -> None:
     libdir = "" if args.installed else str(root / "build")
     extdir = "" if args.installed else str(root)
 
-    print("pg_warp v0.6.3 live demo")
+    print("pg_warp v0.7.0 live demo")
     print("=" * 64)
 
     # 1. Standalone warpjit vs llvmjit vs jit=off
