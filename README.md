@@ -5,7 +5,7 @@ PostgreSQL ships with an LLVM JIT compiler (`llvmjit.so`) that takes 28 to 91 ms
 `pg_warp` pairs two independent shared libraries for **PostgreSQL 16, 17, and 18** across **Apple Silicon macOS, ARM64 Linux, and x86_64 Linux**, targeting both expression JIT compilation latency and analytical query throughput with zero patches to PostgreSQL core and zero hard link dependencies:
 
 1. **`warpjit` (`warpjit.dylib` / `warpjit.so`)**: a standalone drop-in PostgreSQL `jit_provider` backed by `libwarpcc` (the W^X in-process C23/C++23 JIT library from `warpcc v0.4.0`, an independent MIT fork of Rysana's FTLC 0.5.10 compiler). It compiles PostgreSQL `ExprState` programs, 4-way load-grouped `__restrict` fixed-offset tuple deformers, function-entry hoisted tuple slot pointers, inline `CurrentMemoryContext` switching, short-header `NUMERIC` (unified 2-slot `+`, stack-buffered non-escaping `+`/`-`/`*`, comparisons, and `MIN`/`MAX` extrema fast paths), `UUID`, `DATE`, `TIMESTAMP`/`TIMESTAMPTZ` (including inline `MIN`/`MAX` transitions), and `C`/`POSIX` `TEXT` extrema fast paths as zero-header C23 in 3.3 to 7.9 ms uncached, reloads from the shared zygote in 0.07 to 0.62 ms, and hits the backend L1 LRU cache in 0.00 ms. It has zero dependency on `libwarpdb`, shared-memory mirror state, or logical decoding.
-2. **`pg_warp` (`pg_warp.dylib` / `pg_warp.so`)**: a PostgreSQL 16/17/18 extension (SQL schema `warp`, since PostgreSQL reserves `pg_` for system catalogs) providing a shared postmaster C23 compiler zygote (`pg_warp_zygote`), incremental columnar mirrors for regular and declarative partitioned tables (`pg_warp_sync` BackgroundWorker + native logical decoding output plugin + zero-config `replica` PK-delta fallback), a bidirectional Apache Arrow C Data Interface bridge into `libwarpdb` (`WarpDB v2.3.2`), hybrid mirrored-plus-unmirrored heap joins, Parquet/Delta/Iceberg table functions and atomic read-only Parquet export, crash-safe shared-memory concurrency admission and memory/spill guardrails, lock-free telemetry and a mirror advisor, superuser-gated C++23 UDF registration, non-signal query cancellation (`statement_timeout` and `pg_cancel_backend()` via `warpdb_cancel()`), and cost-based `CustomScan (WarpDB)` routing (`pg_warp.min_cost = 100.0` default) with semantic deparser certification and silent native fallback.
+2. **`pg_warp` (`pg_warp.dylib` / `pg_warp.so`)**: a PostgreSQL 16/17/18 extension (SQL schema `warp`, since PostgreSQL reserves `pg_` for system catalogs) providing a shared postmaster C23 compiler zygote (`pg_warp_zygote`), incremental columnar mirrors for regular and declarative partitioned tables (`pg_warp_sync` BackgroundWorker + native logical decoding output plugin + zero-config `replica` PK-delta fallback), a bidirectional Apache Arrow C Data Interface bridge into `libwarpdb` (`WarpDB v2.4.1`), hybrid mirrored-plus-unmirrored heap joins, Parquet/Delta/Iceberg table functions and atomic read-only Parquet export, crash-safe shared-memory concurrency admission and memory/spill guardrails, lock-free telemetry and a mirror advisor, superuser-gated C++23 UDF registration, non-signal query cancellation (`statement_timeout` and `pg_cancel_backend()` via `warpdb_cancel()`), and cost-based `CustomScan (WarpDB)` routing (`pg_warp.min_cost = 100.0` default) with semantic deparser certification and silent native fallback.
 
 ![pg_warp v0.6.0 3-platform benchmark summary](docs/pg_warp_v0_6_benchmarks.png)
 
@@ -91,18 +91,18 @@ PostgreSQL 16 / 17 / 18 Backend
         +-- pg_warp_deparse.c + pg_warp_planner.c (certified AST deparser, hybrid joins, native fallback)
 ```
 
-### Design Invariants (v0.7.2)
+### Design Invariants (v0.7.3)
 
 - **Hybrid mirrored + projected unmirrored joins with silent native fallback**: analytical queries that join mirrored fact tables with small unmirrored lookup tables (or scan unmirrored tables directly when `pg_warp.direct_scan = on`, excluding system catalogs and internal `warp.*` tables) project only referenced columns under the active MVCC snapshot, register them as transient `__pg_heap_<oid>` tables, and unregister them in `PG_FINALLY`. Unprojected unsupported columns (such as `bytea`) do not block acceleration. If a stale `reltuples` estimate hides a table exceeding `pg_warp.hybrid_heap_max_rows`, or if a scanned row holds an unsupported special value (`DATE`/`TIMESTAMP` infinity, `NUMERIC` `NaN`/`Infinity`, or a multi-dimensional array), execution switches silently to the embedded native PostgreSQL subplan inside `cscan->custom_plans`.
 - **Certified SQL semantics**: the deparser certifies collations (via `pg_database` and `pg_collation` catalogs without ICU header coupling), `PG_CATALOG_NAMESPACE` operators and default B-tree sort operators, `ONLY`/`INHERITS`, `securityQuals`/`checkAsUser` RLS contexts, unpopulated materialized view rejection, global post-deparse pure-ASCII enforcement for byte-indexed string functions and `LIKE '_'`/`ILIKE`, native 16-byte `UUID` (`::text`, joins, unsigned order, `$1` params, PK sync, ABI-tagged `schema_hash`), `JSONB ->>` / chained `-> ... ->>`, exact `SUM(int8)` via `DECIMAL(20, 0)`, conservative `(precision, scale)` bounds analysis for exact half-away-from-zero `ROUND(numeric, n)` and `DECIMAL128` arithmetic, and bounded-constant `DATE +/- int4` / `DATE - DATE` with `IS_VALID_DATE` readback validation. Uncertified constructs fail closed to native PostgreSQL and increment structured counters in `warp.decline_reasons()`.
-- **Resource guardrails, parameterized SPI, and safe cancellation**: superuser-gated `pg_warp.memory_limit` and `pg_warp.temp_dir` (mode `0700` default `_spill`, non-symlink/permission validated) propagate fail-closed to `WarpDB v2.3.2` (`ABI v2`), `pg_warp.max_concurrent_queries` bounds parallel analytical sessions in shared memory with per-PID lazy `before_shmem_exit`/`on_proc_exit` registration, transaction-abort slot cleanup, and dead-PID reaping via `ProcGlobal`, all internal catalog SQL uses `SPI_execute_with_args()`, all scan handles and Arrow buffers are owned by `MemoryContextCallback` on `estate->es_query_cxt`, and a lazily started, signal-masked per-backend watcher polls `QueryCancelPending || ProcDiePending` every 5 ms and invokes `warpdb_cancel()` safely outside signal context.
-- **Lakehouse TVFs and strict path security**: `warp.read_parquet()`, `warp.read_delta()`, `warp.read_iceberg()`, and `warp.export_parquet()` require superuser privileges and `pg_warp.allow_local_io = on`, rejecting `..` traversal, `//`, remote URIs, non-regular targets, symbolic links via `lstat()`, and `$PGDATA` writes via canonical `realpath()` parent checks. `warp.export_parquet()` delegates to `WarpDB v2.3.2`'s read-only `warpdb_export_parquet()` C ABI (single `SELECT`/`WITH` AST plus atomic `O_EXCL | O_NOFOLLOW` sibling temp file and `renameat`).
+- **Resource guardrails, parameterized SPI, and safe cancellation**: superuser-gated `pg_warp.memory_limit` and `pg_warp.temp_dir` (mode `0700` default `_spill`, non-symlink/permission validated) propagate fail-closed to `WarpDB v2.4.1` (`ABI v2`), `pg_warp.max_concurrent_queries` bounds parallel analytical sessions in shared memory with per-PID lazy `before_shmem_exit`/`on_proc_exit` registration, transaction-abort slot cleanup, and dead-PID reaping via `ProcGlobal`, all internal catalog SQL uses `SPI_execute_with_args()`, all scan handles and Arrow buffers are owned by `MemoryContextCallback` on `estate->es_query_cxt`, and a lazily started, signal-masked per-backend watcher polls `QueryCancelPending || ProcDiePending` every 5 ms and invokes `warpdb_cancel()` safely outside signal context.
+- **Lakehouse TVFs and strict path security**: `warp.read_parquet()`, `warp.read_delta()`, `warp.read_iceberg()`, and `warp.export_parquet()` require superuser privileges and `pg_warp.allow_local_io = on`, rejecting `..` traversal, `//`, remote URIs, non-regular targets, symbolic links via `lstat()`, and `$PGDATA` writes via canonical `realpath()` parent checks. `warp.export_parquet()` delegates to `WarpDB v2.4.1`'s read-only `warpdb_export_parquet()` C ABI (single `SELECT`/`WITH` AST plus atomic `O_EXCL | O_NOFOLLOW` sibling temp file and `renameat`).
 
 ## Install and Quickstart
 
 ### Prebuilt Multi-Arch Docker Images (GHCR, PostgreSQL 16, 17, and 18)
 
-Prebuilt native `linux/amd64` and `linux/arm64` images bundle PostgreSQL (`16`, `17`, or `18`), `warpjit`, `pg_warp`, `warpcc v0.4.0` (FTLC `0.5.10` base), and `WarpDB v2.3.2`:
+Prebuilt native `linux/amd64` and `linux/arm64` images bundle PostgreSQL (`16`, `17`, or `18`), `warpjit`, `pg_warp`, `warpcc v0.4.0` (FTLC `0.5.10` base), and `WarpDB v2.4.1`:
 
 ```bash
 # Run the 30-second side-by-side demo (works as root or --user postgres)
@@ -112,7 +112,7 @@ docker run --rm --shm-size=2g ghcr.io/charlesscottbradley/pg_warp:18 pg_warp_dem
 docker run --rm -p 5432:5432 --shm-size=2g -e POSTGRES_PASSWORD=postgres ghcr.io/charlesscottbradley/pg_warp:18
 ```
 
-Tags are published for `16`, `17`, `18`, `v0.7.2-pg16`, `v0.7.2-pg17`, `v0.7.2-pg18`, and `latest` (PG 18).
+Tags are published for `16`, `17`, `18`, `v0.7.3-pg16`, `v0.7.3-pg17`, `v0.7.3-pg18`, and `latest` (PG 18).
 
 ### Prebuilt Release Archives (macOS ARM64, Linux ARM64, Linux x86_64)
 
@@ -120,8 +120,8 @@ Each release publishes self-contained archives for PostgreSQL 16, 17, and 18 bun
 
 ```bash
 # Unpack a release tarball and install (auto-detects pg_config and PG 16/17/18)
-tar -xzf pg_warp-v0.7.2-pg18-linux-x86_64.tar.gz
-cd pg_warp-v0.7.2-pg18-linux-x86_64
+tar -xzf pg_warp-v0.7.3-pg18-linux-x86_64.tar.gz
+cd pg_warp-v0.7.3-pg18-linux-x86_64
 sudo ./install.sh
 
 # Or install only the standalone warpjit JIT provider (no libwarpdb or SQL extension)
@@ -150,7 +150,7 @@ docker run --rm --shm-size=2g pg_warp:18 pg_warp_demo
 Prerequisites:
 - PostgreSQL 16, 17, or 18 with server development headers (`pg_config` in `PATH` or passed via `PG_CONFIG=...`)
 - `warpcc v0.4.0` (`libwarpcc.dylib` / `libwarpcc.so` + `warpcc` binary, searched via `WARPCC_JIT_LIB`, sibling `pkglibdir`, `~/.ftlc/lib/`, and system library paths)
-- Optional for Stage 2 analytics (`pg_warp`): `WarpDB v2.3.2` (`libwarpdb.dylib` / `libwarpdb.so`, searched via `WARPDB_LIB_PATH`, `pg_warp.warpdb_lib_path`, sibling `pkglibdir`, `~/.ftlc/lib/`, or system library paths)
+- Optional for Stage 2 analytics (`pg_warp`): `WarpDB v2.4.1` (`libwarpdb.dylib` / `libwarpdb.so`, searched via `WARPDB_LIB_PATH`, `pg_warp.warpdb_lib_path`, sibling `pkglibdir`, `~/.ftlc/lib/`, or system library paths)
 
 ```bash
 make all
@@ -263,4 +263,4 @@ python3 tests/test_v0_7_perf_tracks.py
 
 - `pg_warp` is source-available under the **MIT + NO CLAUDE License (`MITNC-1.0`)**, SPDX `LicenseRef-MITNC-1.0`, Copyright (c) 2026 Charles Scott Bradley. See [LICENSE](LICENSE). `MITNC-1.0` is a source-available license, not an OSI-approved open-source license.
 - Vendored `include/warpcc_jit.h` retains its upstream **MIT License** header from `warpcc` (`v0.4.0`), an independent MIT fork of Rysana's **FTLC** (`0.5.10`) C/C++ compiler.
-- Analytical execution delegates dynamically to **WarpDB** (`libwarpdb` v2.3.2) via its C ABI (`include/warpdb_c.h`).
+- Analytical execution delegates dynamically to **WarpDB** (`libwarpdb` v2.4.1) via its C ABI (`include/warpdb_c.h`).

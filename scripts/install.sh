@@ -11,7 +11,7 @@
 #   ./install.sh
 #   ./install.sh --warpjit-only
 #   ./install.sh --pg-config /usr/lib/postgresql/17/bin/pg_config
-#   ./install.sh --version v0.7.2 --dry-run
+#   ./install.sh --version v0.7.3 --dry-run
 #   ./install.sh --uninstall
 
 set -euo pipefail

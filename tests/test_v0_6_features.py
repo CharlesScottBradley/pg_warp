@@ -68,7 +68,7 @@ def test_suite_1_upgrade_hybrid_and_direct_scan(root: Path, libwarpdb: str) -> N
             "pg_warp.zygote": "on",
         },
     ) as pg:
-        # 1. Full 0.1 -> 0.7.2 extension upgrade chain
+        # 1. Full 0.1 -> 0.7.3 extension upgrade chain
         pg.psql("""
             CREATE EXTENSION pg_warp VERSION '0.1';
             ALTER EXTENSION pg_warp UPDATE TO '0.2';
@@ -82,10 +82,11 @@ def test_suite_1_upgrade_hybrid_and_direct_scan(root: Path, libwarpdb: str) -> N
             ALTER EXTENSION pg_warp UPDATE TO '0.7.0';
             ALTER EXTENSION pg_warp UPDATE TO '0.7.1';
             ALTER EXTENSION pg_warp UPDATE TO '0.7.2';
+            ALTER EXTENSION pg_warp UPDATE TO '0.7.3';
         """)
-        assert pg.query_rows("SELECT extversion FROM pg_extension WHERE extname = 'pg_warp';") == ["0.7.2"]
+        assert pg.query_rows("SELECT extversion FROM pg_extension WHERE extname = 'pg_warp';") == ["0.7.3"]
         st = json.loads(pg.query_rows("SELECT warp.status();")[0])
-        assert st["version"] == "0.7.2", f"Unexpected version: {st}"
+        assert st["version"] == "0.7.3", f"Unexpected version: {st}"
         assert st["warpdb_abi_version"] >= 2, f"Expected WarpDB ABI >= 2, got {st}"
 
         # 2. Hybrid mirrored fact + unmirrored lookup table (including an unprojected bytea column!)

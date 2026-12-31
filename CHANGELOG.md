@@ -2,6 +2,14 @@
 
 All notable changes to `pg_warp` are documented in this file.
 
+## [0.7.3] - 2026-12-31
+
+### `WarpDB v2.4.1` Runtime Alignment (Auto-Parameterized WJIT Cache + Native `ALP`/`STR_FSST` Mirrors)
+- **Single-Source-of-Truth Runtime Roll-Forward (`deps.env`, `pg_warp.control`, `META.json`, `Makefile`, `sql/pg_warp--{0.7.2--0.7.3,0.7.3}.sql`, `src/pg_warp/pg_warp_{init.c,internal.h}`, `scripts/{install.sh,demo.py}`, `.github/workflows/{ci,release}.yml`):**
+  - Rolled `deps.env` programmatically to `WARPDB_VERSION="v2.4.1"` with verified SHA-256 digests across `darwin-arm64`, `linux-aarch64`, and `linux-x86_64`, bringing pure-AST auto-parameterized `WJIT` query caching and native zero-dependency `ALP_F64`/`ALP_F32` float and `STR_FSST` random-access string compression automatically to PostgreSQL columnar mirrors with zero SQL or C ABI breaks.
+  - Added clean `0.7.2 -> 0.7.3` extension upgrade script, aligned `pg_warp.control`, `META.json`, and `warp.status()`, and refreshed 7-target release tarballs and multi-arch GHCR PG 16/17/18 images.
+- **Verification:** `0` warnings under `-Wall -Wextra -Werror`, zero hard link dependencies on `libwarpcc` or `libwarpdb` (`otool -L` / `ldd`), `scripts/fetch_runtimes.sh` SHA-256 verification, full macOS PG 18.6 test suites (including the full `0.1 -> ... -> 0.7.3` upgrade chain), and ARM64 Linux Docker PG 16, PG 17, and PG 18 verification.
+
 ## [0.7.2] - 2026-12-31
 
 ### `FTLC 0.5.10`, `warpcc v0.4.0`, and `WarpDB v2.3.2` Runtime Alignment
