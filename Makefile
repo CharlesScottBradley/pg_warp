@@ -179,7 +179,7 @@ ifeq ($(UNAME_S),Darwin)
 else
   DIST_OS_ARCH := linux-$(shell uname -m)
 endif
-DIST_VERSION ?= v0.7.1
+DIST_VERSION ?= v0.7.2
 DIST_DIR     ?= dist
 DIST_NAME    := pg_warp-$(DIST_VERSION)-pg$(PG_MAJOR)-$(DIST_OS_ARCH)
 

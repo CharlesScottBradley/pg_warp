@@ -2,6 +2,16 @@
 
 All notable changes to `pg_warp` are documented in this file.
 
+## [0.7.2] - 2026-12-31
+
+### `FTLC 0.5.10`, `warpcc v0.4.0`, and `WarpDB v2.3.2` Runtime Alignment
+- **Single-Source-of-Truth Runtime Roll-Forward (`deps.env`, `include/warpcc_jit.h`, `pg_warp.control`, `META.json`, `Makefile`, `sql/pg_warp--{0.7.1--0.7.2,0.7.2}.sql`, `src/pg_warp/pg_warp_{init.c,internal.h}`, `scripts/{install.sh,demo.py}`, `.github/workflows/{ci,release}.yml`):**
+  - Rolled `deps.env` programmatically to `FTLC_BASE_VERSION="0.5.10"`, `WARPCC_TAG="v0.4.0"`, and `WARPDB_VERSION="v2.3.2"` with all 6 SHA-256 digests verified against the published `warpcc v0.4.0` and `WarpDB v2.3.2` releases.
+  - Added clean `0.7.1 -> 0.7.2` extension upgrade script, aligned `pg_warp.control`, `META.json`, `warp.status()`, and vendored MIT `include/warpcc_jit.h`, and refreshed 7-target release tarballs and multi-arch GHCR PG 16/17/18 images.
+- **Verification & Locked Same-Cluster A/B Benchmarks (`results/v0_7_2_ab_{linux_a64,macos}.json`, `docs/V0_7_2_VERDICT.md`):**
+  - Verified `0` warnings under `-Wall -Wextra -Werror`, zero hard link dependencies on `libwarpcc` or `libwarpdb` (`otool -L` / `ldd`), `scripts/fetch_runtimes.sh` SHA-256 verification, `9/9` macOS PG 18.6 suites (including the full `0.1 -> ... -> 0.7.2` upgrade chain), and ARM64 Linux Docker PG 16, PG 17, PG 18, and genuine PG 18 `UBSan` (`0` findings).
+  - Controlled 5M-row same-cluster A/B (`shared_buffers = 2GB`): on ARM64 Linux PG 18.7, `warpjit` (`warpcc v0.4.0`) beat `jit = off` (`1.328x`, `8/8`) and `llvmjit` pure run-only (`1.231x`, `8/8`, with `short_numeric_agg` at `484.75 ms`, `1.534x` vs. `llvmjit` and `1.651x` vs. `jit = off`); on Apple M5 Max PG 18.6, `warpjit` beat `jit = off` `1.474x` overall (`8/8`, up to `1.972x` on `short_numeric_agg` and `1.643x` on `arith_filter_agg`).
+
 ## [0.7.1] - 2026-12-30
 
 ### Public-ABI `warpjit` Track 5A/5B (`short_numeric_agg` & Inline `CurrentMemoryContext`) + `warpcc v0.3.5` / `WarpDB v2.3.1` Alignment

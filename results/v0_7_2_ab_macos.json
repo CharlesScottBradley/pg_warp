@@ -1,0 +1,166 @@
+{
+  "benchmark": "pg_warp_v0_7_2_same_cluster_ab",
+  "version": "0.7.2",
+  "baseline_runtime": "warpcc v0.3.5 (FTLC 0.5.7)",
+  "candidate_runtime": "warpcc v0.4.0 (FTLC 0.5.10)",
+  "platform": "darwin_arm64",
+  "postgresql": "18.6",
+  "scale_rows": 5000000,
+  "shared_buffers": "2GB",
+  "max_parallel_workers_per_gather": 0,
+  "jit_mode": "forced_warm_l1",
+  "warmup_runs": 2,
+  "measured_trials": 5,
+  "results": {
+    "jit_off": {
+      "arith_filter_agg": {
+        "exec_ms": 374.265,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 374.265,
+        "jit_functions": 0
+      },
+      "wide_deform_agg": {
+        "exec_ms": 299.288,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 299.288,
+        "jit_functions": 0
+      },
+      "hash_group_agg": {
+        "exec_ms": 506.863,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 506.863,
+        "jit_functions": 0
+      },
+      "case_branch_eval": {
+        "exec_ms": 300.82,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 300.82,
+        "jit_functions": 0
+      },
+      "nullable_text_filter_agg": {
+        "exec_ms": 335.428,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 335.428,
+        "jit_functions": 0
+      },
+      "short_numeric_agg": {
+        "exec_ms": 573.421,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 573.421,
+        "jit_functions": 0
+      },
+      "date_ts_agg": {
+        "exec_ms": 249.313,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 249.313,
+        "jit_functions": 0
+      },
+      "text_c_extrema": {
+        "exec_ms": 264.093,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 264.093,
+        "jit_functions": 0
+      }
+    },
+    "warpcc_v0_3_5": {
+      "arith_filter_agg": {
+        "exec_ms": 234.682,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 234.682,
+        "jit_functions": 3
+      },
+      "wide_deform_agg": {
+        "exec_ms": 223.256,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 223.256,
+        "jit_functions": 3
+      },
+      "hash_group_agg": {
+        "exec_ms": 337.076,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 337.076,
+        "jit_functions": 6
+      },
+      "case_branch_eval": {
+        "exec_ms": 217.208,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 217.208,
+        "jit_functions": 2
+      },
+      "nullable_text_filter_agg": {
+        "exec_ms": 228.056,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 228.056,
+        "jit_functions": 5
+      },
+      "short_numeric_agg": {
+        "exec_ms": 278.607,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 278.607,
+        "jit_functions": 3
+      },
+      "date_ts_agg": {
+        "exec_ms": 200.009,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 200.009,
+        "jit_functions": 3
+      },
+      "text_c_extrema": {
+        "exec_ms": 210.743,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 210.743,
+        "jit_functions": 3
+      }
+    },
+    "warpcc_v0_4_0": {
+      "arith_filter_agg": {
+        "exec_ms": 227.759,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 227.759,
+        "jit_functions": 3
+      },
+      "wide_deform_agg": {
+        "exec_ms": 223.756,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 223.756,
+        "jit_functions": 3
+      },
+      "hash_group_agg": {
+        "exec_ms": 334.404,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 334.404,
+        "jit_functions": 6
+      },
+      "case_branch_eval": {
+        "exec_ms": 220.732,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 220.732,
+        "jit_functions": 2
+      },
+      "nullable_text_filter_agg": {
+        "exec_ms": 244.138,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 244.138,
+        "jit_functions": 5
+      },
+      "short_numeric_agg": {
+        "exec_ms": 290.783,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 290.783,
+        "jit_functions": 3
+      },
+      "date_ts_agg": {
+        "exec_ms": 202.963,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 202.963,
+        "jit_functions": 3
+      },
+      "text_c_extrema": {
+        "exec_ms": 225.483,
+        "jit_total_ms": 0.0,
+        "run_only_ms": 225.483,
+        "jit_functions": 3
+      }
+    }
+  }
+}
