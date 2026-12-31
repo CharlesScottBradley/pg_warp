@@ -177,6 +177,10 @@ pg_warp_xact_callback(XactEvent event, void *arg)
     {
         pg_warp_tx_on_commit();
     }
+    else if (event == XACT_EVENT_PRE_PREPARE)
+    {
+        pg_warp_tx_on_pre_prepare();
+    }
     else if (event == XACT_EVENT_PREPARE)
     {
         pg_warp_tx_on_prepare();
@@ -610,7 +614,7 @@ pg_warp_status(PG_FUNCTION_ARGS)
 
     initStringInfo(&buf);
     appendStringInfo(&buf,
-        "{\"version\":\"0.8.0\","
+        "{\"version\":\"0.8.1\","
         "\"libwarpdb_available\":%s,"
         "\"warpdb_abi_version\":%u,"
         "\"warpdb_capabilities\":%llu,"

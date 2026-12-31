@@ -130,8 +130,8 @@ jobs:
           test -f "${STAGE}${PKGLIB}/pg_warp.${{ matrix.lib_ext }}"
           test -f "${STAGE}${SHAREDIR}/extension/pg_warp.control"
           test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.6.1.sql"
-          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.8.0.sql"
-          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.7.3--0.8.0.sql"
+          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.8.1.sql"
+          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.8.0--0.8.1.sql"
           make PG_CONFIG="${PG_BIN_DIR}/pg_config" DESTDIR="${STAGE}" uninstall
           test ! -f "${STAGE}${PKGLIB}/pg_warp.${{ matrix.lib_ext }}"
 
@@ -146,7 +146,7 @@ jobs:
             ! otool -L build/warpjit.dylib build/pg_warp.dylib | grep -E "libwarpdb|libwarpcc"
           fi
 
-      - name: Run all 10 test suites (including v0.5 hardening, v0.6 features, v0.6.1 red-team, v0.7 perf tracks, & v0.8 Track C parity)
+      - name: Run all 11 test suites (including v0.5-v0.8.1 hardening, features, perf tracks, & Track C parity)
         shell: bash
         run: |
           set -euo pipefail
@@ -161,6 +161,7 @@ jobs:
           "$PY" tests/test_v0_6_features.py
           "$PY" tests/test_v0_6_1_redteam.py
           "$PY" tests/test_v0_8_track_c_parity.py
+          "$PY" tests/test_v0_8_1_redteam.py
 
   linux-x86_64-pg18-asan-ubsan:
     name: linux-x86_64-pg18-asan-ubsan
@@ -209,6 +210,7 @@ jobs:
           python3 tests/test_v0_6_features.py
           python3 tests/test_v0_6_1_redteam.py
           python3 tests/test_v0_8_track_c_parity.py
+          python3 tests/test_v0_8_1_redteam.py
 
   bench-linux-x86_64:
     name: bench-linux-x86_64-pg18

@@ -1791,27 +1791,25 @@ warpjit_expr_emit_function(
             }
 
             case EEOP_NULLIF:
-                /* Apply make_ro BEFORE calling equality function (matches PG 16.7+/17.3+/18.0
-                 * fix for R/W expanded objects). */
+                /* Preserve original save_a0 for non-equal return (R/W expanded objects!) and
+                 * apply make_ro ONLY when invoking a PostgreSQL equality function. */
                 if (pl->inlined_text_eq)
                 {
                     warpjit_buf_printf(b,
                         "  { u8* fc = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
                         "    u8 n0 = RD(u8, fc, OFF_FC_ARGS + OFF_NL_NULL);\n"
                         "    u8 n1 = RD(u8, fc, OFF_FC_ARGS + SZ_NLDATUM + OFF_NL_NULL);\n"
-                        "    Datum a0 = RD(Datum, fc, OFF_FC_ARGS + OFF_NL_VAL);\n"
-#if WARPJIT_HAS_FUNC_MAKE_RO
-                        "    if (!n0 && RD(u8, STEP(%d), OFF_ST_FUNC_MAKERO)) {\n"
-                        "      a0 = wj_ro(a0);\n"
-                        "      RD(Datum, fc, OFF_FC_ARGS + OFF_NL_VAL) = a0;\n"
-                        "    }\n"
-#endif
+                        "    Datum save_a0 = RD(Datum, fc, OFF_FC_ARGS + OFF_NL_VAL);\n"
                         "    if (!n0 && !n1) {\n"
                         "      Datum a1 = RD(Datum, fc, OFF_FC_ARGS + SZ_NLDATUM + OFF_NL_VAL);\n"
                         "      u8 eqf = 0;\n"
-                        "      if (__builtin_expect(wj_text_eq_fast(a0, a1, &eqf), 1)) {\n"
+                        "      if (__builtin_expect(wj_text_eq_fast(save_a0, a1, &eqf), 1)) {\n"
                         "        if (eqf) { %s = 0; %s = 1; goto L_nullif_done_%d; }\n"
                         "      } else {\n"
+#if WARPJIT_HAS_FUNC_MAKE_RO
+                        "        if (RD(u8, STEP(%d), OFF_ST_FUNC_MAKERO))\n"
+                        "          RD(Datum, fc, OFF_FC_ARGS + OFF_NL_VAL) = wj_ro(save_a0);\n"
+#endif
                         "        RD(u8, fc, OFF_FC_ISNULL) = 0;\n"
                         "        void* fn = RD(void*, STEP(%d), OFF_ST_FUNC_FNADDR);\n"
                         "        Datum eq = warpjit_call_pgfn(fn, fc);\n"
@@ -1820,15 +1818,15 @@ warpjit_expr_emit_function(
                         "        }\n"
                         "      }\n"
                         "    }\n"
-                        "    %s = a0;\n"
+                        "    %s = save_a0;\n"
                         "    %s = n0;\n"
                         "  L_nullif_done_%d: ;\n"
                         "  }\n",
                         i,
+                        rv, rn, i,
 #if WARPJIT_HAS_FUNC_MAKE_RO
                         i,
 #endif
-                        rv, rn, i,
                         i, rv, rn, i, rv, rn, i);
                 }
                 else
@@ -1837,14 +1835,12 @@ warpjit_expr_emit_function(
                         "  { u8* fc = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
                         "    u8 n0 = RD(u8, fc, OFF_FC_ARGS + OFF_NL_NULL);\n"
                         "    u8 n1 = RD(u8, fc, OFF_FC_ARGS + SZ_NLDATUM + OFF_NL_NULL);\n"
-                        "    Datum a0 = RD(Datum, fc, OFF_FC_ARGS + OFF_NL_VAL);\n"
-#if WARPJIT_HAS_FUNC_MAKE_RO
-                        "    if (!n0 && RD(u8, STEP(%d), OFF_ST_FUNC_MAKERO)) {\n"
-                        "      a0 = wj_ro(a0);\n"
-                        "      RD(Datum, fc, OFF_FC_ARGS + OFF_NL_VAL) = a0;\n"
-                        "    }\n"
-#endif
+                        "    Datum save_a0 = RD(Datum, fc, OFF_FC_ARGS + OFF_NL_VAL);\n"
                         "    if (!n0 && !n1) {\n"
+#if WARPJIT_HAS_FUNC_MAKE_RO
+                        "      if (RD(u8, STEP(%d), OFF_ST_FUNC_MAKERO))\n"
+                        "        RD(Datum, fc, OFF_FC_ARGS + OFF_NL_VAL) = wj_ro(save_a0);\n"
+#endif
                         "      RD(u8, fc, OFF_FC_ISNULL) = 0;\n"
                         "      void* fn = RD(void*, STEP(%d), OFF_ST_FUNC_FNADDR);\n"
                         "      Datum eq = warpjit_call_pgfn(fn, fc);\n"
@@ -1852,7 +1848,7 @@ warpjit_expr_emit_function(
                         "        %s = 0; %s = 1; goto L_nullif_done_%d;\n"
                         "      }\n"
                         "    }\n"
-                        "    %s = a0;\n"
+                        "    %s = save_a0;\n"
                         "    %s = n0;\n"
                         "  L_nullif_done_%d: ;\n"
                         "  }\n",

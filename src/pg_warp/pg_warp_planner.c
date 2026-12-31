@@ -35,6 +35,7 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "pgtime.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
 #include "utils/lsyscache.h"
@@ -73,6 +74,8 @@ struct WarpDBScanState
     int                  n_hybrid;
     int                  n_params;
 
+    MemoryContext        row_cxt;
+    PgWarpTzReq          tz_req;
     warpdb_result_t     *result;
     struct ArrowSchema   arrow_schema;
     struct ArrowArray    arrow_array;
@@ -412,10 +415,41 @@ warp_execute_now(WarpDBScanState *ws)
     const WarpdbApi *api = pg_warp_get_warpdb_api();
 
     warp_release_result(ws);
+    if (ws->row_cxt)
+    {
+        MemoryContextDelete(ws->row_cxt);
+        ws->row_cxt = NULL;
+    }
     ws->use_fallback = false;
     ws->stats_backend[0] = '\0';
     ws->stats_exec_ms = 0.0;
     ws->stats_compile_ms = 0.0;
+
+    /* Fall back cleanly if pg_warp.accelerate was turned off after plan preparation */
+    if (!pg_warp_guc_accelerate)
+    {
+        pg_warp_record_decline(PG_WARP_DECLINE_UNSUPPORTED_SQL, "pg_warp.accelerate disabled");
+        if (warp_activate_fallback(ws))
+            return;
+        ereport(ERROR, (errmsg("pg_warp: acceleration disabled with no fallback")));
+    }
+
+    /* Re-verify session_timezone against plan's TIMESTAMPTZ arithmetic requirement */
+    if (ws->tz_req != PG_WARP_TZ_NONE)
+    {
+        long int gmtoff = 0;
+        bool     fixed = (session_timezone != NULL &&
+                          pg_get_timezone_offset(session_timezone, &gmtoff));
+        bool     tz_ok = (ws->tz_req == PG_WARP_TZ_FIXED_OFFSET) ? fixed : (fixed && gmtoff == 0);
+        if (!tz_ok)
+        {
+            pg_warp_record_decline(PG_WARP_DECLINE_UNSUPPORTED_SQL,
+                                   "session_timezone incompatible with planned TIMESTAMPTZ arithmetic");
+            if (warp_activate_fallback(ws))
+                return;
+            ereport(ERROR, (errmsg("pg_warp: timezone fallback unavailable")));
+        }
+    }
 
     /* Fall back cleanly under SERIALIZABLE (preserves SSI predicate locks) */
     if (IsolationIsSerializable())
@@ -550,9 +584,10 @@ warp_execute_now(WarpDBScanState *ws)
                                 errbuf[0] ? errbuf : "unknown error")));
             }
 
-            /* register_arrow_fn takes ownership and releases hs/ha */
+            /* register_arrow_fn takes ownership on success; release on failure */
             if (api->register_arrow_fn(sess, he->table_name, &hs, &ha) != 0)
             {
+                pg_warp_arrow_release(&hs, &ha);
                 ereport(ERROR,
                         (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
                          errmsg("pg_warp: hybrid Arrow registration failed: %s",
@@ -674,6 +709,10 @@ warp_begin_custom_scan(CustomScanState *node, EState *estate, int eflags)
     ws->mirrors_csv = pstrdup(strVal(list_nth(cscan->custom_private, 1)));
     ws->mirror_oids = (List *) copyObject(list_nth(cscan->custom_private, 2));
     ws->n_params = intVal(list_nth(cscan->custom_private, 3));
+    ws->tz_req = (list_length(cscan->custom_private) >= 6)
+                     ? (PgWarpTzReq) intVal(list_nth(cscan->custom_private, 5))
+                     : PG_WARP_TZ_NONE;
+    ws->row_cxt = NULL;
     ws->hybrid_entries = NULL;
     ws->n_hybrid = 0;
     if (list_length(cscan->custom_private) >= 5)
@@ -725,6 +764,10 @@ warp_begin_custom_scan(CustomScanState *node, EState *estate, int eflags)
     if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
         return;
 
+    ws->row_cxt = AllocSetContextCreate(estate->es_query_cxt,
+                                        "WarpDBRowCxt",
+                                        ALLOCSET_DEFAULT_SIZES);
+
     /* Register cleanup callback on es_query_cxt so cancel/error never leaks C++ heap */
     MemoryContextCallback *cb = (MemoryContextCallback *) MemoryContextAllocZero(
         estate->es_query_cxt, sizeof(MemoryContextCallback));
@@ -754,10 +797,27 @@ warp_exec_custom_scan(CustomScanState *node)
     }
 
     if (ws->cur_row >= (int64) ws->arrow_array.length)
-        return ExecClearTuple(slot);
+    {
+        ExecClearTuple(slot);
+        if (ws->row_cxt)
+            MemoryContextReset(ws->row_cxt);
+        return slot;
+    }
 
-    pg_warp_arrow_fill_slot(&ws->arrow_schema, &ws->arrow_array,
-                            ws->cur_row, slot->tts_tupleDescriptor, slot);
+    ExecClearTuple(slot);
+    if (ws->row_cxt)
+    {
+        MemoryContextReset(ws->row_cxt);
+        MemoryContext oldc = MemoryContextSwitchTo(ws->row_cxt);
+        pg_warp_arrow_fill_slot(&ws->arrow_schema, &ws->arrow_array,
+                                ws->cur_row, slot->tts_tupleDescriptor, slot);
+        MemoryContextSwitchTo(oldc);
+    }
+    else
+    {
+        pg_warp_arrow_fill_slot(&ws->arrow_schema, &ws->arrow_array,
+                                ws->cur_row, slot->tts_tupleDescriptor, slot);
+    }
     ws->cur_row++;
     return slot;
 }
@@ -778,6 +838,11 @@ warp_end_custom_scan(CustomScanState *node)
         ws->fallback_ps = NULL;
     }
     warp_release_result(ws);
+    if (ws->row_cxt)
+    {
+        MemoryContextDelete(ws->row_cxt);
+        ws->row_cxt = NULL;
+    }
     ws->use_fallback = false;
 }
 
@@ -1084,6 +1149,8 @@ pg_warp_planner_hook(
                     dep.mirror_oids,
                     makeInteger(dep.n_params),
                     hybrid_specs);
+                cscan->custom_private = lappend(cscan->custom_private,
+                                                makeInteger((int) dep.tz_req));
 
                 /* Wrap pg_plan directly so PG's own rtable, permInfos, subplans,
                  * paramExecTypes, invalItems, and canSetTag stay 100% authentic. */

@@ -2,7 +2,7 @@
 # Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
 #
 # Multi-arch (linux/amd64, linux/arm64) PostgreSQL 16/17/18 container with
-# warpjit + pg_warp + warpcc (FTLC 0.5.6 base) + WarpDB preinstalled from
+# warpjit + pg_warp + warpcc (FTLC 0.5.10 base) + WarpDB preinstalled from
 # SHA-256-verified release archives pinned in deps.env.
 #
 # Build (official Debian 13 Trixie postgres:{16,17,18}-trixie images; glibc >= 2.38, GLIBCXX_3.4.31+):
@@ -20,7 +20,7 @@ FROM postgres:${PG_MAJOR}${PG_TAG_SUFFIX} AS builder
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 ARG PG_MAJOR=18
-ARG DIST_VERSION=v0.6.3
+ARG DIST_VERSION=v0.8.1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential ca-certificates curl \

@@ -838,7 +838,8 @@ col_builder_append(ColBuilder *c, int64_t row_idx, Datum val, bool isnull)
             if (!isnull)
             {
                 Timestamp pts = DatumGetTimestamp(val);
-                if (TIMESTAMP_NOT_FINITE(pts))
+                if (TIMESTAMP_NOT_FINITE(pts) ||
+                    (int64_t) pts > INT64_MAX - PG_WARP_EPOCH_USECS_OFFSET)
                 {
                     if (c->soft_fail_unsupported)
                     {
@@ -847,7 +848,7 @@ col_builder_append(ColBuilder *c, int64_t row_idx, Datum val, bool isnull)
                     }
                     ereport(ERROR,
                             (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                             errmsg("pg_warp: TIMESTAMP infinity/-infinity is not supported in columnar mirrors")));
+                             errmsg("pg_warp: TIMESTAMP infinity or out-of-range value is not supported in columnar mirrors")));
                 }
                 ts = (int64_t) pts + PG_WARP_EPOCH_USECS_OFFSET;
             }
@@ -901,7 +902,8 @@ col_builder_append(ColBuilder *c, int64_t row_idx, Datum val, bool isnull)
             if (!isnull)
             {
                 const Interval *iv = DatumGetIntervalP(val);
-                if (iv->time < -(INT64_MAX / 1000LL) || iv->time > (INT64_MAX / 1000LL))
+                if (iv->month == PG_INT32_MIN || iv->day == PG_INT32_MIN ||
+                    iv->time < -(INT64_MAX / 1000LL) || iv->time > (INT64_MAX / 1000LL))
                 {
                     if (c->soft_fail_unsupported)
                     {
@@ -2581,6 +2583,19 @@ arrow_extract_string(
     return false;
 }
 
+static Timestamp
+arrow_unix_us_to_pg_ts(int64_t unix_us)
+{
+    if (unix_us < INT64_MIN + PG_WARP_EPOCH_USECS_OFFSET)
+        ereport(ERROR, (errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
+                        errmsg("timestamp out of range")));
+    Timestamp pts = (Timestamp) (unix_us - PG_WARP_EPOCH_USECS_OFFSET);
+    if (!IS_VALID_TIMESTAMP(pts))
+        ereport(ERROR, (errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
+                        errmsg("timestamp out of range")));
+    return pts;
+}
+
 static int64_t
 checked_double_to_i64(double fv, int64_t lo, int64_t hi, const char *tname)
 {
@@ -2588,9 +2603,17 @@ checked_double_to_i64(double fv, int64_t lo, int64_t hi, const char *tname)
         ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
                         errmsg("%s out of range", tname)));
     double r = rint(fv);
-    if (r < (double) lo || r >= (double) hi + 1.0)
+    if (lo == PG_INT64_MIN && hi == PG_INT64_MAX)
+    {
+        if (r < -9223372036854775808.0 || r >= 9223372036854775808.0)
+            ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+                            errmsg("%s out of range", tname)));
+    }
+    else if (r < (double) lo || r >= (double) hi + 1.0)
+    {
         ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
                         errmsg("%s out of range", tname)));
+    }
     int64_t iv = (int64_t) llround(fv);
     if (iv < lo || iv > hi)
         ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
@@ -2656,10 +2679,7 @@ arrow_cell_to_pg_datum(
         {
             if (ii)
                 return Int64GetDatum(iv);
-            if (!isfinite(fv) || fv < -9223372036854775808.0 || fv >= 9223372036854775808.0)
-                ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-                                errmsg("bigint out of range")));
-            return Int64GetDatum((int64_t) llround(fv));
+            return Int64GetDatum(checked_double_to_i64(fv, PG_INT64_MIN, PG_INT64_MAX, "bigint"));
         }
     }
     if (target_typid == FLOAT4OID)
@@ -2693,14 +2713,16 @@ arrow_cell_to_pg_datum(
         iv->month = mdn.months;
         iv->day = mdn.days;
         iv->time = (TimeOffset) (mdn.nanos / 1000LL);
-        return IntervalPGetDatum(iv);
+        Datum d = IntervalPGetDatum(iv);
+        if (target_typmod != -1)
+            d = DirectFunctionCall2(interval_scale, d, Int32GetDatum(target_typmod));
+        return d;
     }
     if ((target_typid == TIMESTAMPOID || target_typid == TIMESTAMPTZOID) &&
         strncmp(fmt, "tsu:", 4) == 0 && ca->n_buffers >= 2 && ca->buffers[1])
     {
-        int64_t   ts = ((const int64_t *) ca->buffers[1])[pos] - PG_WARP_EPOCH_USECS_OFFSET;
+        Timestamp pts = arrow_unix_us_to_pg_ts(((const int64_t *) ca->buffers[1])[pos]);
         bool      arrow_has_tz = (fmt[4] != '\0');
-        Timestamp pts = (Timestamp) ts;
         if (target_typid == TIMESTAMPOID && arrow_has_tz)
             return DirectFunctionCall1(timestamptz_timestamp, TimestampTzGetDatum((TimestampTz) pts));
         if (target_typid == TIMESTAMPTZOID && !arrow_has_tz)
@@ -2788,7 +2810,7 @@ arrow_cell_to_pg_datum(
         int32_t                   hi = offs[pos + 1];
         const struct ArrowSchema *ecs = cs->children[0];
         const struct ArrowArray  *eca = ca->children[0];
-        if (lo < 0 || hi < lo || hi > eca->length)
+        if (!ecs || !eca || lo < 0 || hi < lo || hi > eca->length)
             ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
                             errmsg("pg_warp: corrupted Arrow LIST offsets")));
         int   nelems = hi - lo;
@@ -2847,13 +2869,19 @@ arrow_cell_to_pg_datum(
                 }
                 else
                 {
-                    int64_t v8 = ii ? iv : (int64_t) llround(fv);
+                    int64_t v8 = ii ? iv : checked_double_to_i64(fv, PG_INT64_MIN, PG_INT64_MAX, "bigint");
                     vals[k] = Int64GetDatum(v8);
                 }
                 nulls[k] = false;
             }
         }
         ArrayType *arr = construct_md_array(vals, nulls, 1, dims, lbs, etyp, elen, ebyval, ealn);
+        if (target_typid == TEXTARRAYOID || target_typid == VARCHARARRAYOID)
+        {
+            for (int k = 0; k < nelems; k++)
+                if (!nulls[k])
+                    pfree(DatumGetPointer(vals[k]));
+        }
         pfree(vals);
         pfree(nulls);
         return PointerGetDatum(arr);
@@ -2914,11 +2942,11 @@ arrow_cell_to_pg_datum(
     }
     else if (strncmp(fmt, "tsu:", 4) == 0 && ca->n_buffers >= 2 && ca->buffers[1])
     {
-        int64_t ts = ((const int64_t *) ca->buffers[1])[pos] - PG_WARP_EPOCH_USECS_OFFSET;
+        Timestamp pts = arrow_unix_us_to_pg_ts(((const int64_t *) ca->buffers[1])[pos]);
         if (fmt[4] != '\0')
-            heap_cstr = DatumGetCString(DirectFunctionCall1(timestamptz_out, TimestampTzGetDatum((TimestampTz) ts)));
+            heap_cstr = DatumGetCString(DirectFunctionCall1(timestamptz_out, TimestampTzGetDatum((TimestampTz) pts)));
         else
-            heap_cstr = DatumGetCString(DirectFunctionCall1(timestamp_out, TimestampGetDatum((Timestamp) ts)));
+            heap_cstr = DatumGetCString(DirectFunctionCall1(timestamp_out, TimestampGetDatum(pts)));
         cstr = heap_cstr;
     }
     else
@@ -3100,10 +3128,10 @@ append_arrow_cell_json(StringInfo buf, const struct ArrowSchema *cs, const struc
     }
     if (strncmp(fmt, "tsu:", 4) == 0 && ca->n_buffers >= 2 && ca->buffers[1])
     {
-        int64_t ts = ((const int64_t *) ca->buffers[1])[pos] - PG_WARP_EPOCH_USECS_OFFSET;
-        char   *s = (fmt[4] != '\0')
-                        ? DatumGetCString(DirectFunctionCall1(timestamptz_out, TimestampTzGetDatum((TimestampTz) ts)))
-                        : DatumGetCString(DirectFunctionCall1(timestamp_out, TimestampGetDatum((Timestamp) ts)));
+        Timestamp pts = arrow_unix_us_to_pg_ts(((const int64_t *) ca->buffers[1])[pos]);
+        char     *s = (fmt[4] != '\0')
+                          ? DatumGetCString(DirectFunctionCall1(timestamptz_out, TimestampTzGetDatum((TimestampTz) pts)))
+                          : DatumGetCString(DirectFunctionCall1(timestamp_out, TimestampGetDatum(pts)));
         append_json_escaped_len(buf, s, strlen(s));
         pfree(s);
         return;
@@ -3140,7 +3168,8 @@ append_arrow_cell_json(StringInfo buf, const struct ArrowSchema *cs, const struc
         return;
     }
     if (strcmp(fmt, "+l") == 0 && cs->n_children == 1 && ca->n_children == 1 &&
-        cs->children && ca->children && ca->n_buffers >= 2 && ca->buffers[1])
+        cs->children && ca->children && cs->children[0] && ca->children[0] &&
+        ca->n_buffers >= 2 && ca->buffers[1])
     {
         const int32_t *offs = (const int32_t *) ca->buffers[1];
         int32_t        lo = offs[pos];

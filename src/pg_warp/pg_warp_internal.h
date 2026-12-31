@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Charles Scott Bradley
  * Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
  *
- * Internal declarations for the pg_warp PostgreSQL extension (v0.8.0):
+ * Internal declarations for the pg_warp PostgreSQL extension (v0.8.1):
  *   - optional shared pg_warp_zygote BackgroundWorker (libwarpcc)
  *   - shared-memory mirror freshness registry and sync-worker coordination
  *   - native PG 16/17/18 logical decoding plugin + PK-delta incremental sync
@@ -227,6 +227,13 @@ typedef struct PgWarpHybridRel
     Bitmapset *attnums;     /* 1-based PG AttrNumber set of projected columns */
 } PgWarpHybridRel;
 
+typedef enum PgWarpTzReq
+{
+    PG_WARP_TZ_NONE = 0,
+    PG_WARP_TZ_FIXED_OFFSET = 1,
+    PG_WARP_TZ_UTC_ONLY = 2
+} PgWarpTzReq;
+
 typedef struct PgWarpDeparsedQuery
 {
     char               *sql;
@@ -235,6 +242,7 @@ typedef struct PgWarpDeparsedQuery
     List               *dep_rel_oids;   /* List of Oid (mirrors + hybrids + views) */
     List               *hybrid_rels;    /* List of PgWarpHybridRel* */
     int                 n_params;
+    PgWarpTzReq         tz_req;
     PgWarpDeclineReason decline_reason;
     char                decline_detail[256];
 } PgWarpDeparsedQuery;
@@ -310,10 +318,18 @@ void pg_warp_remove_db_dir(Oid dbid);
 void pg_warp_invalidate_relcache_if_exists(Oid relid);
 void pg_warp_tx_mark_dirty(Oid relid, bool set_full_resync);
 bool pg_warp_tx_is_dirty(Oid relid);
+bool pg_warp_tx_has_pending_publish(Oid relid);
+void pg_warp_tx_queue_publish_mirror(
+    const PgWarpMirrorInfo *mi,
+    bool                    clear_full_resync,
+    bool                    is_partitioned,
+    const Oid              *part_leaves,
+    int                     n_part_leaves);
 void pg_warp_tx_queue_drop_mirror(Oid relid, const char *mirror_name, const char *dir_path);
 void pg_warp_tx_queue_abort_rm_dir(const char *dir_path, Oid shmem_inval_relid);
 void pg_warp_tx_queue_commit_rm_dir(const char *dir_path);
 void pg_warp_tx_queue_extension_drop(void);
+void pg_warp_tx_on_pre_prepare(void);
 void pg_warp_tx_on_prepare(void);
 void pg_warp_tx_on_commit(void);
 void pg_warp_tx_on_abort(void);

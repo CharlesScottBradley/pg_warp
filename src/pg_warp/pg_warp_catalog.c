@@ -165,21 +165,35 @@ typedef struct TxDirAction
     char             dir_path[MAXPGPATH];
 } TxDirAction;
 
-static TxDirtyEntry  *g_tx_dirty = NULL;
-static int            g_tx_dirty_cnt = 0;
-static int            g_tx_dirty_cap = 0;
+typedef struct TxPendingPublish
+{
+    SubTransactionId subid;
+    PgWarpMirrorInfo mi;
+    bool             clear_full_resync;
+    bool             is_partitioned;
+    Oid             *part_leaves;
+    int              n_part_leaves;
+} TxPendingPublish;
 
-static TxPendingDrop *g_tx_pending_drops = NULL;
-static int            g_tx_pending_drops_cnt = 0;
-static int            g_tx_pending_drops_cap = 0;
+static TxDirtyEntry     *g_tx_dirty = NULL;
+static int               g_tx_dirty_cnt = 0;
+static int               g_tx_dirty_cap = 0;
 
-static TxDirAction   *g_tx_abort_rm_dirs = NULL;
-static int            g_tx_abort_rm_cnt = 0;
-static int            g_tx_abort_rm_cap = 0;
+static TxPendingDrop    *g_tx_pending_drops = NULL;
+static int               g_tx_pending_drops_cnt = 0;
+static int               g_tx_pending_drops_cap = 0;
 
-static TxDirAction   *g_tx_commit_rm_dirs = NULL;
-static int            g_tx_commit_rm_cnt = 0;
-static int            g_tx_commit_rm_cap = 0;
+static TxDirAction      *g_tx_abort_rm_dirs = NULL;
+static int               g_tx_abort_rm_cnt = 0;
+static int               g_tx_abort_rm_cap = 0;
+
+static TxDirAction      *g_tx_commit_rm_dirs = NULL;
+static int               g_tx_commit_rm_cnt = 0;
+static int               g_tx_commit_rm_cap = 0;
+
+static TxPendingPublish *g_tx_pending_pubs = NULL;
+static int               g_tx_pending_pubs_cnt = 0;
+static int               g_tx_pending_pubs_cap = 0;
 
 static bool             g_tx_ext_drop_queued = false;
 static SubTransactionId g_tx_ext_drop_subid = InvalidSubTransactionId;
@@ -235,6 +249,74 @@ pg_warp_tx_is_dirty(Oid relid)
             return true;
     }
     return false;
+}
+
+bool
+pg_warp_tx_has_pending_publish(Oid relid)
+{
+    for (int i = 0; i < g_tx_pending_pubs_cnt; i++)
+    {
+        if (g_tx_pending_pubs[i].mi.relid == relid)
+            return true;
+    }
+    return false;
+}
+
+void
+pg_warp_tx_queue_publish_mirror(
+    const PgWarpMirrorInfo *mi,
+    bool                    clear_full_resync,
+    bool                    is_partitioned,
+    const Oid              *part_leaves,
+    int                     n_part_leaves)
+{
+    if (!mi || !OidIsValid(mi->relid))
+        return;
+    SubTransactionId cur_sub = GetCurrentSubTransactionId();
+    Oid             *leaves_copy = NULL;
+    if (is_partitioned && part_leaves && n_part_leaves > 0)
+    {
+        leaves_copy = (Oid *) malloc((size_t) n_part_leaves * sizeof(Oid));
+        if (!leaves_copy)
+            ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY),
+                            errmsg("pg_warp: out of memory queuing partition leaves")));
+        memcpy(leaves_copy, part_leaves, (size_t) n_part_leaves * sizeof(Oid));
+    }
+
+    if (g_tx_pending_pubs_cnt >= g_tx_pending_pubs_cap)
+    {
+        int               ncap = g_tx_pending_pubs_cap == 0 ? 8 : g_tx_pending_pubs_cap * 2;
+        TxPendingPublish *arr = (TxPendingPublish *) realloc(
+            g_tx_pending_pubs, (size_t) ncap * sizeof(TxPendingPublish));
+        if (!arr)
+        {
+            free(leaves_copy);
+            ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY),
+                            errmsg("pg_warp: out of memory queuing mirror publication")));
+        }
+        g_tx_pending_pubs = arr;
+        g_tx_pending_pubs_cap = ncap;
+    }
+
+    TxPendingPublish *e = &g_tx_pending_pubs[g_tx_pending_pubs_cnt++];
+    memset(e, 0, sizeof(*e));
+    e->subid = cur_sub;
+    e->mi = *mi;
+    e->clear_full_resync = clear_full_resync;
+    e->is_partitioned = is_partitioned;
+    e->part_leaves = leaves_copy;
+    e->n_part_leaves = (leaves_copy != NULL) ? n_part_leaves : 0;
+}
+
+static void
+clear_pending_publishes(void)
+{
+    for (int i = 0; i < g_tx_pending_pubs_cnt; i++)
+    {
+        free(g_tx_pending_pubs[i].part_leaves);
+        g_tx_pending_pubs[i].part_leaves = NULL;
+    }
+    g_tx_pending_pubs_cnt = 0;
 }
 
 void
@@ -320,6 +402,19 @@ static Oid               g_wdb_sess_role = InvalidOid;
 static char              g_wdb_sess_backend[64] = "";
 
 void
+pg_warp_tx_on_pre_prepare(void)
+{
+    if (g_tx_pending_drops_cnt > 0 || g_tx_abort_rm_cnt > 0 ||
+        g_tx_commit_rm_cnt > 0 || g_tx_pending_pubs_cnt > 0 ||
+        g_tx_ext_drop_queued)
+    {
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("pg_warp: PREPARE TRANSACTION is not supported in transactions that sync or drop mirrors")));
+    }
+}
+
+void
 pg_warp_tx_on_prepare(void)
 {
     /* 2PC safety: mark all touched mirrors as having an in-flight prepared
@@ -344,6 +439,7 @@ pg_warp_tx_on_prepare(void)
     g_tx_pending_drops_cnt = 0;
     g_tx_abort_rm_cnt = 0;
     g_tx_commit_rm_cnt = 0;
+    clear_pending_publishes();
     g_tx_ext_drop_queued = false;
     g_tx_ext_drop_subid = InvalidSubTransactionId;
 }
@@ -351,6 +447,45 @@ pg_warp_tx_on_prepare(void)
 void
 pg_warp_tx_on_commit(void)
 {
+    /* 0. Publish commit-deferred full-sync mirrors into shmem BEFORE commit-time
+     * dirty bumps so any DML executed after warpdb_sync() in the same transaction
+     * still advances dirty_epoch above the newly published synced_epoch. */
+    if (g_tx_pending_pubs_cnt > 0)
+    {
+        uint64 commit_fxid = U64FromFullTransactionId(ReadNextFullTransactionId());
+        bool   any_published = false;
+        for (int i = 0; i < g_tx_pending_pubs_cnt; i++)
+        {
+            TxPendingPublish *e = &g_tx_pending_pubs[i];
+            if (commit_fxid > e->mi.synced_fxid)
+                e->mi.synced_fxid = commit_fxid;
+
+            if (pg_warp_shmem_available())
+            {
+                if (!pg_warp_shmem_upsert_mirror(MyDatabaseId, &e->mi, false, e->clear_full_resync))
+                    elog(WARNING, "pg_warp: shared-memory mirror table capacity (%d) exceeded on commit",
+                         PG_WARP_MAX_MIRRORS);
+                else if (e->is_partitioned)
+                {
+                    if (!pg_warp_shmem_set_partition_leaves(
+                            MyDatabaseId, e->mi.relid, e->part_leaves, e->n_part_leaves))
+                        elog(WARNING, "pg_warp: shared-memory partition leaf capacity (%d) exceeded on commit",
+                             PG_WARP_MAX_PART_LEAVES);
+                }
+                else
+                {
+                    pg_warp_shmem_remove_partition_parent(MyDatabaseId, e->mi.relid);
+                }
+                any_published = true;
+            }
+            pg_warp_invalidate_registered_mirror(e->mi.mirror_name);
+            pg_warp_invalidate_relcache_if_exists(e->mi.relid);
+        }
+        clear_pending_publishes();
+        if (any_published)
+            pg_warp_shmem_broadcast_sync();
+    }
+
     /* 1. Commit-time shmem dirty bumps */
     if (g_tx_dirty_cnt > 0)
     {
@@ -473,6 +608,7 @@ pg_warp_tx_on_abort(void)
     g_tx_dirty_cnt = 0;
     g_tx_pending_drops_cnt = 0;
     g_tx_commit_rm_cnt = 0;
+    clear_pending_publishes();
     g_tx_ext_drop_queued = false;
     g_tx_ext_drop_subid = InvalidSubTransactionId;
 
@@ -505,6 +641,10 @@ pg_warp_tx_on_subxact_commit(SubTransactionId mySubid, SubTransactionId parentSu
     for (int i = 0; i < g_tx_commit_rm_cnt; i++)
         if (g_tx_commit_rm_dirs[i].subid == mySubid)
             g_tx_commit_rm_dirs[i].subid = parentSubid;
+
+    for (int i = 0; i < g_tx_pending_pubs_cnt; i++)
+        if (g_tx_pending_pubs[i].subid == mySubid)
+            g_tx_pending_pubs[i].subid = parentSubid;
 
     if (g_tx_ext_drop_queued && g_tx_ext_drop_subid == mySubid)
         g_tx_ext_drop_subid = parentSubid;
@@ -547,6 +687,16 @@ pg_warp_tx_on_subxact_abort(SubTransactionId mySubid)
             g_tx_commit_rm_dirs[dst++] = g_tx_commit_rm_dirs[i];
     g_tx_commit_rm_cnt = dst;
 
+    dst = 0;
+    for (int i = 0; i < g_tx_pending_pubs_cnt; i++)
+    {
+        if (g_tx_pending_pubs[i].subid == mySubid)
+            free(g_tx_pending_pubs[i].part_leaves);
+        else
+            g_tx_pending_pubs[dst++] = g_tx_pending_pubs[i];
+    }
+    g_tx_pending_pubs_cnt = dst;
+
     if (g_tx_ext_drop_queued && g_tx_ext_drop_subid == mySubid)
     {
         g_tx_ext_drop_queued = false;
@@ -559,6 +709,7 @@ pg_warp_tx_on_subxact_abort(SubTransactionId mySubid)
  * ------------------------------------------------------------------------- */
 static pthread_mutex_t   g_cancel_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t    g_cancel_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t    g_cancel_done_cv = PTHREAD_COND_INITIALIZER;
 static pthread_once_t    g_cancel_atfork_once = PTHREAD_ONCE_INIT;
 static pthread_t         g_cancel_thread;
 static bool              g_cancel_thread_started = false;
@@ -566,6 +717,7 @@ static pid_t             g_cancel_thread_pid = 0;
 static bool              g_cancel_stop = false;
 static bool              g_cancel_active = false;
 static bool              g_cancel_sent = false;
+static bool              g_cancel_in_flight = false;
 static warpdb_session_t *g_cancel_sess = NULL;
 
 static void
@@ -599,11 +751,13 @@ cancel_atfork_child(void)
 {
     pthread_mutex_init(&g_cancel_mu, NULL);
     cancel_cond_init_monotonic(&g_cancel_cv);
+    pthread_cond_init(&g_cancel_done_cv, NULL);
     g_cancel_thread_started = false;
     g_cancel_thread_pid = 0;
     g_cancel_stop = false;
     g_cancel_active = false;
     g_cancel_sent = false;
+    g_cancel_in_flight = false;
     g_cancel_sess = NULL;
 }
 
@@ -631,11 +785,15 @@ pg_warp_cancel_watcher_main(void *arg)
             (QueryCancelPending || ProcDiePending))
         {
             g_cancel_sent = true;
+            g_cancel_in_flight = true;
             warpdb_session_t *target = g_cancel_sess;
-            /* Unlock mutex while invoking warpdb_cancel so shutdown never deadlocks */
+            /* Unlock mutex while invoking warpdb_cancel so shutdown never deadlocks,
+             * while g_cancel_in_flight keeps target alive until cancel_fn returns. */
             pthread_mutex_unlock(&g_cancel_mu);
             (void) g_wdb_api.cancel_fn(target);
             pthread_mutex_lock(&g_cancel_mu);
+            g_cancel_in_flight = false;
+            pthread_cond_broadcast(&g_cancel_done_cv);
             continue;
         }
 
@@ -675,12 +833,14 @@ pg_warp_ensure_cancel_watcher(void)
     {
         pthread_mutex_init(&g_cancel_mu, NULL);
         cancel_cond_init_monotonic(&g_cancel_cv);
+        pthread_cond_init(&g_cancel_done_cv, NULL);
         g_cancel_thread_started = false;
     }
 
     g_cancel_stop = false;
     g_cancel_active = false;
     g_cancel_sent = false;
+    g_cancel_in_flight = false;
     g_cancel_sess = NULL;
 
     sigset_t all_sigs, old_sigs;
@@ -749,6 +909,8 @@ pg_warp_execute_cancellable(warpdb_session_t *sess, const char *sql, const char 
             g_cancel_active = false;
             g_cancel_sess = NULL;
             g_cancel_sent = false;
+            while (g_cancel_in_flight)
+                pthread_cond_wait(&g_cancel_done_cv, &g_cancel_mu);
             pthread_mutex_unlock(&g_cancel_mu);
         }
     }
@@ -803,6 +965,8 @@ pg_warp_execute_cancellable_export(
             g_cancel_active = false;
             g_cancel_sess = NULL;
             g_cancel_sent = false;
+            while (g_cancel_in_flight)
+                pthread_cond_wait(&g_cancel_done_cv, &g_cancel_mu);
             pthread_mutex_unlock(&g_cancel_mu);
         }
     }
@@ -908,11 +1072,21 @@ try_dlopen_warpdb(const char *path)
     return false;
 }
 
+static bool g_wdb_dlopen_failed = false;
+static char g_wdb_dlopen_failed_guc[MAXPGPATH] = "";
+
 const WarpdbApi *
 pg_warp_get_warpdb_api(void)
 {
     if (g_wdb_api.available)
         return &g_wdb_api;
+
+    const char *cur_guc = (pg_warp_guc_warpdb_lib_path && pg_warp_guc_warpdb_lib_path[0])
+                              ? pg_warp_guc_warpdb_lib_path
+                              : "";
+    if (g_wdb_dlopen_failed && strcmp(g_wdb_dlopen_failed_guc, cur_guc) == 0)
+        return &g_wdb_api;
+    g_wdb_dlopen_failed = false;
 
 #ifdef __APPLE__
     const char *libname = "libwarpdb.dylib";
@@ -920,8 +1094,8 @@ pg_warp_get_warpdb_api(void)
     const char *libname = "libwarpdb.so";
 #endif
 
-    if (pg_warp_guc_warpdb_lib_path && pg_warp_guc_warpdb_lib_path[0])
-        if (try_dlopen_warpdb(pg_warp_guc_warpdb_lib_path))
+    if (cur_guc[0])
+        if (try_dlopen_warpdb(cur_guc))
             return &g_wdb_api;
 
     const char *env_lib = getenv("WARPDB_LIB_PATH");
@@ -957,6 +1131,8 @@ pg_warp_get_warpdb_api(void)
     if (sn > 0 && (size_t) sn < sizeof(sys_buf) && try_dlopen_warpdb(sys_buf))
         return &g_wdb_api;
 
+    g_wdb_dlopen_failed = true;
+    snprintf(g_wdb_dlopen_failed_guc, sizeof(g_wdb_dlopen_failed_guc), "%s", cur_guc);
     return &g_wdb_api;
 }
 
@@ -1162,7 +1338,18 @@ pg_warp_get_session(bool require_available)
     }
 
     if (g_wdb_sess && g_wdb_sess_pid == me && api->close_fn)
+    {
+        if (g_cancel_thread_started && g_cancel_thread_pid == me)
+        {
+            pthread_mutex_lock(&g_cancel_mu);
+            g_cancel_active = false;
+            g_cancel_sess = NULL;
+            while (g_cancel_in_flight)
+                pthread_cond_wait(&g_cancel_done_cv, &g_cancel_mu);
+            pthread_mutex_unlock(&g_cancel_mu);
+        }
         api->close_fn(g_wdb_sess);
+    }
     g_wdb_sess = NULL;
     g_reg_mirrors_cnt = 0;
     g_wdb_sess_temp_dir[0] = '\0';
@@ -1267,6 +1454,11 @@ pg_warp_close_backend_session(void)
     free(g_tx_pending_drops);
     g_tx_pending_drops = NULL;
     g_tx_pending_drops_cnt = g_tx_pending_drops_cap = 0;
+
+    clear_pending_publishes();
+    free(g_tx_pending_pubs);
+    g_tx_pending_pubs = NULL;
+    g_tx_pending_pubs_cap = 0;
 
     free(g_tx_abort_rm_dirs);
     g_tx_abort_rm_dirs = NULL;
@@ -1618,8 +1810,8 @@ pg_warp_check_mirror_fresh_for_snapshot(const PgWarpMirrorInfo *mi, Oid relid)
     if (!mi)
         return false;
 
-    /* 1. Own uncommitted writes in this transaction must always hit native PostgreSQL */
-    if (pg_warp_tx_is_dirty(relid))
+    /* 1. Own uncommitted writes or uncommitted sync in this transaction hit native PostgreSQL */
+    if (pg_warp_tx_is_dirty(relid) || pg_warp_tx_has_pending_publish(relid))
         return false;
 
     /* 2. Schema drift, bulk/non-PK full-resync, or in-flight 2PC forces fallback */
@@ -1789,7 +1981,7 @@ lookup_mirror_from_catalog(Oid relid, PgWarpMirrorInfo *out, bool hydrate_shmem)
                     out->synced_fxid = U64FromFullTransactionId(ReadNextFullTransactionId());
                     found = true;
 
-                    if (hydrate_shmem && pg_warp_shmem_available())
+                    if (hydrate_shmem && !pg_warp_tx_has_pending_publish(relid) && pg_warp_shmem_available())
                     {
                         if (!pg_warp_shmem_upsert_mirror(MyDatabaseId, out, false, false))
                             found = false; /* fail closed if shmem mirror table is full */
@@ -2099,8 +2291,33 @@ pg_warp_resolve_mirror_relid(Oid relid)
  * Trigger installation / removal helpers (ordinary, partitioned, sub-partitioned)
  * ------------------------------------------------------------------------- */
 static bool
-install_triggers_on_single_rel(const char *nspname, const char *relname, bool use_delta_pk)
+install_triggers_on_single_rel(Oid target_relid, const char *nspname, const char *relname, bool use_delta_pk)
 {
+    /* Fast non-blocking check: if the exact desired trigger set is already present
+     * on target_relid, skip DROP/CREATE TRIGGER to avoid taking AccessExclusiveLock
+     * and blocking concurrent SELECT readers during full re-syncs. */
+    if (OidIsValid(target_relid))
+    {
+        Oid   at[1] = {OIDOID};
+        Datum av[1] = {ObjectIdGetDatum(target_relid)};
+        int   crc = SPI_execute_with_args(
+            "SELECT count(*) FILTER (WHERE tgname = 'pg_warp_dirty_trg'), "
+            "       count(*) FILTER (WHERE tgname IN ('pg_warp_ins_trg','pg_warp_upd_trg','pg_warp_del_trg','pg_warp_trunc_trg')) "
+            "FROM pg_catalog.pg_trigger "
+            "WHERE tgrelid = $1 AND NOT tgisinternal "
+            "  AND tgname IN ('pg_warp_dirty_trg','pg_warp_ins_trg','pg_warp_upd_trg','pg_warp_del_trg','pg_warp_trunc_trg')",
+            1, at, av, NULL, true, 1);
+        if (crc == SPI_OK_SELECT && SPI_processed == 1)
+        {
+            bool  n1 = false, n2 = false;
+            int64 n_dirty = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &n1));
+            int64 n_delta = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &n2));
+            if ((!use_delta_pk && n_dirty == 1 && n_delta == 0) ||
+                (use_delta_pk && n_dirty == 0 && n_delta == 4))
+                return true;
+        }
+    }
+
     char          *qrel = (char *) quote_qualified_identifier(nspname, relname);
     StringInfoData sql;
     initStringInfo(&sql);
@@ -2156,7 +2373,7 @@ pg_warp_install_mirror_triggers(Oid relid, const char *nspname, const char *reln
     if (relkind == RELKIND_PARTITIONED_TABLE)
     {
         /* Install triggers on parent, intermediate sub-partitioned tables, and all leaves */
-        bool      all_ok = install_triggers_on_single_rel(nspname, relname, use_delta);
+        bool      all_ok = install_triggers_on_single_rel(relid, nspname, relname, use_delta);
         List     *inh = find_all_inheritors(relid, AccessShareLock, NULL);
         ListCell *lc;
         foreach(lc, inh)
@@ -2170,7 +2387,7 @@ pg_warp_install_mirror_triggers(Oid relid, const char *nspname, const char *reln
             char *cnn = OidIsValid(cnsp) ? get_namespace_name(cnsp) : NULL;
             if (cn && cnn)
             {
-                if (!install_triggers_on_single_rel(cnn, cn, use_delta))
+                if (!install_triggers_on_single_rel(cid, cnn, cn, use_delta))
                     all_ok = false;
             }
             if (cn)
@@ -2182,7 +2399,7 @@ pg_warp_install_mirror_triggers(Oid relid, const char *nspname, const char *reln
         return all_ok;
     }
 
-    return install_triggers_on_single_rel(nspname, relname, use_delta);
+    return install_triggers_on_single_rel(relid, nspname, relname, use_delta);
 }
 
 static void

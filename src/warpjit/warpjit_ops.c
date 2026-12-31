@@ -19,19 +19,30 @@
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
 
+/* Strict C/POSIX libc bytewise collation check (excludes libc C.UTF-8/C.utf8) */
 static bool
-warpjit_locale_str_is_c_order(const char *loc)
+warpjit_locale_str_is_strict_c_posix(const char *loc)
+{
+    if (!loc || !loc[0])
+        return false;
+    return strcmp(loc, "C") == 0 || strcmp(loc, "POSIX") == 0;
+}
+
+#ifdef COLLPROVIDER_BUILTIN
+/* Explicit allowlist of PG 17/18 COLLPROVIDER_BUILTIN bytewise-ordered locales */
+static bool
+warpjit_locale_str_is_builtin_c_order(const char *loc)
 {
     if (!loc || !loc[0])
         return false;
     return strcmp(loc, "C") == 0 ||
-           strcmp(loc, "POSIX") == 0 ||
            strcmp(loc, "C.UTF-8") == 0 ||
-           strcmp(loc, "C.utf8") == 0;
+           strcmp(loc, "PG_UNICODE_FAST") == 0;
 }
+#endif
 
-/* Public-catalog C/POSIX/C.UTF-8 bytewise collation check across PG 16/17/18
- * with zero ICU header dependency. Never returns true for locale-ordered collations. */
+/* Public-catalog bytewise collation check across PG 16/17/18 with zero ICU header
+ * dependency. Never falls back to collation object name (collname). */
 static bool
 warpjit_collation_is_c(Oid collid)
 {
@@ -51,7 +62,16 @@ warpjit_collation_is_c(Oid collid)
 
 #ifdef COLLPROVIDER_BUILTIN
         if (prov == COLLPROVIDER_BUILTIN)
-            ok = true;
+        {
+            bool  isnull = false;
+            Datum d = SysCacheGetAttr(DATABASEOID, tup, Anum_pg_database_datlocale, &isnull);
+            if (!isnull)
+            {
+                char *cs = TextDatumGetCString(d);
+                ok = warpjit_locale_str_is_builtin_c_order(cs);
+                pfree(cs);
+            }
+        }
 #endif
         if (!ok && prov == COLLPROVIDER_LIBC)
         {
@@ -60,7 +80,7 @@ warpjit_collation_is_c(Oid collid)
             if (!isnull)
             {
                 char *cs = TextDatumGetCString(d);
-                ok = warpjit_locale_str_is_c_order(cs);
+                ok = warpjit_locale_str_is_strict_c_posix(cs);
                 pfree(cs);
             }
         }
@@ -78,7 +98,16 @@ warpjit_collation_is_c(Oid collid)
     {
 #ifdef COLLPROVIDER_BUILTIN
         if (form->collprovider == COLLPROVIDER_BUILTIN)
-            ok = true;
+        {
+            bool  isnull = false;
+            Datum d = SysCacheGetAttr(COLLOID, tup, Anum_pg_collation_colllocale, &isnull);
+            if (!isnull)
+            {
+                char *cs = TextDatumGetCString(d);
+                ok = warpjit_locale_str_is_builtin_c_order(cs);
+                pfree(cs);
+            }
+        }
 #endif
         if (!ok && form->collprovider == COLLPROVIDER_LIBC)
         {
@@ -87,11 +116,9 @@ warpjit_collation_is_c(Oid collid)
             if (!isnull)
             {
                 char *cs = TextDatumGetCString(d);
-                ok = warpjit_locale_str_is_c_order(cs);
+                ok = warpjit_locale_str_is_strict_c_posix(cs);
                 pfree(cs);
             }
-            if (!ok)
-                ok = warpjit_locale_str_is_c_order(NameStr(form->collname));
         }
     }
     ReleaseSysCache(tup);

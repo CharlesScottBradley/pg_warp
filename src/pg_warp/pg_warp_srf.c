@@ -92,21 +92,31 @@ pg_warp_sql_srf(PG_FUNCTION_ARGS)
     }
 
     TupleTableSlot *volatile slot = NULL;
+    MemoryContext   volatile row_cxt = NULL;
 
     PG_TRY();
     {
         slot = MakeSingleTupleTableSlot(rsinfo->setDesc, &TTSOpsVirtual);
+        row_cxt = AllocSetContextCreate(CurrentMemoryContext,
+                                        "WarpDBSRFRowCxt",
+                                        ALLOCSET_DEFAULT_SIZES);
         for (int64_t r = 0; r < array.length; r++)
         {
             CHECK_FOR_INTERRUPTS();
+            MemoryContext oldc = MemoryContextSwitchTo(row_cxt);
             pg_warp_arrow_fill_slot(&schema, &array, (int64) r, rsinfo->setDesc, slot);
+            MemoryContextSwitchTo(oldc);
             tuplestore_puttupleslot(rsinfo->setResult, slot);
+            ExecClearTuple(slot);
+            MemoryContextReset(row_cxt);
         }
     }
     PG_FINALLY();
     {
         if (slot)
             ExecDropSingleTupleTableSlot(slot);
+        if (row_cxt)
+            MemoryContextDelete(row_cxt);
         pg_warp_arrow_release(&schema, &array);
         api->result_free_fn(res);
     }
@@ -749,21 +759,31 @@ pg_warp_lakehouse_scan_common(PG_FUNCTION_ARGS, const char *fn_name, const char 
     }
 
     TupleTableSlot *volatile slot = NULL;
+    MemoryContext   volatile row_cxt = NULL;
 
     PG_TRY();
     {
         slot = MakeSingleTupleTableSlot(rsinfo->setDesc, &TTSOpsVirtual);
+        row_cxt = AllocSetContextCreate(CurrentMemoryContext,
+                                        "WarpDBSRFRowCxt",
+                                        ALLOCSET_DEFAULT_SIZES);
         for (int64_t r = 0; r < array.length; r++)
         {
             CHECK_FOR_INTERRUPTS();
+            MemoryContext oldc = MemoryContextSwitchTo(row_cxt);
             pg_warp_arrow_fill_slot(&schema, &array, (int64) r, rsinfo->setDesc, slot);
+            MemoryContextSwitchTo(oldc);
             tuplestore_puttupleslot(rsinfo->setResult, slot);
+            ExecClearTuple(slot);
+            MemoryContextReset(row_cxt);
         }
     }
     PG_FINALLY();
     {
         if (slot)
             ExecDropSingleTupleTableSlot(slot);
+        if (row_cxt)
+            MemoryContextDelete(row_cxt);
         pg_warp_arrow_release(&schema, &array);
         api->result_free_fn(res);
     }

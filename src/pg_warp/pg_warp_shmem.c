@@ -302,7 +302,9 @@ pg_warp_shmem_upsert_mirror(
         s->wal_rows = info->wal_rows;
         s->deleted_rows = info->deleted_rows;
         s->synced_fxid = info->synced_fxid;
-        s->flags = info->flags;
+        /* A freshly allocated/evicted slot populated by an incremental delta sync
+         * cannot assert ALL_ASCII because only the delta rows were inspected. */
+        s->flags = advance_synced_only ? (info->flags & ~PG_WARP_FLAG_ALL_ASCII) : info->flags;
         if (info->mirror_name[0])
             snprintf(s->mirror_name, sizeof(s->mirror_name), "%s", info->mirror_name);
         if (info->dir_path[0])

@@ -11,7 +11,7 @@
 #   ./install.sh
 #   ./install.sh --warpjit-only
 #   ./install.sh --pg-config /usr/lib/postgresql/17/bin/pg_config
-#   ./install.sh --version v0.8.0 --dry-run
+#   ./install.sh --version v0.8.1 --dry-run
 #   ./install.sh --uninstall
 
 set -euo pipefail
@@ -129,9 +129,8 @@ detect_pg_config() {
   exit 1
 }
 
-read -r OS_ARCH LIB_EXT <<EOF
-$(detect_os_arch)
-EOF
+OS_ARCH_INFO="$(detect_os_arch)"
+read -r OS_ARCH LIB_EXT <<< "$OS_ARCH_INFO"
 
 PG_CONFIG_BIN="$(detect_pg_config)"
 PG_VER_RAW="$("$PG_CONFIG_BIN" --version)"
@@ -266,7 +265,7 @@ else
   tar -xzf "${TMP_WORK}/${TARBALL}" -C "${TMP_WORK}"
   BUNDLE_DIR="${TMP_WORK}/pg_warp-${VERSION}-pg${PG_MAJOR}-${OS_ARCH}"
   if [ ! -d "$BUNDLE_DIR" ]; then
-    BUNDLE_DIR="$(find "$TMP_WORK" -maxdepth 2 -name "warpjit.${LIB_EXT}" -exec dirname {} \; | head -n 1)/.."
+    BUNDLE_DIR="$(find "$TMP_WORK" -maxdepth 3 -name "warpjit.${LIB_EXT}" -exec dirname {} \; | head -n 1)/.."
   fi
 fi
 

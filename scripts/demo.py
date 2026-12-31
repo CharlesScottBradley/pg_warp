@@ -191,7 +191,7 @@ def main() -> None:
     libdir = "" if args.installed else str(root / "build")
     extdir = "" if args.installed else str(root)
 
-    print("pg_warp v0.8.0 live demo")
+    print("pg_warp v0.8.1 live demo")
     print("=" * 64)
 
     # 1. Standalone warpjit vs llvmjit vs jit=off
@@ -292,7 +292,8 @@ def main() -> None:
         r_wdb = pg.psql(f"SET pg_warp.accelerate = on; {olap_q}")
         assert rows_match(r_pg, r_wdb), "Result parity mismatch"
 
-        print(f"  Native PG 18      : {pg_olap_ms:7.2f} ms")
+        pg_major = pg_ver.split()[0].split(".")[0]
+        print(f"  Native PG {pg_major:<2}      : {pg_olap_ms:7.2f} ms")
         print(f"  pg_warp (cold)    : {wdb_cold_ms:7.2f} ms (backend={backend})")
         print(f"  pg_warp (warm)    : {wdb_warm_ms:7.2f} ms ({pg_olap_ms / max(wdb_warm_ms, 0.01):.1f}x faster, exact parity verified)")
 
