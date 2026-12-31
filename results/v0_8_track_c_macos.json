@@ -1,0 +1,281 @@
+{
+  "version": "0.8.0",
+  "benchmark": "track_c_and_warpjit_c4",
+  "platform": "Apple M5 Max (18 cores, arm64)",
+  "os": "Darwin",
+  "arch": "arm64",
+  "cpu_count": 18,
+  "postgresql_version": "18.6 (Homebrew)",
+  "runs_per_query": 5,
+  "track_c": {
+    "sync_ms": {
+      "tc_utf8": 60.44,
+      "tc_events": 56.01,
+      "tc_tree": 25.99,
+      "tc_cust": 14.92,
+      "tc_ord": 28.11,
+      "tc_json_arr": 204.07
+    },
+    "summary": {
+      "queries_total": 8,
+      "pg18_total_warm_ms": 3497.64,
+      "pg_warp_total_warm_ms": 124.87,
+      "total_speedup": 28.01,
+      "geomean_speedup": 4.54
+    },
+    "queries": {
+      "utf8_substr_like": {
+        "pg18_warm_ms": 18.06,
+        "pg_warp_cold_ms": 24.85,
+        "pg_warp_cold_compile_ms": 0.0,
+        "pg_warp_warm_ms": 12.25,
+        "speedup": 1.47,
+        "pg18_trials_ms": [
+          18.06,
+          19.34,
+          18.45,
+          17.76,
+          18.04
+        ],
+        "pg_warp_trials_ms": [
+          12.58,
+          12.25,
+          12.24,
+          12.51,
+          12.18
+        ]
+      },
+      "interval_arith_extract": {
+        "pg18_warm_ms": 23.52,
+        "pg_warp_cold_ms": 14.59,
+        "pg_warp_cold_compile_ms": 0.0,
+        "pg_warp_warm_ms": 4.81,
+        "speedup": 4.89,
+        "pg18_trials_ms": [
+          23.64,
+          23.53,
+          23.46,
+          23.3,
+          23.52
+        ],
+        "pg_warp_trials_ms": [
+          5.15,
+          4.68,
+          4.62,
+          4.81,
+          4.84
+        ]
+      },
+      "distinct_on_latest": {
+        "pg18_warm_ms": 95.88,
+        "pg_warp_cold_ms": 38.27,
+        "pg_warp_cold_compile_ms": 0.0,
+        "pg_warp_warm_ms": 28.36,
+        "speedup": 3.38,
+        "pg18_trials_ms": [
+          96.25,
+          95.88,
+          96.97,
+          95.0,
+          94.41
+        ],
+        "pg_warp_trials_ms": [
+          28.56,
+          28.27,
+          28.1,
+          28.36,
+          28.43
+        ]
+      },
+      "with_recursive_tree": {
+        "pg18_warm_ms": 5.54,
+        "pg_warp_cold_ms": 68.28,
+        "pg_warp_cold_compile_ms": 0.0,
+        "pg_warp_warm_ms": 12.11,
+        "speedup": 0.46,
+        "pg18_trials_ms": [
+          5.54,
+          5.54,
+          5.51,
+          5.64,
+          5.69
+        ],
+        "pg_warp_trials_ms": [
+          12.98,
+          12.11,
+          12.12,
+          12.11,
+          11.84
+        ]
+      },
+      "lateral_topk_per_cust": {
+        "pg18_warm_ms": 1667.42,
+        "pg_warp_cold_ms": 23.63,
+        "pg_warp_cold_compile_ms": 0.0,
+        "pg_warp_warm_ms": 7.1,
+        "speedup": 234.78,
+        "pg18_trials_ms": [
+          1666.03,
+          1683.24,
+          1664.87,
+          1687.12,
+          1667.42
+        ],
+        "pg_warp_trials_ms": [
+          7.18,
+          7.11,
+          7.07,
+          7.1,
+          6.93
+        ]
+      },
+      "lateral_agg_countbug": {
+        "pg18_warm_ms": 1658.62,
+        "pg_warp_cold_ms": 27.39,
+        "pg_warp_cold_compile_ms": 0.0,
+        "pg_warp_warm_ms": 6.75,
+        "speedup": 245.83,
+        "pg18_trials_ms": [
+          1656.32,
+          1654.41,
+          1658.62,
+          1673.66,
+          1780.32
+        ],
+        "pg_warp_trials_ms": [
+          6.66,
+          6.75,
+          6.82,
+          6.84,
+          6.6
+        ]
+      },
+      "jsonb_contains_has": {
+        "pg18_warm_ms": 16.45,
+        "pg_warp_cold_ms": 46.58,
+        "pg_warp_cold_compile_ms": 0.0,
+        "pg_warp_warm_ms": 27.27,
+        "speedup": 0.6,
+        "pg18_trials_ms": [
+          16.56,
+          16.11,
+          16.45,
+          21.01,
+          15.86
+        ],
+        "pg_warp_trials_ms": [
+          26.94,
+          26.89,
+          27.38,
+          27.7,
+          27.27
+        ]
+      },
+      "array_3vl_any_overlap": {
+        "pg18_warm_ms": 12.13,
+        "pg_warp_cold_ms": 51.93,
+        "pg_warp_cold_compile_ms": 0.0,
+        "pg_warp_warm_ms": 26.22,
+        "speedup": 0.46,
+        "pg18_trials_ms": [
+          11.53,
+          12.13,
+          10.67,
+          12.54,
+          12.69
+        ],
+        "pg_warp_trials_ms": [
+          24.87,
+          26.46,
+          22.6,
+          26.22,
+          30.16
+        ]
+      }
+    }
+  },
+  "warpjit_c4_1m": {
+    "off": {
+      "available": true,
+      "queries": {
+        "bool_and_or_agg_1m": {
+          "cold_ms": 83.0,
+          "cold_jit_ms": 0.0,
+          "warm_median_ms": 83.62,
+          "warm_trials_ms": [
+            84.12,
+            79.08,
+            87.62,
+            83.62,
+            82.59
+          ]
+        },
+        "text_c_range_1m": {
+          "cold_ms": 62.21,
+          "cold_jit_ms": 0.0,
+          "warm_median_ms": 61.82,
+          "warm_trials_ms": [
+            63.3,
+            61.74,
+            61.82,
+            61.66,
+            62.52
+          ]
+        },
+        "text_distinct_nullif_1m": {
+          "cold_ms": 100.09,
+          "cold_jit_ms": 0.0,
+          "warm_median_ms": 98.9,
+          "warm_trials_ms": [
+            99.95,
+            103.18,
+            97.93,
+            98.9,
+            98.84
+          ]
+        }
+      }
+    },
+    "warpjit": {
+      "available": true,
+      "queries": {
+        "bool_and_or_agg_1m": {
+          "cold_ms": 72.3,
+          "cold_jit_ms": 6.52,
+          "warm_median_ms": 72.25,
+          "warm_trials_ms": [
+            73.34,
+            72.7,
+            71.51,
+            71.51,
+            72.25
+          ]
+        },
+        "text_c_range_1m": {
+          "cold_ms": 50.3,
+          "cold_jit_ms": 5.93,
+          "warm_median_ms": 51.44,
+          "warm_trials_ms": [
+            50.8,
+            50.4,
+            53.45,
+            51.44,
+            53.48
+          ]
+        },
+        "text_distinct_nullif_1m": {
+          "cold_ms": 85.98,
+          "cold_jit_ms": 6.24,
+          "warm_median_ms": 85.05,
+          "warm_trials_ms": [
+            86.36,
+            85.05,
+            85.99,
+            83.89,
+            84.06
+          ]
+        }
+      }
+    }
+  }
+}

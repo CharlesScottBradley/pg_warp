@@ -2,6 +2,28 @@
 
 All notable changes to `pg_warp` are documented in this file.
 
+## [0.8.0] - 2026-12-31
+
+### Phase 2 Track C (`WarpDB v2.5.0` SQL Surface Expansion) & Sub-Track C4 Standalone `warpjit` Ops
+- **Capability Handshake & `WarpDB v2.5.0` Alignment (`deps.env`, `include/warpdb_c.h`, `src/pg_warp/{pg_warp_internal.h,pg_warp_catalog.c,pg_warp_init.c}`):**
+  - Rolled `deps.env` to `WARPDB_VERSION="v2.5.0"` with verified SHA-256 digests across `darwin-arm64`, `linux-aarch64`, and `linux-x86_64`, preserving `WARPDB_C_ABI_VERSION == 2` and zero hard link dependencies.
+  - Resolved additive `warpdb_capabilities()` via optional `dlsym` (`0x7F` across all 7 Track C capability bits, exposed in `warp.status()`), ensuring older `libwarpdb v2.x` binaries degrade fail-closed cleanly.
+- **UTF-8 String Lift & Strict `C`/`POSIX` Collation Certification (`src/pg_warp/pg_warp_deparse.c`):**
+  - Certified UTF-8 codepoint string operations (`substr`, 3-arg `SUBSTRING(s FROM pos FOR len)` preserving PostgreSQL negative-length errors, `left`, `right`, `strpos`, `position`, `length`/`char_length`, and `LIKE '_'`) under `PG_UTF8` when `WARPDB_CAP_UTF8_STR` is advertised.
+  - Added `collation_is_strict_c_posix()` (explicitly excluding PostgreSQL 17/18 built-in `C.UTF-8` via `pg_database`/`pg_collation` catalogs) to guard `lower()`, `upper()`, and `ILIKE`, and added safe `T_CollateExpr` unwrapping so consumers validate `inputcollid` directly.
+- **First-Class 16-Byte `INTERVAL` & Native Arrow `+l` `ARRAY` Mirrors (`src/pg_warp/{pg_warp_arrow.c,pg_warp_catalog.c,pg_warp_planner.c,pg_warp_deparse.c,pg_warp_sync.c}`):**
+  - Added `CK_INTERVAL` (`"tin"` `ArrowMonthDayNano` with `INT64_MAX / 1000` overflow guard and `soft_fail_unsupported` fallback), prepared `$1` `INTERVAL` JSON parameter binding, `EXTRACT(YEAR..EPOCH FROM interval)`, `F_TIMESTAMP_MI`/`F_TIMESTAMPTZ_MI`, and `timestamptz_interval_is_dst_safe()` (declining DST-dependent calendar intervals under non-fixed session timezones).
+  - Added native Arrow `+l` encoding (`CK_LIST_I32`, `CK_LIST_I64`, `CK_LIST_UTF8`) for 1-D, 1-based `int4[]`, `int8[]`, `text[]`, and `varchar[]` columns, safe binary-coercible `ArrayCoerceExpr` unwrapping (`varchar[] <-> unbounded text[]`), full 3VL `ANY`/`ALL` (`=`, `<>`, `<`, `<=`, `>`, `>=`), `@>`, `<@`, `&&`, and `T_ArrayExpr` deparsing.
+  - Mixed wire-encoding version tags into `pg_warp_compute_schema_hash()` for `INTERVALOID` and native array OIDs, and checked live `schema_hash` inside `pg_warp_sync_mirror_internal()` so upgrades force clean full resync even with zero pending DML.
+- **Certified `DISTINCT ON`, `WITH RECURSIVE`, `LATERAL`, and Extended `JSONB` (`src/pg_warp/pg_warp_deparse.c`):**
+  - Certified `SELECT DISTINCT ON (...)` (requiring `ORDER BY`), semi-naive `WITH RECURSIVE` (explicit `"_c1"..` CTE column aliases; declining `SEARCH`/`CYCLE`), `LATERAL` `RTE_SUBQUERY` (keeping `RTE_FUNCTION` declined), and extended `JSONB` (`?`, `@>`, `<@`, integer `->`/`->>`, chained paths rejecting `'$'` keys, and `jsonb_typeof`).
+  - Updated `deparse_order_limit_offset()` to emit 1-based output ordinals (`ORDER BY 1`) for all non-resjunk targetlist items, eliminating `"_c1"` alias shadowing against subquery/LATERAL outputs.
+- **Sub-Track C4 Standalone `warpjit` Inline Ops (`src/warpjit/{warpjit_ops.c,warpjit_expr.c}`):**
+  - Added `DEFAULT_COLLATION_OID` fast path in `warpjit_collation_is_deterministic()`, inlined `F_BOOLAND_STATEFUNC` (2515) and `F_BOOLOR_STATEFUNC` (2516) with boolean normalization, inlined `C`/`POSIX` `F_TEXT_LT`/`LE`/`GT`/`GE` (740 through 743) with TOAST fallback, and inlined deterministic `F_TEXTEQ` inside `EEOP_DISTINCT`/`EEOP_NOT_DISTINCT`/`EEOP_NULLIF` with dedicated `WarpJitStepPlan::inlined_text_eq` cache-hash isolation (salt `0x00080000U`). `warpjit.{dylib,so}` remains 100% independent of `libwarpdb` and private PostgreSQL structs.
+- **Extension Upgrade, Parity Suite, and Locked v0.8.0 Benchmarks (`sql/pg_warp--{0.7.3--0.8.0,0.8.0}.sql`, `tests/test_v0_8_track_c_parity.py`, `bench/run_track_c_bench.py`, `results/v0_8_*.json`, `docs/V0_8_VERDICT.md`):**
+  - Added `tests/test_v0_8_track_c_parity.py` (`520/520` differential parity queries passing 100% across macOS PG 18.6, ARM64 Linux Docker PG 16, 17, and 18, and UBSan/ASan, plus cold-restart `schema_hash` upgrade test).
+  - Locked `results/v0_8_{tpch,track_c,warpjit}_{macos,linux_a64}.json`: 22/22 TPC-H SF1 warm total improved to `102.67 ms` (`30.46x` vs. Stock PG 18) on Apple M5 Max and `229.28 ms` (`21.24x` vs. Stock PG 18 + `llvmjit`) on ARM64 Linux; Track C 8-query total reached `28.01x` on Apple M5 Max and `15.95x` (`8/8` wins) on ARM64 Linux (`114x` to `245x` on Tier 1 `LATERAL` decorrelation).
+
 ## [0.7.3] - 2026-12-31
 
 ### `WarpDB v2.4.1` Runtime Alignment (Auto-Parameterized WJIT Cache + Native `ALP`/`STR_FSST` Mirrors)

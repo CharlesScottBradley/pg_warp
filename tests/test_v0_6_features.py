@@ -68,7 +68,7 @@ def test_suite_1_upgrade_hybrid_and_direct_scan(root: Path, libwarpdb: str) -> N
             "pg_warp.zygote": "on",
         },
     ) as pg:
-        # 1. Full 0.1 -> 0.7.3 extension upgrade chain
+        # 1. Full 0.1 -> 0.8.0 extension upgrade chain
         pg.psql("""
             CREATE EXTENSION pg_warp VERSION '0.1';
             ALTER EXTENSION pg_warp UPDATE TO '0.2';
@@ -83,10 +83,11 @@ def test_suite_1_upgrade_hybrid_and_direct_scan(root: Path, libwarpdb: str) -> N
             ALTER EXTENSION pg_warp UPDATE TO '0.7.1';
             ALTER EXTENSION pg_warp UPDATE TO '0.7.2';
             ALTER EXTENSION pg_warp UPDATE TO '0.7.3';
+            ALTER EXTENSION pg_warp UPDATE TO '0.8.0';
         """)
-        assert pg.query_rows("SELECT extversion FROM pg_extension WHERE extname = 'pg_warp';") == ["0.7.3"]
+        assert pg.query_rows("SELECT extversion FROM pg_extension WHERE extname = 'pg_warp';") == ["0.8.0"]
         st = json.loads(pg.query_rows("SELECT warp.status();")[0])
-        assert st["version"] == "0.7.3", f"Unexpected version: {st}"
+        assert st["version"] == "0.8.0", f"Unexpected version: {st}"
         assert st["warpdb_abi_version"] >= 2, f"Expected WarpDB ABI >= 2, got {st}"
 
         # 2. Hybrid mirrored fact + unmirrored lookup table (including an unprojected bytea column!)
@@ -248,7 +249,7 @@ def test_suite_2_types_uuid_jsonb_decimal_date_and_sync(root: Path, libwarpdb: s
                 """)
                 assert prep_u == ["2"], f"UUID param mismatch: {prep_u}"
 
-                # JSONB ->> and chained -> ... ->> (and fail-closed on @>, array -> 0, jsonb =)
+                # JSONB ->>, chained -> ... ->>, @>, and -> int (v0.8 Track C) + fail-closed on ?| and jsonb =
                 assert_accel_parity(
                     pg, "jsonb-arrow-text",
                     "SELECT payload->>'env', payload->'meta'->>'region', payload->'meta'->>'note' FROM u_orders ORDER BY uid;",
@@ -257,8 +258,9 @@ def test_suite_2_types_uuid_jsonb_decimal_date_and_sync(root: Path, libwarpdb: s
                     pg, "jsonb-groupby",
                     "SELECT payload->>'env' AS e, count(*) FROM u_orders WHERE payload->'meta'->>'region' = 'us-east' GROUP BY 1 ORDER BY 1;",
                 )
-                assert_declined_parity(pg, "jsonb-contains-decline", "SELECT count(*) FROM u_orders WHERE payload @> '{\"env\":\"prod\"}'::jsonb;")
-                assert_declined_parity(pg, "jsonb-arr-decline", "SELECT payload->'meta'->'arr'->>0 FROM u_orders ORDER BY uid;")
+                assert_accel_parity(pg, "jsonb-contains-v08", "SELECT count(*) FROM u_orders WHERE payload @> '{\"env\":\"prod\"}'::jsonb;")
+                assert_accel_parity(pg, "jsonb-arr-v08", "SELECT payload->'meta'->'arr'->>0 FROM u_orders ORDER BY uid;")
+                assert_declined_parity(pg, "jsonb-exists-any-decline", "SELECT count(*) FROM u_orders WHERE payload ?| ARRAY['env', 'other'];")
                 assert_declined_parity(pg, "jsonb-eq-decline", "SELECT count(*) FROM u_orders WHERE payload = payload;")
 
                 # Exact SUM(int8) > INT64_MAX (19_000_000_000_000_000_001)

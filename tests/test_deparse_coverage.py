@@ -889,11 +889,17 @@ def main() -> None:
         )
         print("  [PASS] ROLLUP, CUBE, GROUP BY CASE, simple CASE expr WHEN, DATE_TRUNC, STDDEV_SAMP, VAR_POP, PERCENTILE_CONT")
 
+        # 9B. Track C v0.8.0 newly certified constructs (accelerated with exact PG parity!)
+        check_accelerated(pg, "recursive-cte", "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 3) SELECT count(*) FROM r, sales;")
+        check_accelerated(pg, "lateral-join", "SELECT s.id, x.v FROM sales s, LATERAL (SELECT s.amt * 2 AS v) x ORDER BY s.id;")
+        check_accelerated(pg, "distinct-on", "SELECT DISTINCT ON (dept) dept, id, amt FROM sales ORDER BY dept, amt DESC;")
+        print("  [PASS] Track C RECURSIVE CTE, LATERAL subquery, and DISTINCT ON accelerate with exact PG parity")
+
         # 10. Strict Fail-Closed Decline Matrix (zero errors, cleanly delegated to native PG)
         decline_cases = [
-            ("recursive-cte", "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 3) SELECT count(*) FROM r, sales;"),
-            ("lateral-join", "SELECT s.id, x.v FROM sales s, LATERAL (SELECT s.amt * 2 AS v) x ORDER BY s.id;"),
-            ("distinct-on", "SELECT DISTINCT ON (dept) dept, id, amt FROM sales ORDER BY dept, amt DESC;"),
+            ("recursive-cte-cycle", "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 3) CYCLE n SET is_cycle USING path SELECT count(*) FROM r, sales;"),
+            ("lateral-function", "SELECT s.id, g.v FROM sales s, LATERAL generate_series(1, 2) g(v) ORDER BY s.id, g.v;"),
+            ("distinct-on-no-order", "SELECT DISTINCT ON (dept) dept, id FROM sales;"),
             ("window-groups", "SELECT id, sum(amt) OVER (ORDER BY grp GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM sales ORDER BY id;"),
             ("window-exclude", "SELECT id, sum(amt) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM sales ORDER BY id;"),
             ("window-filter", "SELECT id, count(*) FILTER (WHERE amt > 100) OVER (PARTITION BY dept) FROM sales ORDER BY id;"),

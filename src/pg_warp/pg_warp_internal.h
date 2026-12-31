@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Charles Scott Bradley
  * Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
  *
- * Internal declarations for the pg_warp PostgreSQL extension (v0.7.3):
+ * Internal declarations for the pg_warp PostgreSQL extension (v0.8.0):
  *   - optional shared pg_warp_zygote BackgroundWorker (libwarpcc)
  *   - shared-memory mirror freshness registry and sync-worker coordination
  *   - native PG 16/17/18 logical decoding plugin + PK-delta incremental sync
@@ -151,7 +151,9 @@ typedef struct WarpdbApi
     void              *dl_handle;
     bool               available;
     uint32_t           abi_version;
+    uint64_t           capabilities;
     uint32_t          (*abi_version_fn)(void);
+    uint64_t          (*capabilities_fn)(void);
     warpdb_session_t *(*open_fn)(const char *, const char *, const char *, int32_t, int32_t);
     void              (*close_fn)(warpdb_session_t *);
     int32_t           (*cancel_fn)(warpdb_session_t *);
@@ -294,6 +296,7 @@ bool pg_warp_zygote_socket_exists(void);
 /* pg_warp_catalog.c */
 const WarpdbApi *pg_warp_get_warpdb_api(void);
 uint32_t pg_warp_warpdb_abi_version(void);
+uint64_t pg_warp_warpdb_capabilities(void);
 warpdb_session_t *pg_warp_get_session(bool require_available);
 warpdb_result_t *pg_warp_execute_cancellable(warpdb_session_t *sess, const char *sql, const char *opts_json);
 int32_t pg_warp_execute_cancellable_export(warpdb_session_t *sess, const char *select_sql, const char *out_path, int64_t *out_rows);

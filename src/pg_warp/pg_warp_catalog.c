@@ -844,6 +844,7 @@ try_dlopen_warpdb(const char *path)
     memset(&tmp, 0, sizeof(tmp));
     tmp.dl_handle = h;
     tmp.abi_version_fn = (uint32_t (*)(void)) dlsym(h, "warpdb_abi_version");
+    tmp.capabilities_fn = (uint64_t (*)(void)) dlsym(h, "warpdb_capabilities");
     tmp.open_fn = (warpdb_session_t *(*)(const char *, const char *, const char *, int32_t, int32_t))
         dlsym(h, "warpdb_open");
     tmp.close_fn = (void (*)(warpdb_session_t *)) dlsym(h, "warpdb_close");
@@ -897,6 +898,7 @@ try_dlopen_warpdb(const char *path)
         /* Pin valid DSO with RTLD_NODELETE so on_proc_exit callbacks stay safe */
         (void) dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
         tmp.abi_version = tmp.abi_version_fn ? tmp.abi_version_fn() : 1u;
+        tmp.capabilities = tmp.capabilities_fn ? tmp.capabilities_fn() : 0ULL;
         tmp.available = true;
         g_wdb_api = tmp;
         return true;
@@ -963,6 +965,13 @@ pg_warp_warpdb_abi_version(void)
 {
     const WarpdbApi *api = pg_warp_get_warpdb_api();
     return (api && api->available) ? api->abi_version : 0u;
+}
+
+uint64_t
+pg_warp_warpdb_capabilities(void)
+{
+    const WarpdbApi *api = pg_warp_get_warpdb_api();
+    return (api && api->available) ? api->capabilities : 0ULL;
 }
 
 bool
@@ -1400,6 +1409,21 @@ pg_warp_compute_schema_hash(TupleDesc tupdesc)
              * an in-place upgrade from ABI v1 to ABI v2 forces mirror resync cleanly. */
             uint8 uver = (pg_warp_warpdb_abi_version() >= 2u) ? 2 : 1;
             h = fnv1a_bytes(h, &uver, sizeof(uver));
+        }
+        else if (typid == INTERVALOID)
+        {
+            /* Mix INTERVAL wire-encoding version (v1 text vs v2 native Arrow "tin") so
+             * upgrading libwarpdb to Track C automatically resyncs text-encoded mirrors. */
+            uint8 iver = ((pg_warp_warpdb_capabilities() & WARPDB_CAP_INTERVAL) != 0ULL) ? 2 : 1;
+            h = fnv1a_bytes(h, &iver, sizeof(iver));
+        }
+        else if (typid == INT4ARRAYOID || typid == INT8ARRAYOID ||
+                 typid == TEXTARRAYOID || typid == VARCHARARRAYOID)
+        {
+            /* Mix array wire-encoding version (v1 text vs v2 native Arrow +l) so
+             * pre-v0.8 text-encoded array mirrors automatically trigger resync cleanly. */
+            uint8 aver = ((pg_warp_warpdb_capabilities() & WARPDB_CAP_ARRAY_EXT) != 0ULL) ? 2 : 1;
+            h = fnv1a_bytes(h, &aver, sizeof(aver));
         }
     }
     return (int64) h;

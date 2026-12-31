@@ -554,7 +554,7 @@ def test_non_preloaded_fallback(root: Path, libwarpdb: str) -> None:
     ) as pg:
         pg.psql("CREATE EXTENSION pg_warp;")
         st = json.loads(pg.query_rows("SELECT warp.status();")[0])
-        assert st["shmem_active"] is False and st["version"] == "0.7.3", f"Unexpected non-preloaded status: {st}"
+        assert st["shmem_active"] is False and st["version"] == "0.8.0", f"Unexpected non-preloaded status: {st}"
         pg.psql("CREATE TABLE np (id int4 PRIMARY KEY, x int4 NOT NULL); INSERT INTO np VALUES (1, 10), (2, 20);")
         pg.psql("SELECT * FROM warp.warpdb_sync('np'::regclass);")
         exp_np = "\n".join(pg.query_rows("LOAD 'pg_warp'; SET pg_warp.accelerate = on; SET pg_warp.min_cost = 0; EXPLAIN SELECT sum(x) FROM np;"))

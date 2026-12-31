@@ -23,6 +23,7 @@ typedef struct WarpJitStepPlan
     bool       inlined_func;
     bool       inlined_agg;
     bool       inlined_byref_extrema;
+    bool       inlined_text_eq;
     bool       stack_numeric_buf;
     bool       clear_arg1_after;
     bool       is_jump_target;
@@ -486,6 +487,7 @@ warpjit_build_plan(ExprState *state, int jit_flags, WarpJitStepPlan *plans)
         plans[i].inlined_func = false;
         plans[i].inlined_agg = false;
         plans[i].inlined_byref_extrema = false;
+        plans[i].inlined_text_eq = false;
         plans[i].stack_numeric_buf = false;
         plans[i].clear_arg1_after = false;
         plans[i].is_jump_target = false;
@@ -529,6 +531,15 @@ warpjit_build_plan(ExprState *state, int jit_flags, WarpJitStepPlan *plans)
             {
                 plans[i].inlined_byref_extrema = true;
             }
+        }
+        else if (allow_inline &&
+                 (code == EEOP_DISTINCT || code == EEOP_NOT_DISTINCT || code == EEOP_NULLIF) &&
+                 op->d.func.finfo != NULL && op->d.func.fcinfo_data != NULL &&
+                 op->d.func.finfo->fn_oid == F_TEXTEQ)
+        {
+            Oid coll = op->d.func.fcinfo_data->fncollation;
+            if (warpjit_op_can_inline_func(F_TEXTEQ, 2, coll))
+                plans[i].inlined_text_eq = true;
         }
     }
 
@@ -742,7 +753,7 @@ warpjit_hash_plan(ExprState *state, int jit_flags, const WarpJitStepPlan *plans,
 
     warpjit_key_init(key);
     warpjit_key_mix32(key, (uint32_t) PG_VERSION_NUM);
-    warpjit_key_mix32(key, 0x00070100U);
+    warpjit_key_mix32(key, 0x00080000U);
     warpjit_key_mix32(key, (uint32_t) (jit_flags & (PGJIT_OPT3 | PGJIT_INLINE | PGJIT_DEFORM)));
     warpjit_key_mix32(key, (uint32_t) (warpjit_guc_opt_level == 0 ? 0 : 3));
     warpjit_key_mix32(key, (uint32_t) n);
@@ -758,7 +769,8 @@ warpjit_hash_plan(ExprState *state, int jit_flags, const WarpJitStepPlan *plans,
                                            (pl->is_jump_target ? 4U : 0U) |
                                            (pl->inlined_byref_extrema ? 8U : 0U) |
                                            (pl->stack_numeric_buf ? 16U : 0U) |
-                                           (pl->clear_arg1_after ? 32U : 0U)));
+                                           (pl->clear_arg1_after ? 32U : 0U) |
+                                           (pl->inlined_text_eq ? 64U : 0U)));
         warpjit_key_mix32(key, (uint32_t) (pl->promoted_to_step + 1));
         warpjit_key_mix32(key, (uint32_t) (pl->arg_producer[0] + 1));
         warpjit_key_mix32(key, (uint32_t) (pl->arg_producer[1] + 1));
@@ -1722,59 +1734,134 @@ warpjit_expr_emit_function(
             case EEOP_NOT_DISTINCT:
             {
                 int is_dist = (pl->opcode == EEOP_DISTINCT) ? 1 : 0;
-                warpjit_buf_printf(b,
-                    "  { u8* fc = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
-                    "    u8 n0 = RD(u8, fc, OFF_FC_ARGS + OFF_NL_NULL);\n"
-                    "    u8 n1 = RD(u8, fc, OFF_FC_ARGS + SZ_NLDATUM + OFF_NL_NULL);\n"
-                    "    if (n0 && n1) { %s = (Datum)%du; %s = 0; }\n"
-                    "    else if (n0 || n1) { %s = (Datum)%du; %s = 0; }\n"
-                    "    else {\n"
-                    "      RD(u8, fc, OFF_FC_ISNULL) = 0;\n"
-                    "      void* fn = RD(void*, STEP(%d), OFF_ST_FUNC_FNADDR);\n"
-                    "      Datum eq = warpjit_call_pgfn(fn, fc);\n"
-                    "      u8 isn = RD(u8, fc, OFF_FC_ISNULL);\n"
-                    "      %s = isn;\n"
-                    "      %s = (!isn && %d) ? (Datum)(eq ? 0u : 1u) : eq;\n"
-                    "    }\n"
-                    "  }\n",
-                    i,
-                    rv, (unsigned int) (1 - is_dist), rn,
-                    rv, (unsigned int) is_dist, rn,
-                    i, rn, rv, is_dist);
+                if (pl->inlined_text_eq)
+                {
+                    warpjit_buf_printf(b,
+                        "  { u8* fc = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
+                        "    u8 n0 = RD(u8, fc, OFF_FC_ARGS + OFF_NL_NULL);\n"
+                        "    u8 n1 = RD(u8, fc, OFF_FC_ARGS + SZ_NLDATUM + OFF_NL_NULL);\n"
+                        "    if (n0 && n1) { %s = (Datum)%du; %s = 0; }\n"
+                        "    else if (n0 || n1) { %s = (Datum)%du; %s = 0; }\n"
+                        "    else {\n"
+                        "      Datum ta = RD(Datum, fc, OFF_FC_ARGS + OFF_NL_VAL);\n"
+                        "      Datum tb = RD(Datum, fc, OFF_FC_ARGS + SZ_NLDATUM + OFF_NL_VAL);\n"
+                        "      u8 eqf = 0;\n"
+                        "      if (__builtin_expect(wj_text_eq_fast(ta, tb, &eqf), 1)) {\n"
+                        "        %s = 0;\n"
+                        "        %s = (Datum)(%d ? (eqf ? 0u : 1u) : (u32)eqf);\n"
+                        "      } else {\n"
+                        "        RD(u8, fc, OFF_FC_ISNULL) = 0;\n"
+                        "        void* fn = RD(void*, STEP(%d), OFF_ST_FUNC_FNADDR);\n"
+                        "        Datum eq = warpjit_call_pgfn(fn, fc);\n"
+                        "        u8 isn = RD(u8, fc, OFF_FC_ISNULL);\n"
+                        "        %s = isn;\n"
+                        "        %s = (!isn && %d) ? (Datum)(eq ? 0u : 1u) : eq;\n"
+                        "      }\n"
+                        "    }\n"
+                        "  }\n",
+                        i,
+                        rv, (unsigned int) (1 - is_dist), rn,
+                        rv, (unsigned int) is_dist, rn,
+                        rn, rv, is_dist,
+                        i, rn, rv, is_dist);
+                }
+                else
+                {
+                    warpjit_buf_printf(b,
+                        "  { u8* fc = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
+                        "    u8 n0 = RD(u8, fc, OFF_FC_ARGS + OFF_NL_NULL);\n"
+                        "    u8 n1 = RD(u8, fc, OFF_FC_ARGS + SZ_NLDATUM + OFF_NL_NULL);\n"
+                        "    if (n0 && n1) { %s = (Datum)%du; %s = 0; }\n"
+                        "    else if (n0 || n1) { %s = (Datum)%du; %s = 0; }\n"
+                        "    else {\n"
+                        "      RD(u8, fc, OFF_FC_ISNULL) = 0;\n"
+                        "      void* fn = RD(void*, STEP(%d), OFF_ST_FUNC_FNADDR);\n"
+                        "      Datum eq = warpjit_call_pgfn(fn, fc);\n"
+                        "      u8 isn = RD(u8, fc, OFF_FC_ISNULL);\n"
+                        "      %s = isn;\n"
+                        "      %s = (!isn && %d) ? (Datum)(eq ? 0u : 1u) : eq;\n"
+                        "    }\n"
+                        "  }\n",
+                        i,
+                        rv, (unsigned int) (1 - is_dist), rn,
+                        rv, (unsigned int) is_dist, rn,
+                        i, rn, rv, is_dist);
+                }
                 break;
             }
 
             case EEOP_NULLIF:
                 /* Apply make_ro BEFORE calling equality function (matches PG 16.7+/17.3+/18.0
                  * fix for R/W expanded objects). */
-                warpjit_buf_printf(b,
-                    "  { u8* fc = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
-                    "    u8 n0 = RD(u8, fc, OFF_FC_ARGS + OFF_NL_NULL);\n"
-                    "    u8 n1 = RD(u8, fc, OFF_FC_ARGS + SZ_NLDATUM + OFF_NL_NULL);\n"
-                    "    Datum a0 = RD(Datum, fc, OFF_FC_ARGS + OFF_NL_VAL);\n"
+                if (pl->inlined_text_eq)
+                {
+                    warpjit_buf_printf(b,
+                        "  { u8* fc = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
+                        "    u8 n0 = RD(u8, fc, OFF_FC_ARGS + OFF_NL_NULL);\n"
+                        "    u8 n1 = RD(u8, fc, OFF_FC_ARGS + SZ_NLDATUM + OFF_NL_NULL);\n"
+                        "    Datum a0 = RD(Datum, fc, OFF_FC_ARGS + OFF_NL_VAL);\n"
 #if WARPJIT_HAS_FUNC_MAKE_RO
-                    "    if (!n0 && RD(u8, STEP(%d), OFF_ST_FUNC_MAKERO)) {\n"
-                    "      a0 = wj_ro(a0);\n"
-                    "      RD(Datum, fc, OFF_FC_ARGS + OFF_NL_VAL) = a0;\n"
-                    "    }\n"
+                        "    if (!n0 && RD(u8, STEP(%d), OFF_ST_FUNC_MAKERO)) {\n"
+                        "      a0 = wj_ro(a0);\n"
+                        "      RD(Datum, fc, OFF_FC_ARGS + OFF_NL_VAL) = a0;\n"
+                        "    }\n"
 #endif
-                    "    if (!n0 && !n1) {\n"
-                    "      RD(u8, fc, OFF_FC_ISNULL) = 0;\n"
-                    "      void* fn = RD(void*, STEP(%d), OFF_ST_FUNC_FNADDR);\n"
-                    "      Datum eq = warpjit_call_pgfn(fn, fc);\n"
-                    "      if (!RD(u8, fc, OFF_FC_ISNULL) && eq) {\n"
-                    "        %s = 0; %s = 1; goto L_nullif_done_%d;\n"
-                    "      }\n"
-                    "    }\n"
-                    "    %s = a0;\n"
-                    "    %s = n0;\n"
-                    "  L_nullif_done_%d: ;\n"
-                    "  }\n",
-                    i,
+                        "    if (!n0 && !n1) {\n"
+                        "      Datum a1 = RD(Datum, fc, OFF_FC_ARGS + SZ_NLDATUM + OFF_NL_VAL);\n"
+                        "      u8 eqf = 0;\n"
+                        "      if (__builtin_expect(wj_text_eq_fast(a0, a1, &eqf), 1)) {\n"
+                        "        if (eqf) { %s = 0; %s = 1; goto L_nullif_done_%d; }\n"
+                        "      } else {\n"
+                        "        RD(u8, fc, OFF_FC_ISNULL) = 0;\n"
+                        "        void* fn = RD(void*, STEP(%d), OFF_ST_FUNC_FNADDR);\n"
+                        "        Datum eq = warpjit_call_pgfn(fn, fc);\n"
+                        "        if (!RD(u8, fc, OFF_FC_ISNULL) && eq) {\n"
+                        "          %s = 0; %s = 1; goto L_nullif_done_%d;\n"
+                        "        }\n"
+                        "      }\n"
+                        "    }\n"
+                        "    %s = a0;\n"
+                        "    %s = n0;\n"
+                        "  L_nullif_done_%d: ;\n"
+                        "  }\n",
+                        i,
 #if WARPJIT_HAS_FUNC_MAKE_RO
-                    i,
+                        i,
 #endif
-                    i, rv, rn, i, rv, rn, i);
+                        rv, rn, i,
+                        i, rv, rn, i, rv, rn, i);
+                }
+                else
+                {
+                    warpjit_buf_printf(b,
+                        "  { u8* fc = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
+                        "    u8 n0 = RD(u8, fc, OFF_FC_ARGS + OFF_NL_NULL);\n"
+                        "    u8 n1 = RD(u8, fc, OFF_FC_ARGS + SZ_NLDATUM + OFF_NL_NULL);\n"
+                        "    Datum a0 = RD(Datum, fc, OFF_FC_ARGS + OFF_NL_VAL);\n"
+#if WARPJIT_HAS_FUNC_MAKE_RO
+                        "    if (!n0 && RD(u8, STEP(%d), OFF_ST_FUNC_MAKERO)) {\n"
+                        "      a0 = wj_ro(a0);\n"
+                        "      RD(Datum, fc, OFF_FC_ARGS + OFF_NL_VAL) = a0;\n"
+                        "    }\n"
+#endif
+                        "    if (!n0 && !n1) {\n"
+                        "      RD(u8, fc, OFF_FC_ISNULL) = 0;\n"
+                        "      void* fn = RD(void*, STEP(%d), OFF_ST_FUNC_FNADDR);\n"
+                        "      Datum eq = warpjit_call_pgfn(fn, fc);\n"
+                        "      if (!RD(u8, fc, OFF_FC_ISNULL) && eq) {\n"
+                        "        %s = 0; %s = 1; goto L_nullif_done_%d;\n"
+                        "      }\n"
+                        "    }\n"
+                        "    %s = a0;\n"
+                        "    %s = n0;\n"
+                        "  L_nullif_done_%d: ;\n"
+                        "  }\n",
+                        i,
+#if WARPJIT_HAS_FUNC_MAKE_RO
+                        i,
+#endif
+                        i, rv, rn, i, rv, rn, i);
+                }
                 break;
 
             case EEOP_SQLVALUEFUNCTION:

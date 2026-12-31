@@ -1,0 +1,322 @@
+{
+  "version": "0.8.0",
+  "benchmark": "track_c_and_warpjit_c4",
+  "platform": "Linux aarch64 (20 cores)",
+  "os": "Linux",
+  "arch": "aarch64",
+  "cpu_count": 20,
+  "postgresql_version": "18.7 (Debian 18.7-1.pgdg13+5)",
+  "runs_per_query": 5,
+  "track_c": {
+    "sync_ms": {
+      "tc_utf8": 141.17,
+      "tc_events": 152.12,
+      "tc_tree": 55.8,
+      "tc_cust": 33.22,
+      "tc_ord": 63.79,
+      "tc_json_arr": 408.87
+    },
+    "summary": {
+      "queries_total": 8,
+      "pg18_total_warm_ms": 3847.51,
+      "pg_warp_total_warm_ms": 241.27,
+      "total_speedup": 15.95,
+      "geomean_speedup": 10.52
+    },
+    "queries": {
+      "utf8_substr_like": {
+        "pg18_warm_ms": 127.51,
+        "pg_warp_cold_ms": 36.52,
+        "pg_warp_cold_compile_ms": 0.0,
+        "pg_warp_warm_ms": 21.67,
+        "speedup": 5.88,
+        "pg18_trials_ms": [
+          127.51,
+          115.55,
+          127.91,
+          131.08,
+          114.76
+        ],
+        "pg_warp_trials_ms": [
+          24.61,
+          21.54,
+          24.09,
+          21.67,
+          20.68
+        ]
+      },
+      "interval_arith_extract": {
+        "pg18_warm_ms": 124.49,
+        "pg_warp_cold_ms": 18.4,
+        "pg_warp_cold_compile_ms": 0.0,
+        "pg_warp_warm_ms": 4.19,
+        "speedup": 29.71,
+        "pg18_trials_ms": [
+          124.49,
+          121.06,
+          122.84,
+          131.69,
+          125.4
+        ],
+        "pg_warp_trials_ms": [
+          4.19,
+          4.13,
+          5.41,
+          5.51,
+          4.08
+        ]
+      },
+      "distinct_on_latest": {
+        "pg18_warm_ms": 215.91,
+        "pg_warp_cold_ms": 64.26,
+        "pg_warp_cold_compile_ms": 0.0,
+        "pg_warp_warm_ms": 43.96,
+        "speedup": 4.91,
+        "pg18_trials_ms": [
+          213.0,
+          224.51,
+          215.91,
+          221.53,
+          206.91
+        ],
+        "pg_warp_trials_ms": [
+          55.54,
+          43.96,
+          44.29,
+          43.51,
+          43.93
+        ]
+      },
+      "with_recursive_tree": {
+        "pg18_warm_ms": 104.67,
+        "pg_warp_cold_ms": 175.43,
+        "pg_warp_cold_compile_ms": 0.0,
+        "pg_warp_warm_ms": 64.66,
+        "speedup": 1.62,
+        "pg18_trials_ms": [
+          104.09,
+          114.94,
+          104.67,
+          102.1,
+          105.78
+        ],
+        "pg_warp_trials_ms": [
+          69.56,
+          64.66,
+          57.71,
+          59.32,
+          70.24
+        ]
+      },
+      "lateral_topk_per_cust": {
+        "pg18_warm_ms": 1511.86,
+        "pg_warp_cold_ms": 45.13,
+        "pg_warp_cold_compile_ms": 0.0,
+        "pg_warp_warm_ms": 13.2,
+        "speedup": 114.52,
+        "pg18_trials_ms": [
+          1508.63,
+          1506.79,
+          1524.61,
+          1511.86,
+          1515.98
+        ],
+        "pg_warp_trials_ms": [
+          13.7,
+          12.87,
+          13.2,
+          12.05,
+          16.6
+        ]
+      },
+      "lateral_agg_countbug": {
+        "pg18_warm_ms": 1558.77,
+        "pg_warp_cold_ms": 40.56,
+        "pg_warp_cold_compile_ms": 0.0,
+        "pg_warp_warm_ms": 10.55,
+        "speedup": 147.72,
+        "pg18_trials_ms": [
+          1575.76,
+          1546.89,
+          1572.64,
+          1558.71,
+          1558.77
+        ],
+        "pg_warp_trials_ms": [
+          10.95,
+          10.55,
+          10.21,
+          13.14,
+          8.57
+        ]
+      },
+      "jsonb_contains_has": {
+        "pg18_warm_ms": 104.39,
+        "pg_warp_cold_ms": 70.8,
+        "pg_warp_cold_compile_ms": 0.0,
+        "pg_warp_warm_ms": 50.68,
+        "speedup": 2.06,
+        "pg18_trials_ms": [
+          112.88,
+          104.39,
+          102.81,
+          102.06,
+          106.06
+        ],
+        "pg_warp_trials_ms": [
+          51.62,
+          50.69,
+          49.66,
+          50.68,
+          34.46
+        ]
+      },
+      "array_3vl_any_overlap": {
+        "pg18_warm_ms": 99.92,
+        "pg_warp_cold_ms": 72.83,
+        "pg_warp_cold_compile_ms": 0.0,
+        "pg_warp_warm_ms": 32.35,
+        "speedup": 3.09,
+        "pg18_trials_ms": [
+          94.97,
+          101.9,
+          94.59,
+          102.09,
+          99.92
+        ],
+        "pg_warp_trials_ms": [
+          33.91,
+          32.35,
+          33.59,
+          17.96,
+          32.33
+        ]
+      }
+    }
+  },
+  "warpjit_c4_1m": {
+    "off": {
+      "available": true,
+      "queries": {
+        "bool_and_or_agg_1m": {
+          "cold_ms": 144.19,
+          "cold_jit_ms": 0.0,
+          "warm_median_ms": 133.44,
+          "warm_trials_ms": [
+            141.86,
+            143.57,
+            131.6,
+            133.44,
+            131.86
+          ]
+        },
+        "text_c_range_1m": {
+          "cold_ms": 76.48,
+          "cold_jit_ms": 0.0,
+          "warm_median_ms": 77.62,
+          "warm_trials_ms": [
+            77.8,
+            90.48,
+            76.65,
+            77.62,
+            76.67
+          ]
+        },
+        "text_distinct_nullif_1m": {
+          "cold_ms": 146.21,
+          "cold_jit_ms": 0.0,
+          "warm_median_ms": 145.95,
+          "warm_trials_ms": [
+            155.53,
+            143.72,
+            145.95,
+            144.66,
+            146.0
+          ]
+        }
+      }
+    },
+    "warpjit": {
+      "available": true,
+      "queries": {
+        "bool_and_or_agg_1m": {
+          "cold_ms": 123.36,
+          "cold_jit_ms": 8.38,
+          "warm_median_ms": 126.13,
+          "warm_trials_ms": [
+            126.13,
+            127.51,
+            128.93,
+            122.76,
+            122.58
+          ]
+        },
+        "text_c_range_1m": {
+          "cold_ms": 83.52,
+          "cold_jit_ms": 8.46,
+          "warm_median_ms": 66.18,
+          "warm_trials_ms": [
+            75.44,
+            64.17,
+            65.96,
+            66.18,
+            71.16
+          ]
+        },
+        "text_distinct_nullif_1m": {
+          "cold_ms": 147.2,
+          "cold_jit_ms": 6.38,
+          "warm_median_ms": 146.86,
+          "warm_trials_ms": [
+            148.98,
+            151.8,
+            146.86,
+            146.57,
+            143.76
+          ]
+        }
+      }
+    },
+    "llvmjit": {
+      "available": true,
+      "queries": {
+        "bool_and_or_agg_1m": {
+          "cold_ms": 204.99,
+          "cold_jit_ms": 65.36,
+          "warm_median_ms": 197.29,
+          "warm_trials_ms": [
+            205.63,
+            197.29,
+            196.04,
+            205.63,
+            196.3
+          ]
+        },
+        "text_c_range_1m": {
+          "cold_ms": 148.24,
+          "cold_jit_ms": 65.36,
+          "warm_median_ms": 138.43,
+          "warm_trials_ms": [
+            138.3,
+            148.9,
+            139.64,
+            138.43,
+            137.49
+          ]
+        },
+        "text_distinct_nullif_1m": {
+          "cold_ms": 204.51,
+          "cold_jit_ms": 62.66,
+          "warm_median_ms": 212.51,
+          "warm_trials_ms": [
+            212.13,
+            213.29,
+            203.98,
+            212.51,
+            215.18
+          ]
+        }
+      }
+    }
+  }
+}

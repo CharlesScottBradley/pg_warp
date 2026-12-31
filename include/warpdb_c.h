@@ -44,7 +44,17 @@ typedef struct warpdb_result warpdb_result_t;
 
 #define WARPDB_C_ABI_VERSION 2u
 
+// Additive capability bitmask returned by warpdb_capabilities() (ABI v2 compatible).
+#define WARPDB_CAP_UTF8_STR      (1ULL << 0)
+#define WARPDB_CAP_INTERVAL      (1ULL << 1)
+#define WARPDB_CAP_DISTINCT_ON   (1ULL << 2)
+#define WARPDB_CAP_RECURSIVE_CTE (1ULL << 3)
+#define WARPDB_CAP_LATERAL       (1ULL << 4)
+#define WARPDB_CAP_JSONB_EXT     (1ULL << 5)
+#define WARPDB_CAP_ARRAY_EXT     (1ULL << 6)
+
 uint32_t warpdb_abi_version(void);
+uint64_t warpdb_capabilities(void);
 
 warpdb_session_t* warpdb_open(
     const char* db_dir,
@@ -193,6 +203,62 @@ int32_t warpdb_read_str_lz4_col(
     int64_t** out_offsets,
     char** out_bytes,
     int64_t* out_nbytes);
+
+// Additive v2.4 native FSST string & ALP float column encoders/decoders
+// Write functions return 0 if encoded and written, 1 if ratio threshold declined, -1 on error.
+int32_t warpdb_write_str_fsst_col(
+    int64_t n_rows,
+    const int32_t* offsets,
+    const char* bytes,
+    const uint8_t* valid,
+    const char* data_path,
+    int64_t row_group_size,
+    uint64_t max_allowed_bytes,
+    char** out_zones_json);
+
+int32_t warpdb_write_str_fsst_col64(
+    int64_t n_rows,
+    const int64_t* offsets,
+    const char* bytes,
+    const uint8_t* valid,
+    const char* data_path,
+    int64_t row_group_size,
+    uint64_t max_allowed_bytes,
+    char** out_zones_json);
+
+int32_t warpdb_read_str_fsst_col(
+    const char* data_path,
+    int64_t n_rows,
+    int64_t row_group_size,
+    int64_t** out_offsets,
+    char** out_bytes,
+    int64_t* out_nbytes);
+
+int32_t warpdb_write_alp_f64_col(
+    int64_t n_rows,
+    const double* data,
+    const uint8_t* valid,
+    const char* data_path,
+    double min_ratio,
+    uint64_t baseline_bytes);
+
+int32_t warpdb_write_alp_f32_col(
+    int64_t n_rows,
+    const float* data,
+    const uint8_t* valid,
+    const char* data_path,
+    double min_ratio,
+    uint64_t baseline_bytes);
+
+int32_t warpdb_read_alp_f64_col(
+    const char* data_path,
+    int64_t n_rows,
+    double** out_vals);
+
+int32_t warpdb_read_alp_f32_col(
+    const char* data_path,
+    int64_t n_rows,
+    float** out_vals);
 
 void warpdb_free_buf(void* p);
 

@@ -37,12 +37,14 @@
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type_d.h"
 #include "datatype/timestamp.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/primnodes.h"
 #include "optimizer/optimizer.h"
 #include "parser/parse_oper.h"
 #include "parser/parsetree.h"
+#include "pgtime.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
@@ -192,6 +194,58 @@ numeric_typmod_valid(int32 typmod, int *out_prec, int *out_scale)
     return true;
 }
 
+static inline bool
+pg_warp_has_cap(uint64_t mask)
+{
+    return (pg_warp_warpdb_capabilities() & mask) == mask;
+}
+
+static inline bool
+utf8_string_ops_supported(void)
+{
+    return GetDatabaseEncoding() == PG_UTF8 && pg_warp_has_cap(WARPDB_CAP_UTF8_STR);
+}
+
+static inline bool
+is_certified_array_type(Oid typid)
+{
+    if (!pg_warp_has_cap(WARPDB_CAP_ARRAY_EXT))
+        return false;
+    return typid == INT4ARRAYOID || typid == INT8ARRAYOID ||
+           typid == TEXTARRAYOID || typid == VARCHARARRAYOID ||
+           typid == FLOAT4ARRAYOID || typid == FLOAT8ARRAYOID;
+}
+
+static inline Oid
+array_elem_type_for_oid(Oid arr_typid)
+{
+    switch (arr_typid)
+    {
+        case INT4ARRAYOID:    return INT4OID;
+        case INT8ARRAYOID:    return INT8OID;
+        case FLOAT4ARRAYOID:  return FLOAT4OID;
+        case FLOAT8ARRAYOID:  return FLOAT8OID;
+        case TEXTARRAYOID:    return TEXTOID;
+        case VARCHARARRAYOID: return VARCHAROID;
+        default:              return InvalidOid;
+    }
+}
+
+static bool
+format_certified_array_type(Oid arr_typid, char *buf, size_t sz)
+{
+    switch (arr_typid)
+    {
+        case INT4ARRAYOID:    snprintf(buf, sz, "INTEGER[]"); return true;
+        case INT8ARRAYOID:    snprintf(buf, sz, "BIGINT[]"); return true;
+        case FLOAT4ARRAYOID:  snprintf(buf, sz, "REAL[]"); return true;
+        case FLOAT8ARRAYOID:  snprintf(buf, sz, "DOUBLE[]"); return true;
+        case TEXTARRAYOID:
+        case VARCHARARRAYOID: snprintf(buf, sz, "VARCHAR[]"); return true;
+        default:              return false;
+    }
+}
+
 static bool
 is_certified_scalar_type(Oid typid, int32 typmod)
 {
@@ -212,6 +266,8 @@ is_certified_scalar_type(Oid typid, int32 typmod)
             return true;
         case UUIDOID:
             return pg_warp_warpdb_abi_version() >= 2u;
+        case INTERVALOID:
+            return pg_warp_has_cap(WARPDB_CAP_INTERVAL) && typmod == -1;
         case NUMERICOID:
             return numeric_typmod_valid(typmod, NULL, NULL);
         default:
@@ -249,6 +305,11 @@ format_certified_pg_type(Oid typid, int32 typmod, char *buf, size_t sz)
                 return false;
             snprintf(buf, sz, "UUID");
             return true;
+        case INTERVALOID:
+            if (!pg_warp_has_cap(WARPDB_CAP_INTERVAL) || typmod != -1)
+                return false;
+            snprintf(buf, sz, "INTERVAL");
+            return true;
         default:             return false;
     }
 }
@@ -262,6 +323,104 @@ locale_str_is_c_order(const char *loc)
            strcmp(loc, "POSIX") == 0 ||
            strcmp(loc, "C.UTF-8") == 0 ||
            strcmp(loc, "C.utf8") == 0;
+}
+
+/* Strict C/POSIX ASCII ctype check: explicitly EXCLUDES C.UTF-8 / C.utf8 where
+ * PG 17/18 performs full Unicode case folding (e.g., lower('E-acute') -> 'e-acute'). */
+static bool
+locale_str_is_strict_c_posix(const char *loc)
+{
+    if (!loc || !loc[0])
+        return false;
+    return strcmp(loc, "C") == 0 || strcmp(loc, "POSIX") == 0;
+}
+
+static bool
+collation_is_strict_c_posix(Oid collid)
+{
+    if (!OidIsValid(collid))
+        return false;
+    if (collid == C_COLLATION_OID)
+        return true;
+
+    if (collid == DEFAULT_COLLATION_OID)
+    {
+        HeapTuple tup = SearchSysCache1(DATABASEOID, ObjectIdGetDatum(MyDatabaseId));
+        if (!HeapTupleIsValid(tup))
+            return false;
+        Form_pg_database db = (Form_pg_database) GETSTRUCT(tup);
+        char             prov = db->datlocprovider;
+        bool             ok = false;
+
+#ifdef COLLPROVIDER_BUILTIN
+        if (prov == COLLPROVIDER_BUILTIN)
+        {
+            bool  isnull = false;
+            Datum d = SysCacheGetAttr(DATABASEOID, tup, Anum_pg_database_datlocale, &isnull);
+            if (!isnull)
+            {
+                char *cs = TextDatumGetCString(d);
+                ok = locale_str_is_strict_c_posix(cs);
+                pfree(cs);
+            }
+        }
+#endif
+        if (!ok && prov == COLLPROVIDER_LIBC)
+        {
+            bool  cnull = false, tnull = false;
+            Datum dc = SysCacheGetAttr(DATABASEOID, tup, Anum_pg_database_datcollate, &cnull);
+            Datum dt = SysCacheGetAttr(DATABASEOID, tup, Anum_pg_database_datctype, &tnull);
+            if (!cnull && !tnull)
+            {
+                char *sc = TextDatumGetCString(dc);
+                char *st = TextDatumGetCString(dt);
+                ok = locale_str_is_strict_c_posix(sc) && locale_str_is_strict_c_posix(st);
+                pfree(sc);
+                pfree(st);
+            }
+        }
+        ReleaseSysCache(tup);
+        return ok;
+    }
+
+    HeapTuple tup = SearchSysCache1(COLLOID, ObjectIdGetDatum(collid));
+    if (!HeapTupleIsValid(tup))
+        return false;
+    Form_pg_collation form = (Form_pg_collation) GETSTRUCT(tup);
+    bool              ok = false;
+
+    if (form->collisdeterministic)
+    {
+#ifdef COLLPROVIDER_BUILTIN
+        if (form->collprovider == COLLPROVIDER_BUILTIN)
+        {
+            bool  isnull = false;
+            Datum d = SysCacheGetAttr(COLLOID, tup, Anum_pg_collation_colllocale, &isnull);
+            if (!isnull)
+            {
+                char *cs = TextDatumGetCString(d);
+                ok = locale_str_is_strict_c_posix(cs);
+                pfree(cs);
+            }
+        }
+#endif
+        if (!ok && form->collprovider == COLLPROVIDER_LIBC)
+        {
+            bool  cnull = false, tnull = false;
+            Datum dc = SysCacheGetAttr(COLLOID, tup, Anum_pg_collation_collcollate, &cnull);
+            Datum dt = SysCacheGetAttr(COLLOID, tup, Anum_pg_collation_collctype, &tnull);
+            if (!cnull && !tnull)
+            {
+                char *sc = TextDatumGetCString(dc);
+                char *st = TextDatumGetCString(dt);
+                ok = locale_str_is_strict_c_posix(sc) && locale_str_is_strict_c_posix(st);
+                pfree(sc);
+                pfree(st);
+            }
+        }
+    }
+    ReleaseSysCache(tup);
+    return ok;
 }
 
 static bool
@@ -771,7 +930,17 @@ valid_extract_part(const char *raw, Oid arg_typid, char *out_upper, size_t out_s
                strcmp(out_upper, "MINUTE") == 0 ||
                strcmp(out_upper, "DOW") == 0;
     }
-    /* Reject TIMESTAMPTZ (timezone-dependent) and SECOND/QUARTER/DOY/WEEK */
+    if (arg_typid == INTERVALOID && pg_warp_has_cap(WARPDB_CAP_INTERVAL))
+    {
+        return strcmp(out_upper, "YEAR") == 0 ||
+               strcmp(out_upper, "MONTH") == 0 ||
+               strcmp(out_upper, "DAY") == 0 ||
+               strcmp(out_upper, "HOUR") == 0 ||
+               strcmp(out_upper, "MINUTE") == 0 ||
+               strcmp(out_upper, "SECOND") == 0 ||
+               strcmp(out_upper, "EPOCH") == 0;
+    }
+    /* Reject TIMESTAMPTZ (timezone-dependent) and QUARTER/DOY/WEEK */
     return false;
 }
 
@@ -794,6 +963,8 @@ is_certified_extract_int_node(Node *node)
     char  part[32];
     Oid   arg_typid = exprType((Node *) lsecond(fn->args));
     bool  ok = valid_extract_part(raw, arg_typid, part, sizeof(part));
+    if (ok && (strcmp(part, "SECOND") == 0 || strcmp(part, "EPOCH") == 0))
+        ok = false; /* Fractional return type */
     pfree(raw);
     return ok;
 }
@@ -950,16 +1121,18 @@ deparse_const_impl(DeparseCtx *ctx, Const *c, bool prefer_midnight_date)
 {
     if (c->constisnull)
     {
-        /* Reject uncertified NULL types (e.g. ENUM, INTERVAL, UUID under ABI v1) */
+        /* Reject uncertified NULL types (e.g. ENUM, UUID under ABI v1, INTERVAL without Track C) */
         if (c->consttype != UNKNOWNOID &&
-            !is_certified_scalar_type(c->consttype, c->consttypmod))
+            !is_certified_scalar_type(c->consttype, c->consttypmod) &&
+            !is_certified_array_type(c->consttype))
         {
             deparse_set_decline(ctx, PG_WARP_DECLINE_UNSUPPORTED_TYPE,
                                 "uncertified NULL constant type oid %u", (unsigned) c->consttype);
             return false;
         }
         char tbuf[64];
-        if (format_certified_pg_type(c->consttype, c->consttypmod, tbuf, sizeof(tbuf)))
+        if (format_certified_pg_type(c->consttype, c->consttypmod, tbuf, sizeof(tbuf)) ||
+            format_certified_array_type(c->consttype, tbuf, sizeof(tbuf)))
             appendStringInfo(&ctx->sql, "CAST(NULL AS %s)", tbuf);
         else
             appendStringInfoString(&ctx->sql, "NULL");
@@ -1044,6 +1217,89 @@ deparse_const_impl(DeparseCtx *ctx, Const *c, bool prefer_midnight_date)
                              ub[8], ub[9], ub[10], ub[11], ub[12], ub[13], ub[14], ub[15]);
             return true;
         }
+        case INTERVALOID:
+        {
+            if (!pg_warp_has_cap(WARPDB_CAP_INTERVAL) || c->consttypmod != -1)
+                return false;
+            const Interval *iv = DatumGetIntervalP(c->constvalue);
+            if (iv->time < -(INT64_MAX / 1000LL) || iv->time > (INT64_MAX / 1000LL))
+                return false;
+            /* Always emit canonical 3-part multi-unit form so DATE + INTERVAL yields TIMESTAMP
+             * matching PostgreSQL rather than WarpDB's single-unit DATE32 TPC-H fold. */
+            appendStringInfo(&ctx->sql, "INTERVAL '%d mons %d days %lld microseconds'",
+                             (int) iv->month, (int) iv->day, (long long) iv->time);
+            return true;
+        }
+        case INT4ARRAYOID:
+        case INT8ARRAYOID:
+        case FLOAT4ARRAYOID:
+        case FLOAT8ARRAYOID:
+        case TEXTARRAYOID:
+        case VARCHARARRAYOID:
+        {
+            if (!is_certified_array_type(c->consttype))
+                return false;
+            ArrayType *arr = DatumGetArrayTypeP(c->constvalue);
+            bool       detoasted = ((Pointer) arr != DatumGetPointer(c->constvalue));
+            int        ndim = ARR_NDIM(arr);
+            if (ndim > 1 || (ndim == 1 && ARR_LBOUND(arr)[0] != 1))
+            {
+                if (detoasted)
+                    pfree(arr);
+                return false;
+            }
+            Oid   etyp = ARR_ELEMTYPE(arr);
+            int16 elen;
+            bool  ebyval;
+            char  ealn;
+            Datum *elems = NULL;
+            bool  *nulls = NULL;
+            int    nelems = 0;
+            get_typlenbyvalalign(etyp, &elen, &ebyval, &ealn);
+            deconstruct_array(arr, etyp, elen, ebyval, ealn, &elems, &nulls, &nelems);
+
+            char tbuf[64];
+            if (!format_certified_array_type(c->consttype, tbuf, sizeof(tbuf)))
+            {
+                pfree(elems);
+                pfree(nulls);
+                if (detoasted)
+                    pfree(arr);
+                return false;
+            }
+            bool ok = true;
+            if (nelems == 0)
+            {
+                appendStringInfo(&ctx->sql, "CAST(ARRAY[] AS %s)", tbuf);
+            }
+            else
+            {
+                appendStringInfoString(&ctx->sql, "CAST(ARRAY[");
+                for (int i = 0; i < nelems; i++)
+                {
+                    if (i > 0)
+                        appendStringInfoString(&ctx->sql, ", ");
+                    Const ec;
+                    memset(&ec, 0, sizeof(ec));
+                    ec.xpr.type = T_Const;
+                    ec.consttype = etyp;
+                    ec.consttypmod = -1;
+                    ec.constvalue = elems[i];
+                    ec.constisnull = nulls[i];
+                    if (!deparse_const_impl(ctx, &ec, false))
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                appendStringInfo(&ctx->sql, "] AS %s)", tbuf);
+            }
+            pfree(elems);
+            pfree(nulls);
+            if (detoasted)
+                pfree(arr);
+            return ok;
+        }
         default:
             deparse_set_decline(ctx, PG_WARP_DECLINE_UNSUPPORTED_TYPE,
                                 "unsupported constant type oid %u", (unsigned) c->consttype);
@@ -1060,7 +1316,8 @@ deparse_var(DeparseCtx *ctx, DeparseScope *scope, Var *v)
         return false;
     }
 
-    if (!is_certified_scalar_type(v->vartype, v->vartypmod))
+    if (!is_certified_scalar_type(v->vartype, v->vartypmod) &&
+        !is_certified_array_type(v->vartype))
     {
         deparse_set_decline(ctx, PG_WARP_DECLINE_UNSUPPORTED_TYPE,
                             "uncertified column type oid %u", (unsigned) v->vartype);
@@ -1143,8 +1400,163 @@ extract_safe_jsonb_key(Node *node, char *out_buf, size_t out_sz)
 }
 
 static bool
+deparse_jsonb_operand(DeparseCtx *ctx, DeparseScope *scope, Node *node, bool allow_const)
+{
+    if (!node)
+        return false;
+    while (IsA(node, RelabelType))
+        node = (Node *) ((RelabelType *) node)->arg;
+
+    if (IsA(node, Var))
+    {
+        Var *v = (Var *) node;
+        if (v->varattno <= 0 || v->vartype != JSONBOID)
+            return false;
+        DeparseScope *sc = scope;
+        for (Index lvl = 0; lvl < v->varlevelsup; lvl++)
+            sc = sc ? sc->parent : NULL;
+        if (!sc || v->varno < 1 || v->varno > sc->n_rtis)
+            return false;
+        RangeTblEntry *rte = rt_fetch(v->varno, sc->parse->rtable);
+        if (rte->rtekind != RTE_RELATION)
+            return false;
+        char *attname = get_attname(rte->relid, v->varattno, true);
+        if (!attname)
+            return false;
+        if (sc->rti_hybrid && sc->rti_hybrid[v->varno] != NULL)
+        {
+            PgWarpHybridRel *hr = sc->rti_hybrid[v->varno];
+            hr->attnums = bms_add_member(hr->attnums, v->varattno);
+        }
+        appendStringInfo(&ctx->sql, "%s.", sc->rti_alias[v->varno]);
+        pg_warp_append_quoted_ident(&ctx->sql, attname);
+        pfree(attname);
+        return true;
+    }
+
+    if (allow_const)
+    {
+        Const *c = IsA(node, Const) ? (Const *) node : try_fold_immutable_const(node);
+        if (c && c->consttype == JSONBOID)
+        {
+            if (c->constisnull)
+            {
+                appendStringInfoString(&ctx->sql, "CAST(NULL AS VARCHAR)");
+                return true;
+            }
+            char *js = DatumGetCString(DirectFunctionCall1(jsonb_out, c->constvalue));
+            append_sql_string(&ctx->sql, js, strlen(js));
+            pfree(js);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool
 deparse_jsonb_extract_text(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op)
 {
+    if (pg_warp_has_cap(WARPDB_CAP_JSONB_EXT))
+    {
+        typedef struct JsonbStep
+        {
+            Node *arg;
+            bool  is_int;
+        } JsonbStep;
+        JsonbStep steps[16];
+        int       n_steps = 0;
+        Node     *cur = (Node *) op;
+
+        while (cur && IsA(cur, OpExpr))
+        {
+            OpExpr *co = (OpExpr *) cur;
+            char    cname[NAMEDATALEN];
+            Oid     cfunc = InvalidOid, cl = InvalidOid, cr = InvalidOid;
+            if (!is_pg_catalog_op(co->opno, cname, sizeof(cname), &cfunc, &cl, &cr))
+                return false;
+            if (list_length(co->args) != 2 || cl != JSONBOID)
+                return false;
+            bool is_int = false;
+            if (n_steps == 0)
+            {
+                if (cfunc == F_JSONB_OBJECT_FIELD_TEXT && cr == TEXTOID)
+                    is_int = false;
+                else if (cfunc == F_JSONB_ARRAY_ELEMENT_TEXT && cr == INT4OID)
+                    is_int = true;
+                else
+                    return false;
+            }
+            else
+            {
+                if (cfunc == F_JSONB_OBJECT_FIELD && cr == TEXTOID)
+                    is_int = false;
+                else if (cfunc == F_JSONB_ARRAY_ELEMENT && cr == INT4OID)
+                    is_int = true;
+                else
+                    return false;
+            }
+            if (n_steps >= 16)
+                return false;
+            Node *step_arg = (Node *) lsecond(co->args);
+            if (!is_int)
+            {
+                /* Require constant key not starting with '$' so WarpDB's JSONPath prefix
+                 * never hijacks a literal '$...' object key. */
+                Const *kc = IsA(step_arg, Const) ? (Const *) step_arg : try_fold_immutable_const(step_arg);
+                if (!kc || !is_string_type(kc->consttype))
+                    return false;
+                if (!kc->constisnull)
+                {
+                    text  *kt = DatumGetTextPP(kc->constvalue);
+                    size_t klen = (size_t) VARSIZE_ANY_EXHDR(kt);
+                    bool   bad = (klen > 0 && VARDATA_ANY(kt)[0] == '$');
+                    if ((Pointer) kt != DatumGetPointer(kc->constvalue))
+                        pfree(kt);
+                    if (bad)
+                        return false;
+                }
+            }
+            steps[n_steps].arg = step_arg;
+            steps[n_steps].is_int = is_int;
+            n_steps++;
+            cur = (Node *) linitial(co->args);
+        }
+
+        if (n_steps == 0)
+            return false;
+
+        appendStringInfoChar(&ctx->sql, '(');
+        if (!deparse_jsonb_operand(ctx, scope, cur, false))
+            return false;
+        for (int i = n_steps - 1; i >= 0; i--)
+        {
+            appendStringInfoString(&ctx->sql, (i == 0) ? " ->> " : " -> ");
+            if (steps[i].is_int)
+            {
+                Const *ic = IsA(steps[i].arg, Const) ? (Const *) steps[i].arg : try_fold_immutable_const(steps[i].arg);
+                if (ic && !ic->constisnull && ic->consttype == INT4OID)
+                {
+                    appendStringInfo(&ctx->sql, "%d", (int) DatumGetInt32(ic->constvalue));
+                }
+                else
+                {
+                    appendStringInfoChar(&ctx->sql, '(');
+                    if (!deparse_expr(ctx, scope, steps[i].arg, false))
+                        return false;
+                    appendStringInfoChar(&ctx->sql, ')');
+                }
+            }
+            else
+            {
+                Const *kc = IsA(steps[i].arg, Const) ? (Const *) steps[i].arg : try_fold_immutable_const(steps[i].arg);
+                if (!kc || !deparse_const_impl(ctx, kc, false))
+                    return false;
+            }
+        }
+        appendStringInfoChar(&ctx->sql, ')');
+        return true;
+    }
+
     char  keys[8][68];
     int   n_keys = 0;
     Node *cur = (Node *) op;
@@ -1211,6 +1623,25 @@ deparse_jsonb_extract_text(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op)
         appendStringInfo(&ctx->sql, ".%s", keys[i]);
     appendStringInfoString(&ctx->sql, "')");
     return true;
+}
+
+static bool
+timestamptz_interval_is_dst_safe(Node *iv_node)
+{
+    long int gmtoff = 0;
+    if (session_timezone != NULL && pg_get_timezone_offset(session_timezone, &gmtoff))
+        return true; /* Fixed-offset / UTC timezone: zero DST transitions */
+
+    Const *ic = IsA(iv_node, Const) ? (Const *) iv_node : try_fold_immutable_const(iv_node);
+    if (ic && ic->consttype == INTERVALOID)
+    {
+        if (ic->constisnull)
+            return true;
+        const Interval *iv = DatumGetIntervalP(ic->constvalue);
+        if (iv->month == 0 && iv->day == 0)
+            return true; /* Pure time/microsecond offset: unaffected by DST */
+    }
+    return false;
 }
 
 static bool
@@ -1525,9 +1956,75 @@ deparse_opexpr(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op, bool on_and_spi
     if (OidIsValid(opfunc) && func_volatile(opfunc) == PROVOLATILE_VOLATILE)
         return false;
 
-    /* Certified JSONB text extraction (->> and chained -> ... ->>) */
-    if (opfunc == F_JSONB_OBJECT_FIELD_TEXT && oprleft == JSONBOID && oprright == TEXTOID)
+    /* Certified JSONB text/array extraction (->> and chained -> ... ->>) */
+    if ((opfunc == F_JSONB_OBJECT_FIELD_TEXT && oprleft == JSONBOID && oprright == TEXTOID) ||
+        (pg_warp_has_cap(WARPDB_CAP_JSONB_EXT) &&
+         opfunc == F_JSONB_ARRAY_ELEMENT_TEXT && oprleft == JSONBOID && oprright == INT4OID))
         return deparse_jsonb_extract_text(ctx, scope, op);
+
+    /* Certified JSONB ? / @> / <@ operators (WARPDB_CAP_JSONB_EXT) */
+    if (pg_warp_has_cap(WARPDB_CAP_JSONB_EXT) && list_length(op->args) == 2)
+    {
+        if (opfunc == F_JSONB_EXISTS && oprleft == JSONBOID && oprright == TEXTOID)
+        {
+            Node *lhs = (Node *) linitial(op->args);
+            Node *rhs = (Node *) lsecond(op->args);
+            if (!is_string_type(exprType(rhs)))
+                return false;
+            appendStringInfoString(&ctx->sql, "jsonb_has_key(");
+            if (!deparse_jsonb_operand(ctx, scope, lhs, false))
+                return false;
+            appendStringInfoString(&ctx->sql, ", ");
+            if (!deparse_expr(ctx, scope, rhs, false))
+                return false;
+            appendStringInfoChar(&ctx->sql, ')');
+            return true;
+        }
+        if ((opfunc == F_JSONB_CONTAINS || opfunc == F_JSONB_CONTAINED) &&
+            oprleft == JSONBOID && oprright == JSONBOID)
+        {
+            Node *lhs = (Node *) linitial(op->args);
+            Node *rhs = (Node *) lsecond(op->args);
+            Node *outer = (opfunc == F_JSONB_CONTAINS) ? lhs : rhs;
+            Node *inner = (opfunc == F_JSONB_CONTAINS) ? rhs : lhs;
+            appendStringInfoString(&ctx->sql, "jsonb_contains(");
+            if (!deparse_jsonb_operand(ctx, scope, outer, true))
+                return false;
+            appendStringInfoString(&ctx->sql, ", ");
+            if (!deparse_jsonb_operand(ctx, scope, inner, true))
+                return false;
+            appendStringInfoChar(&ctx->sql, ')');
+            return true;
+        }
+    }
+
+    /* Certified ARRAY @>, <@, && operators (WARPDB_CAP_ARRAY_EXT) */
+    if (pg_warp_has_cap(WARPDB_CAP_ARRAY_EXT) && list_length(op->args) == 2 &&
+        (opfunc == F_ARRAYCONTAINS || opfunc == F_ARRAYCONTAINED || opfunc == F_ARRAYOVERLAP))
+    {
+        Node *lhs = (Node *) linitial(op->args);
+        Node *rhs = (Node *) lsecond(op->args);
+        Oid   lt = exprType(lhs);
+        Oid   rt = exprType(rhs);
+        if (!is_certified_array_type(lt) || !is_certified_array_type(rt))
+            return false;
+        Oid le = array_elem_type_for_oid(lt);
+        Oid re = array_elem_type_for_oid(rt);
+        if (le != re && !(is_string_type(le) && is_string_type(re)))
+            return false;
+        if (is_string_type(le) && !collation_ok_for_eq(op->inputcollid))
+            return false;
+        const char *aop = (opfunc == F_ARRAYCONTAINS) ? "@>"
+                        : (opfunc == F_ARRAYCONTAINED ? "<@" : "&&");
+        appendStringInfoChar(&ctx->sql, '(');
+        if (!deparse_expr(ctx, scope, lhs, false))
+            return false;
+        appendStringInfo(&ctx->sql, " %s ", aop);
+        if (!deparse_expr(ctx, scope, rhs, false))
+            return false;
+        appendStringInfoChar(&ctx->sql, ')');
+        return true;
+    }
 
     int nargs = list_length(op->args);
     if (nargs == 1)
@@ -1643,10 +2140,61 @@ deparse_opexpr(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op, bool on_and_spi
             return false;
     }
 
-    /* TIMESTAMPTZ is only certified for direct UTC comparisons between TIMESTAMPTZ values */
+    /* TIMESTAMPTZ is certified for direct UTC comparisons, TIMESTAMPTZ - TIMESTAMPTZ -> INTERVAL,
+     * and DST-safe TIMESTAMPTZ +/- INTERVAL (fixed-offset TZ or pure-time interval). */
     if (lt == TIMESTAMPTZOID || rt == TIMESTAMPTZOID)
     {
-        if (!is_cmp || lt != TIMESTAMPTZOID || rt != TIMESTAMPTZOID)
+        bool ok_tstz = false;
+        if (is_cmp && lt == TIMESTAMPTZOID && rt == TIMESTAMPTZOID)
+            ok_tstz = true;
+        else if (pg_warp_has_cap(WARPDB_CAP_INTERVAL) &&
+                 (opfunc == F_TIMESTAMPTZ_MI || opfunc == F_TIMESTAMP_MI) &&
+                 lt == TIMESTAMPTZOID && rt == TIMESTAMPTZOID)
+            ok_tstz = true;
+        else if (pg_warp_has_cap(WARPDB_CAP_INTERVAL) &&
+                 (opfunc == F_TIMESTAMPTZ_PL_INTERVAL || opfunc == F_TIMESTAMPTZ_MI_INTERVAL ||
+                  opfunc == F_INTERVAL_PL_TIMESTAMPTZ))
+        {
+            Node *iv_arg = (opfunc == F_INTERVAL_PL_TIMESTAMPTZ) ? lhs : rhs;
+            ok_tstz = timestamptz_interval_is_dst_safe(iv_arg);
+        }
+        if (!ok_tstz)
+            return false;
+    }
+
+    /* INTERVAL operator certification */
+    if (lt == INTERVALOID || rt == INTERVALOID)
+    {
+        if (!pg_warp_has_cap(WARPDB_CAP_INTERVAL))
+            return false;
+        bool ok_iv = false;
+        if (is_cmp && lt == INTERVALOID && rt == INTERVALOID)
+            ok_iv = true;
+        else if (opfunc == F_INTERVAL_PL || opfunc == F_INTERVAL_MI ||
+                 opfunc == F_INTERVAL_MUL || opfunc == F_MUL_D_INTERVAL ||
+                 opfunc == F_DATE_PL_INTERVAL || opfunc == F_DATE_MI_INTERVAL ||
+                 opfunc == F_INTERVAL_PL_DATE ||
+                 opfunc == F_TIMESTAMP_PL_INTERVAL || opfunc == F_TIMESTAMP_MI_INTERVAL ||
+                 opfunc == F_INTERVAL_PL_TIMESTAMP ||
+                 opfunc == F_TIMESTAMPTZ_PL_INTERVAL || opfunc == F_TIMESTAMPTZ_MI_INTERVAL ||
+                 opfunc == F_INTERVAL_PL_TIMESTAMPTZ)
+            ok_iv = true;
+        else if (opfunc == F_INTERVAL_DIV && rt == FLOAT8OID)
+        {
+            /* Require finite non-zero float8 constant divisor so / 0.0 falls back to PG */
+            Const *dc = IsA(rhs, Const) ? (Const *) rhs : try_fold_immutable_const(rhs);
+            if (dc && dc->consttype == FLOAT8OID)
+            {
+                if (dc->constisnull)
+                    ok_iv = true;
+                else
+                {
+                    double dv = DatumGetFloat8(dc->constvalue);
+                    ok_iv = (isfinite(dv) && dv != 0.0);
+                }
+            }
+        }
+        if (!ok_iv)
             return false;
     }
 
@@ -1703,7 +2251,13 @@ deparse_opexpr(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op, bool on_and_spi
     else if (strcmp(opname, "+") == 0 || strcmp(opname, "-") == 0)
     {
         if (lt == TIMESTAMPOID || rt == TIMESTAMPOID)
-            return false;
+        {
+            bool ok_ts = pg_warp_has_cap(WARPDB_CAP_INTERVAL) &&
+                         (opfunc == F_TIMESTAMP_PL_INTERVAL || opfunc == F_TIMESTAMP_MI_INTERVAL ||
+                          opfunc == F_INTERVAL_PL_TIMESTAMP || opfunc == F_TIMESTAMP_MI);
+            if (!ok_ts)
+                return false;
+        }
         if (lt == DATEOID || rt == DATEOID)
         {
             if (pg_warp_warpdb_abi_version() < 2u)
@@ -1711,6 +2265,12 @@ deparse_opexpr(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op, bool on_and_spi
             if (opfunc == F_DATE_MI)
             {
                 /* DATE - DATE -> int4: finite dates always fit without overflow */
+            }
+            else if (pg_warp_has_cap(WARPDB_CAP_INTERVAL) &&
+                     (opfunc == F_DATE_PL_INTERVAL || opfunc == F_DATE_MI_INTERVAL ||
+                      opfunc == F_INTERVAL_PL_DATE))
+            {
+                /* DATE +/- INTERVAL -> TIMESTAMP (WarpDB v2.5.0+ Gregorian month-end clamp) */
             }
             else if (opfunc == F_DATE_PLI || opfunc == F_INTEGER_PL_DATE || opfunc == F_DATE_MII)
             {
@@ -1767,12 +2327,39 @@ deparse_opexpr(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op, bool on_and_spi
         /* PG default LIKE escape char is '\'; WarpDB treats '\' literally */
         if (has_bslash)
             return false;
-        /* '_' and ILIKE are byte-level in WarpDB: require pure-ASCII mirrors & pattern + C locale */
-        if (has_under || is_ilike)
+        /* LIKE '_' is UTF-8 codepoint-aware when WarpDB advertises WARPDB_CAP_UTF8_STR on PG_UTF8.
+         * ILIKE performs ASCII-only case folding in WarpDB: require strict C/POSIX (NEVER C.UTF-8)
+         * or pure-ASCII mirrors + pure-ASCII pattern. */
+        if (has_under && !utf8_string_ops_supported())
         {
             ctx->used_ascii_only_string_op = true;
             if (!ctx->all_mirrors_ascii || !pat_ascii || !collation_ok_for_order(op->inputcollid))
+            {
+                deparse_set_decline(ctx, PG_WARP_DECLINE_NON_ASCII_STRING_FN, "LIKE '_' without UTF-8 cap");
                 return false;
+            }
+        }
+        if (is_ilike)
+        {
+            if (collation_is_strict_c_posix(op->inputcollid))
+            {
+                if (has_under && !utf8_string_ops_supported() && (!ctx->all_mirrors_ascii || !pat_ascii))
+                {
+                    ctx->used_ascii_only_string_op = true;
+                    deparse_set_decline(ctx, PG_WARP_DECLINE_NON_ASCII_STRING_FN, "ILIKE '_' without UTF-8 cap");
+                    return false;
+                }
+            }
+            else
+            {
+                ctx->used_ascii_only_string_op = true;
+                if (!ctx->all_mirrors_ascii || !pat_ascii || !collation_ok_for_order(op->inputcollid))
+                {
+                    deparse_set_decline(ctx, PG_WARP_DECLINE_NON_ASCII_STRING_FN,
+                                        "ILIKE on non-ASCII mirror or Unicode ctype collation");
+                    return false;
+                }
+            }
         }
     }
 
@@ -1998,14 +2585,17 @@ deparse_funcexpr(DeparseCtx *ctx, DeparseScope *scope, FuncExpr *fn)
         return true;
     }
 
-    /* Byte-indexed string functions: certified strictly when all mirrors are pure ASCII */
+    /* UTF-8 codepoint string functions (lifted on PG_UTF8 + WARPDB_CAP_UTF8_STR) */
     if (strcmp(fname, "substr") == 0 || strcmp(fname, "substring") == 0)
     {
-        ctx->used_ascii_only_string_op = true;
-        if (!ctx->all_mirrors_ascii)
+        if (!utf8_string_ops_supported())
         {
-            deparse_set_decline(ctx, PG_WARP_DECLINE_NON_ASCII_STRING_FN, "%s() on non-ASCII mirror", fname);
-            return false;
+            ctx->used_ascii_only_string_op = true;
+            if (!ctx->all_mirrors_ascii)
+            {
+                deparse_set_decline(ctx, PG_WARP_DECLINE_NON_ASCII_STRING_FN, "%s() on non-ASCII mirror", fname);
+                return false;
+            }
         }
         if (nargs != 2 && nargs != 3)
             return false;
@@ -2015,6 +2605,21 @@ deparse_funcexpr(DeparseCtx *ctx, DeparseScope *scope, FuncExpr *fn)
             return false;
         if (nargs == 3 && exprType((Node *) lthird(fn->args)) != INT4OID)
             return false;
+        if (nargs == 3 && utf8_string_ops_supported())
+        {
+            /* Preserve PG text_substr() negative-length error semantics for both substr() and SUBSTRING() */
+            appendStringInfoString(&ctx->sql, "SUBSTRING(");
+            if (!deparse_expr(ctx, scope, (Node *) linitial(fn->args), false))
+                return false;
+            appendStringInfoString(&ctx->sql, " FROM ");
+            if (!deparse_expr(ctx, scope, (Node *) lsecond(fn->args), false))
+                return false;
+            appendStringInfoString(&ctx->sql, " FOR ");
+            if (!deparse_expr(ctx, scope, (Node *) lthird(fn->args), false))
+                return false;
+            appendStringInfoChar(&ctx->sql, ')');
+            return true;
+        }
         appendStringInfoString(&ctx->sql, "substr(");
         for (int k = 0; k < nargs; k++)
         {
@@ -2029,11 +2634,14 @@ deparse_funcexpr(DeparseCtx *ctx, DeparseScope *scope, FuncExpr *fn)
 
     if (strcmp(fname, "left") == 0 || strcmp(fname, "right") == 0)
     {
-        ctx->used_ascii_only_string_op = true;
-        if (!ctx->all_mirrors_ascii)
+        if (!utf8_string_ops_supported())
         {
-            deparse_set_decline(ctx, PG_WARP_DECLINE_NON_ASCII_STRING_FN, "%s() on non-ASCII mirror", fname);
-            return false;
+            ctx->used_ascii_only_string_op = true;
+            if (!ctx->all_mirrors_ascii)
+            {
+                deparse_set_decline(ctx, PG_WARP_DECLINE_NON_ASCII_STRING_FN, "%s() on non-ASCII mirror", fname);
+                return false;
+            }
         }
         if (nargs != 2 ||
             !is_string_type(exprType((Node *) linitial(fn->args))) ||
@@ -2049,13 +2657,16 @@ deparse_funcexpr(DeparseCtx *ctx, DeparseScope *scope, FuncExpr *fn)
         return true;
     }
 
-    if (strcmp(fname, "strpos") == 0)
+    if (strcmp(fname, "strpos") == 0 || strcmp(fname, "position") == 0)
     {
-        ctx->used_ascii_only_string_op = true;
-        if (!ctx->all_mirrors_ascii)
+        if (!utf8_string_ops_supported())
         {
-            deparse_set_decline(ctx, PG_WARP_DECLINE_NON_ASCII_STRING_FN, "strpos() on non-ASCII mirror");
-            return false;
+            ctx->used_ascii_only_string_op = true;
+            if (!ctx->all_mirrors_ascii)
+            {
+                deparse_set_decline(ctx, PG_WARP_DECLINE_NON_ASCII_STRING_FN, "strpos() on non-ASCII mirror");
+                return false;
+            }
         }
         if (nargs != 2 ||
             !is_string_type(exprType((Node *) linitial(fn->args))) ||
@@ -2073,20 +2684,34 @@ deparse_funcexpr(DeparseCtx *ctx, DeparseScope *scope, FuncExpr *fn)
 
     if (strcmp(fname, "lower") == 0 || strcmp(fname, "upper") == 0)
     {
-        ctx->used_ascii_only_string_op = true;
-        if (!ctx->all_mirrors_ascii)
+        /* Keep lower()/upper() strictly guarded on true C/POSIX (NEVER C.UTF-8 where PG 17/18
+         * performs Unicode case folding) OR all-ASCII mirrors with C-order collation. */
+        if (nargs != 1 || !is_string_type(exprType((Node *) linitial(fn->args))))
+            return false;
+        if (!collation_is_strict_c_posix(fn->inputcollid))
         {
-            deparse_set_decline(ctx, PG_WARP_DECLINE_NON_ASCII_STRING_FN, "%s() on non-ASCII mirror", fname);
-            return false;
+            ctx->used_ascii_only_string_op = true;
+            if (!ctx->all_mirrors_ascii || !collation_ok_for_order(fn->inputcollid))
+            {
+                deparse_set_decline(ctx, PG_WARP_DECLINE_NON_ASCII_STRING_FN,
+                                    "%s() on non-ASCII mirror or Unicode ctype collation", fname);
+                return false;
+            }
         }
-        if (nargs != 1 ||
-            !is_string_type(exprType((Node *) linitial(fn->args))) ||
-            !collation_ok_for_order(fn->inputcollid))
-            return false;
         appendStringInfo(&ctx->sql, "%s(", fname);
         bool ok = deparse_expr(ctx, scope, (Node *) linitial(fn->args), false);
         appendStringInfoChar(&ctx->sql, ')');
         return ok;
+    }
+
+    /* JSONB_TYPEOF(doc) gated on WARPDB_CAP_JSONB_EXT */
+    if (fn->funcid == F_JSONB_TYPEOF && nargs == 1 && pg_warp_has_cap(WARPDB_CAP_JSONB_EXT))
+    {
+        appendStringInfoString(&ctx->sql, "json_typeof(");
+        if (!deparse_jsonb_operand(ctx, scope, (Node *) linitial(fn->args), true))
+            return false;
+        appendStringInfoChar(&ctx->sql, ')');
+        return true;
     }
 
     /* Exact DECIMAL128 ROUND(numeric[, const_int]) matching PG half-away-from-zero (ABI v2+) */
@@ -2235,6 +2860,11 @@ deparse_aggref(DeparseCtx *ctx, DeparseScope *scope, Aggref *agg)
 
         /* PG SUM(int8) returns exact arbitrary-precision numeric: rewrite via DECIMAL(20,0) on ABI v2+ */
         if (strcmp(aname, "sum") == 0 && arg_t == INT8OID && pg_warp_warpdb_abi_version() < 2u)
+            return false;
+
+        /* INTERVAL supports COUNT/MIN/MAX only (decline SUM/AVG/STDDEV/VAR) */
+        if (arg_t == INTERVALOID &&
+            strcmp(aname, "count") != 0 && strcmp(aname, "min") != 0 && strcmp(aname, "max") != 0)
             return false;
 
         /* PG AVG(numeric) & stddev/var(numeric) are exact decimal; WarpDB uses double */
@@ -2617,99 +3247,146 @@ deparse_scalar_array_op(DeparseCtx *ctx, DeparseScope *scope, ScalarArrayOpExpr 
 
     bool is_in = (saop->useOr && strcmp(opname, "=") == 0);
     bool is_notin = (!saop->useOr && strcmp(opname, "<>") == 0);
-    if (!is_in && !is_notin)
-        return false;
+    bool is_order_cmp = (strcmp(opname, "<") == 0 || strcmp(opname, "<=") == 0 ||
+                         strcmp(opname, ">") == 0 || strcmp(opname, ">=") == 0);
+    bool is_eq_cmp = (strcmp(opname, "=") == 0 || strcmp(opname, "<>") == 0);
 
     Node *lhs = (Node *) linitial(saop->args);
+    Node *rhs = (Node *) lsecond(saop->args);
     Oid   lt = exprType(lhs);
+    Oid   rt = exprType(rhs);
     if (!is_certified_scalar_type(lt, exprTypmod(lhs)))
         return false;
-    if (is_string_type(lt) && !collation_ok_for_eq(saop->inputcollid))
-        return false;
+    if (is_string_type(lt))
+    {
+        if (is_order_cmp && !collation_ok_for_order(saop->inputcollid))
+            return false;
+        if (is_eq_cmp && !collation_ok_for_eq(saop->inputcollid))
+            return false;
+    }
 
-    Node *rhs = (Node *) lsecond(saop->args);
-    if (IsA(rhs, ArrayExpr))
+    /* Keep classic fast IN / NOT IN list deparsing for constant RHS on = ANY / <> ALL */
+    if ((is_in || is_notin) && IsA(rhs, ArrayExpr))
     {
         ArrayExpr *ae = (ArrayExpr *) rhs;
-        if (ae->elements == NIL)
-            return false;
-        appendStringInfoChar(&ctx->sql, '(');
-        if (!deparse_expr(ctx, scope, lhs, false))
-            return false;
-        appendStringInfoString(&ctx->sql, is_in ? " IN (" : " NOT IN (");
-        ListCell *lc;
-        int       i = 0;
+        bool       all_const = (ae->elements != NIL);
+        ListCell  *lc;
         foreach(lc, ae->elements)
         {
-            Node  *el = (Node *) lfirst(lc);
-            Const *ec = IsA(el, Const) ? (Const *) el : try_fold_immutable_const(el);
-            /* Require literal / constant-foldable elements (WarpDB IN-list requirement) */
-            if (!ec)
-                return false;
-            if (i++ > 0)
-                appendStringInfoString(&ctx->sql, ", ");
-            if (!deparse_const_impl(ctx, ec, false))
-                return false;
+            Node *el = (Node *) lfirst(lc);
+            if (!IsA(el, Const) && !try_fold_immutable_const(el))
+            {
+                all_const = false;
+                break;
+            }
         }
-        appendStringInfoString(&ctx->sql, "))");
-        return true;
+        if (all_const)
+        {
+            appendStringInfoChar(&ctx->sql, '(');
+            if (!deparse_expr(ctx, scope, lhs, false))
+                return false;
+            appendStringInfoString(&ctx->sql, is_in ? " IN (" : " NOT IN (");
+            int i = 0;
+            foreach(lc, ae->elements)
+            {
+                Node  *el = (Node *) lfirst(lc);
+                Const *ec = IsA(el, Const) ? (Const *) el : try_fold_immutable_const(el);
+                if (!ec)
+                    return false;
+                if (i++ > 0)
+                    appendStringInfoString(&ctx->sql, ", ");
+                if (!deparse_const_impl(ctx, ec, false))
+                    return false;
+            }
+            appendStringInfoString(&ctx->sql, "))");
+            return true;
+        }
     }
-    if (!IsA(rhs, Const))
-        return false;
-    Const *c = (Const *) rhs;
-    if (c->constisnull)
-        return false;
-
-    ArrayType *arr = DatumGetArrayTypeP(c->constvalue);
-    Oid        elem_type = ARR_ELEMTYPE(arr);
-    if (!is_certified_scalar_type(elem_type, -1) && elem_type != NUMERICOID)
-        return false;
-
-    int16  elmlen;
-    bool   elmbyval;
-    char   elmalign;
-    Datum *elems = NULL;
-    bool  *nulls = NULL;
-    int    nelems = 0;
-
-    get_typlenbyvalalign(elem_type, &elmlen, &elmbyval, &elmalign);
-    deconstruct_array(arr, elem_type, elmlen, elmbyval, elmalign, &elems, &nulls, &nelems);
-    if (nelems <= 0)
+    if ((is_in || is_notin) && IsA(rhs, Const))
     {
-        pfree(elems);
-        pfree(nulls);
+        Const *c = (Const *) rhs;
+        if (!c->constisnull)
+        {
+            ArrayType *arr = DatumGetArrayTypeP(c->constvalue);
+            Oid        elem_type = ARR_ELEMTYPE(arr);
+            if (is_certified_scalar_type(elem_type, -1) || elem_type == NUMERICOID)
+            {
+                int16  elmlen;
+                bool   elmbyval;
+                char   elmalign;
+                Datum *elems = NULL;
+                bool  *nulls = NULL;
+                int    nelems = 0;
+
+                get_typlenbyvalalign(elem_type, &elmlen, &elmbyval, &elmalign);
+                deconstruct_array(arr, elem_type, elmlen, elmbyval, elmalign, &elems, &nulls, &nelems);
+                if (nelems > 0)
+                {
+                    appendStringInfoChar(&ctx->sql, '(');
+                    if (!deparse_expr(ctx, scope, lhs, false))
+                    {
+                        pfree(elems);
+                        pfree(nulls);
+                        return false;
+                    }
+                    appendStringInfoString(&ctx->sql, is_in ? " IN (" : " NOT IN (");
+                    for (int i = 0; i < nelems; i++)
+                    {
+                        if (i > 0)
+                            appendStringInfoString(&ctx->sql, ", ");
+                        Const ec;
+                        memset(&ec, 0, sizeof(ec));
+                        ec.xpr.type = T_Const;
+                        ec.consttype = elem_type;
+                        ec.consttypmod = -1;
+                        ec.constvalue = elems[i];
+                        ec.constisnull = nulls[i];
+                        if (!deparse_const_impl(ctx, &ec, false))
+                        {
+                            pfree(elems);
+                            pfree(nulls);
+                            return false;
+                        }
+                    }
+                    appendStringInfoString(&ctx->sql, "))");
+                    pfree(elems);
+                    pfree(nulls);
+                    return true;
+                }
+                pfree(elems);
+                pfree(nulls);
+            }
+        }
+    }
+
+    /* Native 3VL expr <cmp> ANY|ALL(arr_expr) gated on WARPDB_CAP_ARRAY_EXT */
+    if (!pg_warp_has_cap(WARPDB_CAP_ARRAY_EXT))
         return false;
+    if (!is_eq_cmp && !is_order_cmp)
+        return false;
+    if (!is_certified_array_type(rt))
+        return false;
+    Oid etyp = array_elem_type_for_oid(rt);
+    bool types_ok = (lt == etyp) ||
+                    (is_int_type(lt) && is_int_type(etyp)) ||
+                    (is_string_type(lt) && is_string_type(etyp));
+    if (!types_ok)
+        return false;
+    if (is_string_type(etyp))
+    {
+        if (is_order_cmp && !collation_ok_for_order(saop->inputcollid))
+            return false;
+        if (is_eq_cmp && !collation_ok_for_eq(saop->inputcollid))
+            return false;
     }
 
     appendStringInfoChar(&ctx->sql, '(');
     if (!deparse_expr(ctx, scope, lhs, false))
-    {
-        pfree(elems);
-        pfree(nulls);
         return false;
-    }
-    appendStringInfoString(&ctx->sql, is_in ? " IN (" : " NOT IN (");
-    for (int i = 0; i < nelems; i++)
-    {
-        if (i > 0)
-            appendStringInfoString(&ctx->sql, ", ");
-        Const ec;
-        memset(&ec, 0, sizeof(ec));
-        ec.xpr.type = T_Const;
-        ec.consttype = elem_type;
-        ec.consttypmod = -1;
-        ec.constvalue = elems[i];
-        ec.constisnull = nulls[i];
-        if (!deparse_const_impl(ctx, &ec, false))
-        {
-            pfree(elems);
-            pfree(nulls);
-            return false;
-        }
-    }
+    appendStringInfo(&ctx->sql, " %s %s(", opname, saop->useOr ? "ANY" : "ALL");
+    if (!deparse_expr(ctx, scope, rhs, false))
+        return false;
     appendStringInfoString(&ctx->sql, "))");
-    pfree(elems);
-    pfree(nulls);
     return true;
 }
 
@@ -2743,9 +3420,40 @@ deparse_expr(DeparseCtx *ctx, DeparseScope *scope, Node *node, bool on_and_spine
         case T_RelabelType:
         {
             RelabelType *rt = (RelabelType *) node;
-            if (!is_certified_scalar_type(rt->resulttype, rt->resulttypmod))
+            if (!is_certified_scalar_type(rt->resulttype, rt->resulttypmod) &&
+                !is_certified_array_type(rt->resulttype))
                 return false;
             return deparse_expr(ctx, scope, (Node *) rt->arg, on_and_spine);
+        }
+
+        case T_ArrayCoerceExpr:
+        {
+            /* Binary-coercible varchar[] <-> unbounded text[] relabel emitted
+             * by PostgreSQL when applying text operators (e.g. = ANY(varchar[])).
+             * Only unwrap when elemexpr is a pure RelabelType on CaseTestExpr
+             * with no typmod truncation. */
+            ArrayCoerceExpr *ace = (ArrayCoerceExpr *) node;
+            Oid              src_t = exprType((Node *) ace->arg);
+            if (!pg_warp_has_cap(WARPDB_CAP_ARRAY_EXT) ||
+                ace->resulttypmod != -1 ||
+                !ace->elemexpr || !IsA(ace->elemexpr, RelabelType) ||
+                !IsA(((RelabelType *) ace->elemexpr)->arg, CaseTestExpr))
+                return false;
+            if (!((src_t == VARCHARARRAYOID && ace->resulttype == TEXTARRAYOID) ||
+                  (src_t == TEXTARRAYOID && ace->resulttype == VARCHARARRAYOID)))
+                return false;
+            return deparse_expr(ctx, scope, (Node *) ace->arg, on_and_spine);
+        }
+
+        case T_CollateExpr:
+        {
+            /* Collation certification is enforced by every consuming OpExpr/FuncExpr/Aggref/
+             * WindowFunc/SortGroupClause via inputcollid / exprCollation(); unwrap cleanly. */
+            CollateExpr *ce = (CollateExpr *) node;
+            if (!is_certified_scalar_type(exprType((Node *) ce->arg), exprTypmod((Node *) ce->arg)) &&
+                !is_certified_array_type(exprType((Node *) ce->arg)))
+                return false;
+            return deparse_expr(ctx, scope, (Node *) ce->arg, on_and_spine);
         }
 
         case T_CoerceViaIO:
@@ -2962,6 +3670,28 @@ deparse_expr(DeparseCtx *ctx, DeparseScope *scope, Node *node, bool on_and_spine
         case T_ScalarArrayOpExpr:
             return deparse_scalar_array_op(ctx, scope, (ScalarArrayOpExpr *) node);
 
+        case T_ArrayExpr:
+        {
+            ArrayExpr *ae = (ArrayExpr *) node;
+            char       tbuf[64];
+            if (!pg_warp_has_cap(WARPDB_CAP_ARRAY_EXT) || ae->multidims ||
+                !is_certified_array_type(ae->array_typeid) ||
+                !format_certified_array_type(ae->array_typeid, tbuf, sizeof(tbuf)))
+                return false;
+            appendStringInfoString(&ctx->sql, "CAST(ARRAY[");
+            ListCell *lc;
+            int       idx = 0;
+            foreach(lc, ae->elements)
+            {
+                if (idx++ > 0)
+                    appendStringInfoString(&ctx->sql, ", ");
+                if (!deparse_expr(ctx, scope, (Node *) lfirst(lc), false))
+                    return false;
+            }
+            appendStringInfo(&ctx->sql, "] AS %s)", tbuf);
+            return true;
+        }
+
         case T_GroupingFunc:
             return false;
 
@@ -3008,9 +3738,14 @@ deparse_from_item(DeparseCtx *ctx, DeparseScope *scope, Node *item)
         }
         if (rte->rtekind == RTE_SUBQUERY)
         {
-            if (!rte->subquery || rte->lateral || rte->security_barrier)
+            if (!rte->subquery || rte->security_barrier)
                 return false;
-            appendStringInfoChar(&ctx->sql, '(');
+            if (rte->lateral && !pg_warp_has_cap(WARPDB_CAP_LATERAL))
+                return false;
+            if (rte->lateral)
+                appendStringInfoString(&ctx->sql, "LATERAL (");
+            else
+                appendStringInfoChar(&ctx->sql, '(');
             if (!deparse_query_node(ctx, rte->subquery, scope, NIL, NIL))
                 return false;
             appendStringInfo(&ctx->sql, ") AS %s", scope->rti_alias[rti]);
@@ -3284,10 +4019,11 @@ deparse_order_limit_offset(DeparseCtx *ctx, DeparseScope *scope, Query *parse, b
                 int out_pos = find_nonjunk_output_pos(parse->targetList, tle);
                 if (out_pos <= 0)
                     return false;
-                if (is_setop)
-                    appendStringInfo(&ctx->sql, "%d", out_pos);
-                else
-                    appendStringInfo(&ctx->sql, "_c%d", out_pos);
+                /* Emit 1-based output ordinal for both setops and regular
+                 * queries: subquery/CTE outputs also name columns "_c1"..
+                 * so an unqualified "_cN" in ORDER BY can be shadowed by a
+                 * FROM-item column (e.g. LATERAL aggregate decorrelation). */
+                appendStringInfo(&ctx->sql, "%d", out_pos);
             }
             else if (is_setop)
             {
@@ -3456,10 +4192,22 @@ deparse_query_node(
 
     /* Strict fail-closed guards for unsupported or semantically divergent query features */
     if (parse->hasTargetSRFs || parse->hasModifyingCTE || parse->hasRowSecurity ||
-        parse->rowMarks != NIL || parse->hasDistinctOn ||
+        parse->rowMarks != NIL ||
         parse->limitOption == LIMIT_OPTION_WITH_TIES ||
         parse->constraintDeps != NIL ||
         parse->groupDistinct)
+        return false;
+
+    if (parse->hasDistinctOn)
+    {
+        if (!pg_warp_has_cap(WARPDB_CAP_DISTINCT_ON) ||
+            parse->setOperations != NULL ||
+            parse->distinctClause == NIL ||
+            parse->sortClause == NIL)
+            return false;
+    }
+
+    if (parse->hasRecursive && !pg_warp_has_cap(WARPDB_CAP_RECURSIVE_CTE))
         return false;
 
     /* HAVING without GROUP BY or aggregates is ignored by WarpDB */
@@ -3490,7 +4238,7 @@ deparse_query_node(
     {
         int n_ctes = list_length(parse->cteList);
         scope.ctes = (DeparseCteBinding *) palloc0((size_t) n_ctes * sizeof(DeparseCteBinding));
-        appendStringInfoString(&ctx->sql, "WITH ");
+        appendStringInfoString(&ctx->sql, parse->hasRecursive ? "WITH RECURSIVE " : "WITH ");
 
         ListCell *clc;
         int       cidx = 0;
@@ -3498,10 +4246,25 @@ deparse_query_node(
         {
             CommonTableExpr *cte = (CommonTableExpr *) lfirst(clc);
             if (!cte || !cte->ctequery || !IsA(cte->ctequery, Query) ||
-                cte->cterecursive || cte->search_clause != NULL || cte->cycle_clause != NULL)
+                cte->search_clause != NULL || cte->cycle_clause != NULL)
             {
                 ctx->depth--;
                 return false;
+            }
+            if (cte->cterecursive)
+            {
+                if (!pg_warp_has_cap(WARPDB_CAP_RECURSIVE_CTE))
+                {
+                    ctx->depth--;
+                    return false;
+                }
+                Query *rcq = (Query *) cte->ctequery;
+                if (!rcq->setOperations || !IsA(rcq->setOperations, SetOperationStmt) ||
+                    ((SetOperationStmt *) rcq->setOperations)->op != SETOP_UNION)
+                {
+                    ctx->depth--;
+                    return false;
+                }
             }
             Query *cq = (Query *) cte->ctequery;
             char  *emit_name = psprintf("_cte_%d", ++ctx->next_cte_id);
@@ -3512,9 +4275,30 @@ deparse_query_node(
                 return false;
             }
 
+            /* Register recursive CTE in lexical scope BEFORE recursing into its body */
+            int slot_idx = scope.n_ctes;
+            if (cte->cterecursive)
+            {
+                scope.ctes[slot_idx].pg_name = cte->ctename;
+                scope.ctes[slot_idx].emit_name = emit_name;
+                scope.ctes[slot_idx].ncols = ncols;
+                scope.n_ctes++;
+            }
+
             if (cidx > 0)
                 appendStringInfoString(&ctx->sql, ", ");
             pg_warp_append_quoted_ident(&ctx->sql, emit_name);
+            if (cte->cterecursive)
+            {
+                appendStringInfoString(&ctx->sql, " (");
+                for (int ci = 1; ci <= ncols; ci++)
+                {
+                    if (ci > 1)
+                        appendStringInfoString(&ctx->sql, ", ");
+                    appendStringInfo(&ctx->sql, "\"_c%d\"", ci);
+                }
+                appendStringInfoChar(&ctx->sql, ')');
+            }
             appendStringInfoString(&ctx->sql, " AS (");
             if (!deparse_query_node(ctx, cq, &scope, NIL, NIL))
             {
@@ -3523,10 +4307,13 @@ deparse_query_node(
             }
             appendStringInfoChar(&ctx->sql, ')');
 
-            scope.ctes[scope.n_ctes].pg_name = cte->ctename;
-            scope.ctes[scope.n_ctes].emit_name = emit_name;
-            scope.ctes[scope.n_ctes].ncols = ncols;
-            scope.n_ctes++;
+            if (!cte->cterecursive)
+            {
+                scope.ctes[slot_idx].pg_name = cte->ctename;
+                scope.ctes[slot_idx].emit_name = emit_name;
+                scope.ctes[slot_idx].ncols = ncols;
+                scope.n_ctes++;
+            }
             cidx++;
         }
         appendStringInfoChar(&ctx->sql, ' ');
@@ -3555,7 +4342,12 @@ deparse_query_node(
 #endif
         if (rte->rtekind == RTE_SUBQUERY)
         {
-            if (!rte->subquery || rte->lateral || rte->security_barrier)
+            if (!rte->subquery || rte->security_barrier)
+            {
+                ctx->depth--;
+                return false;
+            }
+            if (rte->lateral && !pg_warp_has_cap(WARPDB_CAP_LATERAL))
             {
                 ctx->depth--;
                 return false;
@@ -3575,7 +4367,7 @@ deparse_query_node(
         }
         if (rte->rtekind == RTE_CTE)
         {
-            if (rte->self_reference)
+            if (rte->self_reference && !pg_warp_has_cap(WARPDB_CAP_RECURSIVE_CTE))
             {
                 ctx->depth--;
                 return false;
@@ -3769,7 +4561,13 @@ deparse_query_node(
         return true;
     }
 
-    if (!parse->jointree || parse->jointree->fromlist == NIL)
+    bool fromless_ok = (ctx->depth > 1 && parse->jointree != NULL &&
+                        parse->jointree->fromlist == NIL &&
+                        parse->jointree->quals == NULL &&
+                        parse->groupClause == NIL && parse->groupingSets == NIL &&
+                        !parse->hasAggs && !parse->hasWindowFuncs &&
+                        parse->distinctClause == NIL);
+    if (!parse->jointree || (parse->jointree->fromlist == NIL && !fromless_ok))
     {
         ctx->depth--;
         return false;
@@ -3788,7 +4586,7 @@ deparse_query_node(
         }
     }
 
-    /* Certify DISTINCT collations on string columns */
+    /* Certify DISTINCT / DISTINCT ON collations and types */
     if (parse->distinctClause != NIL)
     {
         foreach(lc, parse->distinctClause)
@@ -3800,7 +4598,13 @@ deparse_query_node(
                 ctx->depth--;
                 return false;
             }
-            if (is_string_type(exprType((Node *) tle->expr)) &&
+            Oid dt = exprType((Node *) tle->expr);
+            if (parse->hasDistinctOn && !is_certified_scalar_type(dt, exprTypmod((Node *) tle->expr)))
+            {
+                ctx->depth--;
+                return false;
+            }
+            if (is_string_type(dt) &&
                 !collation_ok_for_eq(exprCollation((Node *) tle->expr)))
             {
                 ctx->depth--;
@@ -3809,8 +4613,34 @@ deparse_query_node(
         }
     }
 
-    /* 4. SELECT [DISTINCT] targetlist */
-    appendStringInfoString(&ctx->sql, parse->distinctClause != NIL ? "SELECT DISTINCT " : "SELECT ");
+    /* 4. SELECT [DISTINCT | DISTINCT ON (...)] targetlist */
+    if (parse->hasDistinctOn && parse->distinctClause != NIL)
+    {
+        appendStringInfoString(&ctx->sql, "SELECT DISTINCT ON (");
+        int n_don = 0;
+        foreach(lc, parse->distinctClause)
+        {
+            SortGroupClause *sgc = (SortGroupClause *) lfirst(lc);
+            TargetEntry     *tle = find_tle_by_sortgroupref(parse->targetList, sgc->tleSortGroupRef);
+            if (!tle)
+            {
+                ctx->depth--;
+                return false;
+            }
+            if (n_don++ > 0)
+                appendStringInfoString(&ctx->sql, ", ");
+            if (!deparse_expr(ctx, &scope, (Node *) tle->expr, false))
+            {
+                ctx->depth--;
+                return false;
+            }
+        }
+        appendStringInfoString(&ctx->sql, ") ");
+    }
+    else
+    {
+        appendStringInfoString(&ctx->sql, parse->distinctClause != NIL ? "SELECT DISTINCT " : "SELECT ");
+    }
     int n_tlist = 0;
     foreach(lc, parse->targetList)
     {
@@ -3862,16 +4692,19 @@ deparse_query_node(
     }
 
     /* 5. FROM ... */
-    appendStringInfoString(&ctx->sql, " FROM ");
-    int n_from = 0;
-    foreach(lc, parse->jointree->fromlist)
+    if (parse->jointree->fromlist != NIL)
     {
-        if (n_from++ > 0)
-            appendStringInfoString(&ctx->sql, ", ");
-        if (!deparse_from_item(ctx, &scope, (Node *) lfirst(lc)))
+        appendStringInfoString(&ctx->sql, " FROM ");
+        int n_from = 0;
+        foreach(lc, parse->jointree->fromlist)
         {
-            ctx->depth--;
-            return false;
+            if (n_from++ > 0)
+                appendStringInfoString(&ctx->sql, ", ");
+            if (!deparse_from_item(ctx, &scope, (Node *) lfirst(lc)))
+            {
+                ctx->depth--;
+                return false;
+            }
         }
     }
 

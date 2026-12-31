@@ -103,7 +103,7 @@ warpjit_collation_is_deterministic(Oid collid)
 {
     if (collid == InvalidOid)
         return false;
-    if (collid == C_COLLATION_OID)
+    if (collid == C_COLLATION_OID || collid == DEFAULT_COLLATION_OID)
         return true;
 
     return get_collation_isdeterministic(collid);
@@ -311,6 +311,8 @@ warpjit_op_can_inline_func(Oid fn_oid, int nargs, Oid collation)
             case F_BOOLLE:
             case F_BOOLGT:
             case F_BOOLGE:
+            case F_BOOLAND_STATEFUNC:
+            case F_BOOLOR_STATEFUNC:
             case F_OIDEQ:
             case F_OIDNE:
             case F_OIDLT:
@@ -358,6 +360,11 @@ warpjit_op_can_inline_func(Oid fn_oid, int nargs, Oid collation)
             case F_TEXTEQ:
             case F_TEXTNE:
                 return warpjit_collation_is_deterministic(collation);
+            case F_TEXT_LT:
+            case F_TEXT_LE:
+            case F_TEXT_GT:
+            case F_TEXT_GE:
+                return warpjit_collation_is_c(collation);
             case F_NUMERIC_EQ:
             case F_NUMERIC_NE:
             case F_NUMERIC_LT:
@@ -992,6 +999,8 @@ warpjit_op_emit_func(
         case F_BOOLLE: warpjit_buf_printf(b, "  %s = (Datum)(((u8)(%s != 0) <= (u8)(%s != 0)) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null); return true;
         case F_BOOLGT: warpjit_buf_printf(b, "  %s = (Datum)(((u8)(%s != 0) >  (u8)(%s != 0)) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null); return true;
         case F_BOOLGE: warpjit_buf_printf(b, "  %s = (Datum)(((u8)(%s != 0) >= (u8)(%s != 0)) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null); return true;
+        case F_BOOLAND_STATEFUNC: warpjit_buf_printf(b, "  %s = (Datum)(((%s != 0) && (%s != 0)) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null); return true;
+        case F_BOOLOR_STATEFUNC:  warpjit_buf_printf(b, "  %s = (Datum)(((%s != 0) || (%s != 0)) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null); return true;
 
         /* oid (32-bit unsigned) */
         case F_OIDEQ: warpjit_buf_printf(b, "  %s = (Datum)(((u32)%s == (u32)%s) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null); return true;
@@ -1026,6 +1035,45 @@ warpjit_op_emit_func(
                 stepno, a0_val, stepno, a1_val, stepno,
                 stepno, stepno, stepno,
                 res_val, invert, stepno, res_null,
+                stepno, stepno,
+                stepno, stepno,
+                stepno,
+                stepno, stepno,
+                stepno,
+                stepno,
+                stepno, stepno,
+                res_val, stepno, stepno, res_null, stepno);
+            return true;
+        }
+        /* C/POSIX/C.UTF-8 bytewise text ordering comparisons with TOAST fallback */
+        case F_TEXT_LT:
+        case F_TEXT_LE:
+        case F_TEXT_GT:
+        case F_TEXT_GE:
+        {
+            const char *cmp_op = (fn_oid == F_TEXT_LT) ? "<"
+                               : (fn_oid == F_TEXT_LE ? "<="
+                               : (fn_oid == F_TEXT_GT ? ">" : ">="));
+            if (!allow_fallback_fcinfo)
+                return false;
+            warpjit_buf_printf(b,
+                "  { Datum ta_%d = %s; Datum tb_%d = %s; i32 cmp_%d = 0;\n"
+                "    if (__builtin_expect(wj_text_cmp_fast(ta_%d, tb_%d, &cmp_%d), 1)) {\n"
+                "      %s = (Datum)((cmp_%d %s 0) ? 1u : 0u); %s = 0;\n"
+                "    } else {\n"
+                "      u8* ffc_%d = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
+                "      RD(Datum, ffc_%d, OFF_FC_ARGS + 0 * SZ_NLDATUM + OFF_NL_VAL) = ta_%d;\n"
+                "      RD(u8,    ffc_%d, OFF_FC_ARGS + 0 * SZ_NLDATUM + OFF_NL_NULL) = 0;\n"
+                "      RD(Datum, ffc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL) = tb_%d;\n"
+                "      RD(u8,    ffc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_NULL) = 0;\n"
+                "      RD(u8, ffc_%d, OFF_FC_ISNULL) = 0;\n"
+                "      void* ffn_%d = RD(void*, STEP(%d), OFF_ST_FUNC_FNADDR);\n"
+                "      %s = warpjit_call_pgfn(ffn_%d, ffc_%d); %s = RD(u8, ffc_%d, OFF_FC_ISNULL);\n"
+                "    }\n"
+                "  }\n",
+                stepno, a0_val, stepno, a1_val, stepno,
+                stepno, stepno, stepno,
+                res_val, stepno, cmp_op, res_null,
                 stepno, stepno,
                 stepno, stepno,
                 stepno,
@@ -1170,6 +1218,8 @@ warpjit_op_can_inline_agg_trans(Oid transfn_oid, bool is_strict_byval, bool is_n
             case F_TIMESTAMP_SMALLER:
             case F_TIMESTAMPTZ_LARGER:
             case F_TIMESTAMPTZ_SMALLER:
+            case F_BOOLAND_STATEFUNC:
+            case F_BOOLOR_STATEFUNC:
                 return true;
             default:
                 return false;
@@ -1247,6 +1297,8 @@ warpjit_op_emit_agg_trans(
         case F_TIMESTAMP_SMALLER:
         case F_TIMESTAMPTZ_LARGER:
         case F_TIMESTAMPTZ_SMALLER:
+        case F_BOOLAND_STATEFUNC:
+        case F_BOOLOR_STATEFUNC:
         {
             char a0[64], a1[64], rv[64], rn[64];
             snprintf(a0, sizeof(a0), "RD(Datum, pg_%d, OFF_PG_TVAL)", stepno);

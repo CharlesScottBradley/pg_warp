@@ -470,6 +470,13 @@ format_i128_decimal(__int128 v, int scale, char *buf, size_t sz)
 /* -------------------------------------------------------------------------
  * PG Relation -> Arrow C Data Interface (under active MVCC snapshot)
  * ------------------------------------------------------------------------- */
+typedef struct ArrowMonthDayNano
+{
+    int32_t months;
+    int32_t days;
+    int64_t nanos;
+} ArrowMonthDayNano;
+
 typedef enum ColKind
 {
     CK_BOOL,
@@ -483,8 +490,12 @@ typedef enum ColKind
     CK_TIMESTAMPTZ,
     CK_DECIMAL128,
     CK_UUID,
+    CK_INTERVAL,
     CK_LIST_F32,
-    CK_LIST_F64
+    CK_LIST_F64,
+    CK_LIST_I32,
+    CK_LIST_I64,
+    CK_LIST_UTF8
 } ColKind;
 
 typedef struct ColBuilder
@@ -506,6 +517,7 @@ typedef struct ColBuilder
     ByteVec  data;
     ByteVec  offsets;
     ByteVec  child_valid;
+    ByteVec  child_offsets;
     ByteVec  child_data;
     int64_t  child_len;
     int64_t  child_nulls;
@@ -521,6 +533,7 @@ col_builder_free(ColBuilder *c)
     bv_free(&c->data);
     bv_free(&c->offsets);
     bv_free(&c->child_valid);
+    bv_free(&c->child_offsets);
     bv_free(&c->child_data);
 }
 
@@ -591,11 +604,17 @@ col_builder_init(ColBuilder *c, Form_pg_attribute att, int64_t est_rows)
                     goto fail;
                 break;
             }
-            /* Older libwarpdb v2.1.x fallback: serialize UUID as UTF-8 text */
-            /* FALLTHROUGH */
+            goto default_utf8;
+        case INTERVALOID:
+            if ((pg_warp_warpdb_capabilities() & WARPDB_CAP_INTERVAL) != 0ULL)
+            {
+                c->kind = CK_INTERVAL;
+                if (!bv_init(&c->data, est * sizeof(ArrowMonthDayNano)))
+                    goto fail;
+                break;
+            }
+            goto default_utf8;
         case NUMERICOID:
-            if (att->atttypid == UUIDOID)
-                goto default_utf8;
             if (att->atttypmod >= (int32) VARHDRSZ)
             {
                 int32 tm = att->atttypmod - VARHDRSZ;
@@ -633,6 +652,49 @@ col_builder_init(ColBuilder *c, Form_pg_attribute att, int64_t est_rows)
             if (!bv_init(&c->offsets, (est + 1U) * sizeof(int32_t)) ||
                 !bv_push(&c->offsets, &z, sizeof(z)) ||
                 !bv_init(&c->child_valid, 64) ||
+                !bv_init(&c->child_data, 1024))
+                goto fail;
+            break;
+        }
+        case INT4ARRAYOID:
+        {
+            if ((pg_warp_warpdb_capabilities() & WARPDB_CAP_ARRAY_EXT) == 0ULL)
+                goto default_utf8;
+            int32_t z = 0;
+            c->kind = CK_LIST_I32;
+            if (!bv_init(&c->offsets, (est + 1U) * sizeof(int32_t)) ||
+                !bv_push(&c->offsets, &z, sizeof(z)) ||
+                !bv_init(&c->child_valid, 64) ||
+                !bv_init(&c->child_data, 512))
+                goto fail;
+            break;
+        }
+        case INT8ARRAYOID:
+        {
+            if ((pg_warp_warpdb_capabilities() & WARPDB_CAP_ARRAY_EXT) == 0ULL)
+                goto default_utf8;
+            int32_t z = 0;
+            c->kind = CK_LIST_I64;
+            if (!bv_init(&c->offsets, (est + 1U) * sizeof(int32_t)) ||
+                !bv_push(&c->offsets, &z, sizeof(z)) ||
+                !bv_init(&c->child_valid, 64) ||
+                !bv_init(&c->child_data, 1024))
+                goto fail;
+            break;
+        }
+        case TEXTARRAYOID:
+        case VARCHARARRAYOID:
+        {
+            if ((pg_warp_warpdb_capabilities() & WARPDB_CAP_ARRAY_EXT) == 0ULL)
+                goto default_utf8;
+            int32_t z32 = 0;
+            int64_t z64 = 0;
+            c->kind = CK_LIST_UTF8;
+            if (!bv_init(&c->offsets, (est + 1U) * sizeof(int32_t)) ||
+                !bv_push(&c->offsets, &z32, sizeof(z32)) ||
+                !bv_init(&c->child_valid, 64) ||
+                !bv_init(&c->child_offsets, 256 * sizeof(int64_t)) ||
+                !bv_push(&c->child_offsets, &z64, sizeof(z64)) ||
                 !bv_init(&c->child_data, 1024))
                 goto fail;
             break;
@@ -830,6 +892,34 @@ col_builder_append(ColBuilder *c, int64_t row_idx, Datum val, bool isnull)
             c->data.len += 16U;
             return true;
         }
+        case CK_INTERVAL:
+        {
+            if (!bv_ensure_extra(&c->data, sizeof(ArrowMonthDayNano)))
+                return false;
+            ArrowMonthDayNano mdn;
+            memset(&mdn, 0, sizeof(mdn));
+            if (!isnull)
+            {
+                const Interval *iv = DatumGetIntervalP(val);
+                if (iv->time < -(INT64_MAX / 1000LL) || iv->time > (INT64_MAX / 1000LL))
+                {
+                    if (c->soft_fail_unsupported)
+                    {
+                        c->unsupported_hit = true;
+                        return false;
+                    }
+                    ereport(ERROR,
+                            (errcode(ERRCODE_INTERVAL_FIELD_OVERFLOW),
+                             errmsg("pg_warp: INTERVAL time field exceeds Arrow MonthDayNano nanosecond range")));
+                }
+                mdn.months = (int32_t) iv->month;
+                mdn.days = (int32_t) iv->day;
+                mdn.nanos = (int64_t) iv->time * 1000LL;
+            }
+            memcpy(c->data.data + c->data.len, &mdn, sizeof(mdn));
+            c->data.len += sizeof(mdn);
+            return true;
+        }
         case CK_UTF8:
         {
             if (!isnull)
@@ -909,6 +999,9 @@ col_builder_append(ColBuilder *c, int64_t row_idx, Datum val, bool isnull)
         }
         case CK_LIST_F32:
         case CK_LIST_F64:
+        case CK_LIST_I32:
+        case CK_LIST_I64:
+        case CK_LIST_UTF8:
         {
             if (!isnull)
             {
@@ -929,14 +1022,24 @@ col_builder_append(ColBuilder *c, int64_t row_idx, Datum val, bool isnull)
                              errmsg("pg_warp: multi-dimensional or non-1-based arrays are not supported in columnar mirrors")));
                 }
 
-                Oid    elem_type = (c->kind == CK_LIST_F32) ? FLOAT4OID : FLOAT8OID;
-                int    elem_len = (c->kind == CK_LIST_F32) ? 4 : 8;
-                char   elem_align = (c->kind == CK_LIST_F32) ? TYPALIGN_INT : TYPALIGN_DOUBLE;
+                Oid    elem_type;
+                int16  elem_len;
+                bool   elem_byval;
+                char   elem_align;
+                switch (c->kind)
+                {
+                    case CK_LIST_F32:  elem_type = FLOAT4OID; elem_len = 4;  elem_byval = true;  elem_align = TYPALIGN_INT;    break;
+                    case CK_LIST_F64:  elem_type = FLOAT8OID; elem_len = 8;  elem_byval = true;  elem_align = TYPALIGN_DOUBLE; break;
+                    case CK_LIST_I32:  elem_type = INT4OID;   elem_len = 4;  elem_byval = true;  elem_align = TYPALIGN_INT;    break;
+                    case CK_LIST_I64:  elem_type = INT8OID;   elem_len = 8;  elem_byval = true;  elem_align = TYPALIGN_DOUBLE; break;
+                    default:           elem_type = (c->pg_typid == VARCHARARRAYOID) ? VARCHAROID : TEXTOID;
+                                       elem_len = -1; elem_byval = false; elem_align = TYPALIGN_INT; break;
+                }
                 Datum *elems = NULL;
                 bool  *nulls = NULL;
                 int    nelems = 0;
 
-                deconstruct_array(arr, elem_type, elem_len, true, elem_align,
+                deconstruct_array(arr, elem_type, elem_len, elem_byval, elem_align,
                                   &elems, &nulls, &nelems);
                 if (c->child_len > (int64_t) INT32_MAX - (int64_t) nelems)
                 {
@@ -962,20 +1065,48 @@ col_builder_append(ColBuilder *c, int64_t row_idx, Datum val, bool isnull)
                     if (c->kind == CK_LIST_F32)
                     {
                         float fv = nulls[k] ? 0.0f : DatumGetFloat4(elems[k]);
-                        if (!bv_push(&c->child_data, &fv, sizeof(fv)))
-                        {
-                            push_ok = false;
-                            break;
-                        }
+                        if (!bv_push(&c->child_data, &fv, sizeof(fv))) { push_ok = false; break; }
+                    }
+                    else if (c->kind == CK_LIST_F64)
+                    {
+                        double dv = nulls[k] ? 0.0 : DatumGetFloat8(elems[k]);
+                        if (!bv_push(&c->child_data, &dv, sizeof(dv))) { push_ok = false; break; }
+                    }
+                    else if (c->kind == CK_LIST_I32)
+                    {
+                        int32_t iv = nulls[k] ? 0 : (int32_t) DatumGetInt32(elems[k]);
+                        if (!bv_push(&c->child_data, &iv, sizeof(iv))) { push_ok = false; break; }
+                    }
+                    else if (c->kind == CK_LIST_I64)
+                    {
+                        int64_t lv = nulls[k] ? 0 : (int64_t) DatumGetInt64(elems[k]);
+                        if (!bv_push(&c->child_data, &lv, sizeof(lv))) { push_ok = false; break; }
                     }
                     else
                     {
-                        double dv = nulls[k] ? 0.0 : DatumGetFloat8(elems[k]);
-                        if (!bv_push(&c->child_data, &dv, sizeof(dv)))
+                        if (!nulls[k])
                         {
-                            push_ok = false;
-                            break;
+                            text  *t = DatumGetTextPP(elems[k]);
+                            size_t len = (size_t) VARSIZE_ANY_EXHDR(t);
+                            char  *ptr = VARDATA_ANY(t);
+                            if (!c->has_non_ascii)
+                            {
+                                for (size_t bi = 0; bi < len; bi++)
+                                {
+                                    if (((unsigned char) ptr[bi] & 0x80U) != 0U)
+                                    {
+                                        c->has_non_ascii = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            bool ok_s = bv_push(&c->child_data, ptr, len);
+                            if ((Pointer) t != DatumGetPointer(elems[k]))
+                                pfree(t);
+                            if (!ok_s) { push_ok = false; break; }
                         }
+                        int64_t coff = (int64_t) c->child_data.len;
+                        if (!bv_push(&c->child_offsets, &coff, sizeof(coff))) { push_ok = false; break; }
                     }
                     c->child_len++;
                 }
@@ -1026,8 +1157,12 @@ col_builder_finalize(
         case CK_TIMESTAMPTZ: strcpy(fmt_buf, "tsu:UTC"); break;
         case CK_DECIMAL128:  snprintf(fmt_buf, sizeof(fmt_buf), "d:%d,%d", c->dec_prec, c->dec_scale); break;
         case CK_UUID:        strcpy(fmt_buf, "w:16"); break;
+        case CK_INTERVAL:    strcpy(fmt_buf, "tin"); break;
         case CK_LIST_F32:
-        case CK_LIST_F64:    strcpy(fmt_buf, "+l"); break;
+        case CK_LIST_F64:
+        case CK_LIST_I32:
+        case CK_LIST_I64:
+        case CK_LIST_UTF8:   strcpy(fmt_buf, "+l"); break;
     }
 
     sp->format = strdup(fmt_buf);
@@ -1068,13 +1203,23 @@ col_builder_finalize(
         ap->owned_bufs[2] = dat_ptr;
         ap->n_owned_bufs = 3;
     }
-    else if (c->kind == CK_LIST_F32 || c->kind == CK_LIST_F64)
+    else if (c->kind == CK_LIST_F32 || c->kind == CK_LIST_F64 ||
+             c->kind == CK_LIST_I32 || c->kind == CK_LIST_I64 ||
+             c->kind == CK_LIST_UTF8)
     {
         struct ArrowSchema *cs = (struct ArrowSchema *) calloc(1, sizeof(struct ArrowSchema));
         struct ArrowArray  *ca = (struct ArrowArray *) calloc(1, sizeof(struct ArrowArray));
         OwnedSchemaPriv    *csp = (OwnedSchemaPriv *) calloc(1, sizeof(OwnedSchemaPriv));
         OwnedArrayPriv     *cap = (OwnedArrayPriv *) calloc(1, sizeof(OwnedArrayPriv));
         void               *cd_ptr = c->child_data.data ? c->child_data.data : calloc(1, 8);
+        bool                is_str_child = (c->kind == CK_LIST_UTF8);
+        int                 cbufs = is_str_child ? 3 : 2;
+        const char         *cfmt = "g";
+
+        if (c->kind == CK_LIST_F32) cfmt = "f";
+        else if (c->kind == CK_LIST_I32) cfmt = "i";
+        else if (c->kind == CK_LIST_I64) cfmt = "l";
+        else if (c->kind == CK_LIST_UTF8) cfmt = "U";
 
         ap->buffers = (const void **) calloc(2, sizeof(void *));
         ap->owned_bufs = (void **) calloc(2, sizeof(void *));
@@ -1082,13 +1227,13 @@ col_builder_finalize(
         ap->children = (struct ArrowArray **) calloc(1, sizeof(struct ArrowArray *));
         if (csp)
         {
-            csp->format = strdup(c->kind == CK_LIST_F32 ? "f" : "g");
+            csp->format = strdup(cfmt);
             csp->name = strdup("item");
         }
         if (cap)
         {
-            cap->buffers = (const void **) calloc(2, sizeof(void *));
-            cap->owned_bufs = (void **) calloc(2, sizeof(void *));
+            cap->buffers = (const void **) calloc((size_t) cbufs, sizeof(void *));
+            cap->owned_bufs = (void **) calloc((size_t) cbufs, sizeof(void *));
         }
 
         if (!cs || !ca || !csp || !cap || !cd_ptr || !ap->buffers || !ap->owned_bufs ||
@@ -1139,17 +1284,33 @@ col_builder_finalize(
         }
         c->child_data.data = NULL;
 
-        cap->n_buffers = 2;
-        cap->buffers[0] = cv_ptr;
-        cap->buffers[1] = cd_ptr;
-        cap->owned_bufs[0] = cv_ptr;
-        cap->owned_bufs[1] = cd_ptr;
-        cap->n_owned_bufs = 2;
+        if (is_str_child)
+        {
+            void *co_ptr = c->child_offsets.data;
+            c->child_offsets.data = NULL;
+            cap->n_buffers = 3;
+            cap->buffers[0] = cv_ptr;
+            cap->buffers[1] = co_ptr;
+            cap->buffers[2] = cd_ptr;
+            cap->owned_bufs[0] = cv_ptr;
+            cap->owned_bufs[1] = co_ptr;
+            cap->owned_bufs[2] = cd_ptr;
+            cap->n_owned_bufs = 3;
+        }
+        else
+        {
+            cap->n_buffers = 2;
+            cap->buffers[0] = cv_ptr;
+            cap->buffers[1] = cd_ptr;
+            cap->owned_bufs[0] = cv_ptr;
+            cap->owned_bufs[1] = cd_ptr;
+            cap->n_owned_bufs = 2;
+        }
 
         ca->length = c->child_len;
         ca->null_count = c->child_nulls;
         ca->offset = 0;
-        ca->n_buffers = 2;
+        ca->n_buffers = cap->n_buffers;
         ca->buffers = cap->buffers;
         ca->release = release_owned_array;
         ca->private_data = cap;
@@ -2524,6 +2685,16 @@ arrow_cell_to_pg_datum(
         memcpy(u->data, (const uint8_t *) ca->buffers[1] + (size_t) pos * 16U, 16U);
         return UUIDPGetDatum(u);
     }
+    if (target_typid == INTERVALOID && strcmp(fmt, "tin") == 0 && ca->n_buffers >= 2 && ca->buffers[1])
+    {
+        ArrowMonthDayNano mdn;
+        memcpy(&mdn, (const uint8_t *) ca->buffers[1] + (size_t) pos * sizeof(ArrowMonthDayNano), sizeof(mdn));
+        Interval *iv = (Interval *) palloc(sizeof(Interval));
+        iv->month = mdn.months;
+        iv->day = mdn.days;
+        iv->time = (TimeOffset) (mdn.nanos / 1000LL);
+        return IntervalPGetDatum(iv);
+    }
     if ((target_typid == TIMESTAMPOID || target_typid == TIMESTAMPTZOID) &&
         strncmp(fmt, "tsu:", 4) == 0 && ca->n_buffers >= 2 && ca->buffers[1])
     {
@@ -2606,7 +2777,9 @@ arrow_cell_to_pg_datum(
             return PointerGetDatum(cstring_to_text_with_len(sptr, (int) slen));
         }
     }
-    if ((target_typid == FLOAT4ARRAYOID || target_typid == FLOAT8ARRAYOID) &&
+    if ((target_typid == FLOAT4ARRAYOID || target_typid == FLOAT8ARRAYOID ||
+         target_typid == INT4ARRAYOID || target_typid == INT8ARRAYOID ||
+         target_typid == TEXTARRAYOID || target_typid == VARCHARARRAYOID) &&
         strcmp(fmt, "+l") == 0 && cs->n_children == 1 && ca->n_children == 1 &&
         cs->children && ca->children && ca->n_buffers >= 2 && ca->buffers[1])
     {
@@ -2618,11 +2791,20 @@ arrow_cell_to_pg_datum(
         if (lo < 0 || hi < lo || hi > eca->length)
             ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
                             errmsg("pg_warp: corrupted Arrow LIST offsets")));
-        int    nelems = hi - lo;
-        bool   is_f4 = (target_typid == FLOAT4ARRAYOID);
-        Oid    etyp = is_f4 ? FLOAT4OID : FLOAT8OID;
-        int    elen = is_f4 ? 4 : 8;
-        char   ealn = is_f4 ? TYPALIGN_INT : TYPALIGN_DOUBLE;
+        int   nelems = hi - lo;
+        Oid   etyp;
+        int16 elen;
+        bool  ebyval;
+        char  ealn;
+        switch (target_typid)
+        {
+            case FLOAT4ARRAYOID: etyp = FLOAT4OID;  elen = 4;  ebyval = true;  ealn = TYPALIGN_INT;    break;
+            case FLOAT8ARRAYOID: etyp = FLOAT8OID;  elen = 8;  ebyval = true;  ealn = TYPALIGN_DOUBLE; break;
+            case INT4ARRAYOID:   etyp = INT4OID;    elen = 4;  ebyval = true;  ealn = TYPALIGN_INT;    break;
+            case INT8ARRAYOID:   etyp = INT8OID;    elen = 8;  ebyval = true;  ealn = TYPALIGN_DOUBLE; break;
+            case VARCHARARRAYOID:etyp = VARCHAROID; elen = -1; ebyval = false; ealn = TYPALIGN_INT;    break;
+            default:             etyp = TEXTOID;    elen = -1; ebyval = false; ealn = TYPALIGN_INT;    break;
+        }
         Datum *vals = (Datum *) palloc((size_t) (nelems > 0 ? nelems : 1) * sizeof(Datum));
         bool  *nulls = (bool *) palloc((size_t) (nelems > 0 ? nelems : 1) * sizeof(bool));
         int    dims[1] = {nelems};
@@ -2635,17 +2817,43 @@ arrow_cell_to_pg_datum(
                 vals[k] = (Datum) 0;
                 nulls[k] = true;
             }
+            else if (target_typid == TEXTARRAYOID || target_typid == VARCHARARRAYOID)
+            {
+                const char *sptr = NULL;
+                size_t      slen = 0;
+                if (!arrow_extract_string(ecs, eca, lo + k, &sptr, &slen) ||
+                    slen > (size_t) INT_MAX || (slen > 0 && memchr(sptr, '\0', slen) != NULL))
+                    ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+                                    errmsg("pg_warp: invalid Arrow string LIST element")));
+                vals[k] = PointerGetDatum(cstring_to_text_with_len(sptr, (int) slen));
+                nulls[k] = false;
+            }
             else
             {
                 int64_t iv = 0; double fv = 0.0; bool ii = false;
                 if (!arrow_extract_numeric(ecs, eca, lo + k, &iv, &fv, &ii))
                     ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
                                     errmsg("pg_warp: unsupported Arrow LIST element type")));
-                vals[k] = is_f4 ? Float4GetDatum((float) fv) : Float8GetDatum(fv);
+                if (target_typid == FLOAT4ARRAYOID)
+                    vals[k] = Float4GetDatum((float) fv);
+                else if (target_typid == FLOAT8ARRAYOID)
+                    vals[k] = Float8GetDatum(fv);
+                else if (target_typid == INT4ARRAYOID)
+                {
+                    int64_t v4 = ii ? iv : checked_double_to_i64(fv, PG_INT32_MIN, PG_INT32_MAX, "integer");
+                    if (v4 < PG_INT32_MIN || v4 > PG_INT32_MAX)
+                        ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE), errmsg("integer out of range")));
+                    vals[k] = Int32GetDatum((int32) v4);
+                }
+                else
+                {
+                    int64_t v8 = ii ? iv : (int64_t) llround(fv);
+                    vals[k] = Int64GetDatum(v8);
+                }
                 nulls[k] = false;
             }
         }
-        ArrayType *arr = construct_md_array(vals, nulls, 1, dims, lbs, etyp, elen, true, ealn);
+        ArrayType *arr = construct_md_array(vals, nulls, 1, dims, lbs, etyp, elen, ebyval, ealn);
         pfree(vals);
         pfree(nulls);
         return PointerGetDatum(arr);
@@ -2666,6 +2874,17 @@ arrow_cell_to_pg_datum(
                  ub[0], ub[1], ub[2], ub[3], ub[4], ub[5], ub[6], ub[7],
                  ub[8], ub[9], ub[10], ub[11], ub[12], ub[13], ub[14], ub[15]);
         cstr = tbuf;
+    }
+    else if (strcmp(fmt, "tin") == 0 && ca->n_buffers >= 2 && ca->buffers[1])
+    {
+        ArrowMonthDayNano mdn;
+        memcpy(&mdn, (const uint8_t *) ca->buffers[1] + (size_t) pos * sizeof(ArrowMonthDayNano), sizeof(mdn));
+        Interval iv;
+        iv.month = mdn.months;
+        iv.day = mdn.days;
+        iv.time = (TimeOffset) (mdn.nanos / 1000LL);
+        heap_cstr = DatumGetCString(DirectFunctionCall1(interval_out, IntervalPGetDatum(&iv)));
+        cstr = heap_cstr;
     }
     else if (arrow_extract_string(cs, ca, idx, &sptr, &slen))
     {
@@ -2898,6 +3117,19 @@ append_arrow_cell_json(StringInfo buf, const struct ArrowSchema *cs, const struc
                  ub[0], ub[1], ub[2], ub[3], ub[4], ub[5], ub[6], ub[7],
                  ub[8], ub[9], ub[10], ub[11], ub[12], ub[13], ub[14], ub[15]);
         append_json_escaped_len(buf, ubuf, 36);
+        return;
+    }
+    if (strcmp(fmt, "tin") == 0 && ca->n_buffers >= 2 && ca->buffers[1])
+    {
+        ArrowMonthDayNano mdn;
+        memcpy(&mdn, (const uint8_t *) ca->buffers[1] + (size_t) pos * sizeof(ArrowMonthDayNano), sizeof(mdn));
+        Interval iv;
+        iv.month = mdn.months;
+        iv.day = mdn.days;
+        iv.time = (TimeOffset) (mdn.nanos / 1000LL);
+        char *s = DatumGetCString(DirectFunctionCall1(interval_out, IntervalPGetDatum(&iv)));
+        append_json_escaped_len(buf, s, strlen(s));
+        pfree(s);
         return;
     }
     const char *sptr = NULL;

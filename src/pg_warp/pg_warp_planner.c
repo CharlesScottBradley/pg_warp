@@ -295,6 +295,18 @@ build_warp_options_json(ParamListInfo pinfo, int n_params, char **out_json)
                                      ub[8], ub[9], ub[10], ub[11], ub[12], ub[13], ub[14], ub[15]);
                     break;
                 }
+                case INTERVALOID:
+                {
+                    if ((pg_warp_warpdb_capabilities() & WARPDB_CAP_INTERVAL) == 0ULL)
+                        goto fail;
+                    const Interval *iv = DatumGetIntervalP(prm->value);
+                    if (iv->time < -(INT64_MAX / 1000LL) || iv->time > (INT64_MAX / 1000LL))
+                        goto fail;
+                    appendStringInfo(&buf,
+                                     "{\"__warp_type__\":\"interval\",\"months\":%d,\"days\":%d,\"micros\":%lld}",
+                                     (int) iv->month, (int) iv->day, (long long) iv->time);
+                    break;
+                }
                 case TEXTOID:
                 case VARCHAROID:
                 case BPCHAROID:

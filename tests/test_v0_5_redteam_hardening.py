@@ -541,6 +541,11 @@ def test_suite_4_deparser_semantics_and_fallback(root: Path, libwarpdb: str) -> 
         assert_declined_with_parity(pg, "dead-case-int-div0", "SELECT id, CASE WHEN false THEN 1 / 0 ELSE id END AS v FROM sem_ascii ORDER BY id;")
         assert_accelerated_with_parity(pg, "dead-case-float-div0", "SELECT id, CASE WHEN false THEN 1.0::float8 / 0.0::float8 ELSE f8 END AS v FROM sem_ascii ORDER BY id;")
 
+        # - v0.8 Track C certified INTERVAL, UTF-8 substr(), and UTF-8 LIKE '_'
+        assert_accelerated_with_parity(pg, "interval-type-v08", "SELECT id, iv FROM sem_uncert ORDER BY id;")
+        assert_accelerated_with_parity(pg, "utf8-substr-v08", "SELECT id, substr(s, 1, 5) FROM sem_utf8 ORDER BY id;")
+        assert_accelerated_with_parity(pg, "utf8-like-underscore-v08", "SELECT id FROM sem_utf8 WHERE s LIKE '_____%' ORDER BY id;")
+
         # 2. Strict fail-closed semantic P0 declines (zero silent wrong results!)
         declines = [
             ("only-partitioned", "SELECT count(*) FROM ONLY part_only;"),
@@ -548,15 +553,12 @@ def test_suite_4_deparser_semantics_and_fallback(root: Path, libwarpdb: str) -> 
             ("ci-dup-colnames", 'SELECT "Id", "id" FROM sem_cidup ORDER BY 1;'),
             ("enum-type", "SELECT id FROM sem_uncert WHERE m > 'sad' ORDER BY id;"),
             ("unconstrained-numeric", "SELECT id, u_num FROM sem_uncert ORDER BY id;"),
-            ("interval-type", "SELECT id, iv FROM sem_uncert ORDER BY id;"),
             ("int-division", "SELECT id, (id + 4) / 2, (-id - 2) / 2 FROM sem_ascii ORDER BY id;"),
             ("log10-fn", "SELECT id, log(f8) FROM sem_ascii WHERE f8 > 0 ORDER BY id;"),
             ("round-float8-bankers", "SELECT id, round(f8) FROM sem_ascii ORDER BY id;"),
             ("extract-second-frac", "SELECT id, EXTRACT(SECOND FROM ts) FROM sem_ascii ORDER BY id;"),
             ("timestamptz-extract", "SELECT id, EXTRACT(HOUR FROM tstz) FROM sem_ascii ORDER BY id;"),
             ("like-backslash-escape", r"SELECT id FROM sem_ascii WHERE s LIKE 'a\\_b%' ORDER BY id;"),
-            ("utf8-substr-decline", "SELECT id, substr(s, 1, 5) FROM sem_utf8 ORDER BY id;"),
-            ("utf8-like-underscore-decline", "SELECT id FROM sem_utf8 WHERE s LIKE '_____%' ORDER BY id;"),
             ("groupby-pk-constraintdeps", "SELECT id, s, f8 FROM sem_ascii GROUP BY id ORDER BY id;"),
             ("having-without-groupby", "SELECT 1 FROM sem_ascii HAVING false;"),
             ("groupby-distinct", "SELECT id, flag FROM sem_ascii GROUP BY DISTINCT ROLLUP(id, flag), id ORDER BY 1, 2;"),

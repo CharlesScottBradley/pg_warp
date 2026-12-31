@@ -610,9 +610,10 @@ pg_warp_status(PG_FUNCTION_ARGS)
 
     initStringInfo(&buf);
     appendStringInfo(&buf,
-        "{\"version\":\"0.7.3\","
+        "{\"version\":\"0.8.0\","
         "\"libwarpdb_available\":%s,"
         "\"warpdb_abi_version\":%u,"
+        "\"warpdb_capabilities\":%llu,"
         "\"zygote_socket_active\":%s,"
         "\"shmem_active\":%s,"
         "\"logical_wal_available\":%s,"
@@ -621,6 +622,7 @@ pg_warp_status(PG_FUNCTION_ARGS)
         "\"sync_worker_mode\":",
         (api && api->available) ? "true" : "false",
         (api && api->available) ? (unsigned) api->abi_version : 0u,
+        (unsigned long long) ((api && api->available) ? api->capabilities : 0ULL),
         zygote_ok ? "true" : "false",
         shmem_ok ? "true" : "false",
         logical_ok ? "true" : "false",

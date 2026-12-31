@@ -81,7 +81,7 @@ def test_suite_1_lakehouse_security_and_guardrails(root: Path, libwarpdb: str) -
         ) as pg:
             pg.psql("CREATE EXTENSION pg_warp;")
             st = json.loads(pg.query_rows("SELECT warp.status();")[0])
-            assert st["version"] == "0.7.3", f"Expected 0.7.3 status: {st}"
+            assert st["version"] == "0.8.0", f"Expected 0.8.0 status: {st}"
             assert st["warpdb_abi_version"] >= 2
 
             pg.psql("""
@@ -432,15 +432,26 @@ def test_suite_3_deparser_hybrid_numeric_date_and_ascii(root: Path, libwarpdb: s
         assert_declined_parity(pg, "round-big30-up10-decline", "SELECT id, round(big30, 10) FROM m_ascii ORDER BY id;")
         assert_declined_parity(pg, "add-big38-overflow-decline", "SELECT id, big38 + big38 FROM m_ascii ORDER BY id;")
 
-        # 5. Subquery / CTE all_mirrors_ascii bypass MUST decline and preserve UTF-8 codepoint semantics
-        assert_declined_parity(
-            pg, "subquery-ascii-bypass-exists",
+        # 5. Subquery / CTE UTF-8 substr now accelerates with exact codepoint semantics, while
+        #    Unicode-ctype lower()/ILIKE under C.UTF-8 MUST still decline via global ASCII invariant!
+        assert_accel_parity(
+            pg, "subquery-utf8-substr-exists-v08",
             "SELECT substr(a.s, 1, 3) FROM m_ascii a WHERE EXISTS (SELECT 1 FROM m_utf8 u WHERE u.id = a.id) ORDER BY a.id;",
         )
-        assert_declined_parity(
-            pg, "subquery-ascii-bypass-derived",
+        assert_accel_parity(
+            pg, "subquery-utf8-substr-derived-v08",
             "SELECT substr(sub.s, 1, 5) FROM (SELECT id, s FROM m_utf8) sub ORDER BY sub.id;",
         )
+        if pg.pg_major >= 17:
+            pg.psql("CREATE COLLATION IF NOT EXISTS test_cutf8 (provider = builtin, locale = 'C.UTF-8');")
+            assert_declined_parity(
+                pg, "subquery-ascii-bypass-lower-cutf8",
+                "SELECT lower(a.s COLLATE test_cutf8) FROM m_ascii a WHERE EXISTS (SELECT 1 FROM m_utf8 u WHERE u.id = a.id) ORDER BY a.id;",
+            )
+            assert_declined_parity(
+                pg, "subquery-ascii-bypass-derived-lower-cutf8",
+                "SELECT lower(sub.s COLLATE test_cutf8) FROM (SELECT id, s FROM m_utf8) sub ORDER BY sub.id;",
+            )
 
         # 6. direct_scan system-catalog & warp.* isolation
         assert_declined_parity(pg, "direct-scan-pg-class", "SELECT count(*) FROM pg_catalog.pg_class;", extra_setup="SET pg_warp.direct_scan = on;")

@@ -2426,9 +2426,23 @@ pg_warp_sync_mirror_internal(
     PgWarpMirrorInfo existing;
     bool             have_existing = pg_warp_lookup_mirror_no_wait(relid, &existing);
 
+    bool schema_changed = false;
+    if (have_existing && existing.schema_hash != 0)
+    {
+        Relation rel = try_relation_open(relid, AccessShareLock);
+        if (rel)
+        {
+            int64 live_hash = pg_warp_compute_schema_hash(RelationGetDescr(rel));
+            relation_close(rel, AccessShareLock);
+            if (live_hash != existing.schema_hash)
+                schema_changed = true;
+        }
+    }
+
     bool can_incremental = have_existing &&
                            !force_full_resync &&
                            !existing.needs_full_resync &&
+                           !schema_changed &&
                            (existing.flags & PG_WARP_FLAG_HAS_PREPARED_2PC) == 0 &&
                            (!mirror_name_opt || strcmp(mirror_name_opt, existing.mirror_name) == 0);
 
