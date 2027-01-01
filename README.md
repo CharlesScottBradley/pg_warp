@@ -268,3 +268,7 @@ python3 tests/test_v0_8_1_redteam.py
 - `pg_warp` is source-available under the **MIT + NO CLAUDE License (`MITNC-1.0`)**, SPDX `LicenseRef-MITNC-1.0`, Copyright (c) 2026 Charles Scott Bradley. See [LICENSE](LICENSE). `MITNC-1.0` is a source-available license, not an OSI-approved open-source license.
 - Vendored `include/warpcc_jit.h` retains its upstream **MIT License** header from `warpcc` (`v0.4.0`), an independent MIT fork of Rysana's **FTLC** (`0.5.10`) C/C++ compiler.
 - Analytical execution delegates dynamically to **WarpDB** (`libwarpdb` v2.5.1) via its C ABI (`include/warpdb_c.h`).
+
+---
+
+Built by **[Picasso Studio](https://picassostudio.cc)** ([@picassostudioai](https://x.com/picassostudioai)). Native C++23 and in-process JIT primitives from the Warp family power Picasso Studio — our local accelerator for Claude Code, Codex, Cursor, and OpenCode.
