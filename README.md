@@ -110,10 +110,10 @@ Prebuilt native `linux/amd64` and `linux/arm64` images bundle PostgreSQL (`16`, 
 
 ```bash
 # Run the 30-second side-by-side demo (works as root or --user postgres)
-docker run --rm --shm-size=2g ghcr.io/charlesscottbradley/pg_warp:18 pg_warp_demo
+docker run --rm --shm-size=2g ghcr.io/picassostudio/pg_warp:18 pg_warp_demo
 
 # Start an interactive PostgreSQL 18 server with warpjit and pg_warp preloaded
-docker run --rm -p 5432:5432 --shm-size=2g -e POSTGRES_PASSWORD=postgres ghcr.io/charlesscottbradley/pg_warp:18
+docker run --rm -p 5432:5432 --shm-size=2g -e POSTGRES_PASSWORD=postgres ghcr.io/picassostudio/pg_warp:18
 ```
 
 Tags are published for `16`, `17`, `18`, `v0.9.0-pg16`, `v0.9.0-pg17`, `v0.9.0-pg18`, and `latest` (PG 18).

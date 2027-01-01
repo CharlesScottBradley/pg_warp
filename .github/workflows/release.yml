@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  GHCR_IMAGE: ghcr.io/charlesscottbradley/pg_warp
+  GHCR_IMAGE: ghcr.io/picassostudio/pg_warp
 
 jobs:
   build-assets:
@@ -451,13 +451,13 @@ jobs:
           **License:** \`pg_warp\` and bundled \`libwarpdb\` (\`WarpDB ${WARPDB_VERSION}\`) are source-available under \`MITNC-1.0\` (SPDX \`LicenseRef-MITNC-1.0\`, not an OSI-approved open-source license). Bundled \`warpcc\` and \`libwarpcc\` (\`warpcc ${WARPCC_TAG}\`, an independent MIT fork of Rysana's FTLC ${FTLC_BASE_VERSION}) are MIT licensed. All license files are included in each archive under \`licenses/\`.
 
           ## Multi-Arch Docker Images (GHCR, linux/amd64 and linux/arm64)
-          - \`ghcr.io/charlesscottbradley/pg_warp:18\` (also \`:latest\`, \`:${TAG}-pg18\`)
-          - \`ghcr.io/charlesscottbradley/pg_warp:17\` (also \`:${TAG}-pg17\`)
-          - \`ghcr.io/charlesscottbradley/pg_warp:16\` (also \`:${TAG}-pg16\`)
+          - \`ghcr.io/picassostudio/pg_warp:18\` (also \`:latest\`, \`:${TAG}-pg18\`)
+          - \`ghcr.io/picassostudio/pg_warp:17\` (also \`:${TAG}-pg17\`)
+          - \`ghcr.io/picassostudio/pg_warp:16\` (also \`:${TAG}-pg16\`)
 
           Quick demo:
           \`\`\`bash
-          docker run --rm --shm-size=2g ghcr.io/charlesscottbradley/pg_warp:18 pg_warp_demo
+          docker run --rm --shm-size=2g ghcr.io/picassostudio/pg_warp:18 pg_warp_demo
           \`\`\`
 
           ## Prebuilt Self-Contained Archives
