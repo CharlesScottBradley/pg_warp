@@ -38,6 +38,7 @@
 #include "pgtime.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
+#include "utils/inet.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
@@ -222,7 +223,9 @@ build_warp_options_json(ParamListInfo pinfo, int n_params, char **out_json)
                 continue;
             }
 
-            switch (prm->ptype)
+            int32 ptm = -1;
+            Oid   base_ptype = getBaseTypeAndTypmod(prm->ptype, &ptm);
+            switch (base_ptype)
             {
                 case BOOLOID:
                     appendStringInfoString(&buf, DatumGetBool(prm->value) ? "true" : "false");
@@ -310,6 +313,43 @@ build_warp_options_json(ParamListInfo pinfo, int n_params, char **out_json)
                                      (int) iv->month, (int) iv->day, (long long) iv->time);
                     break;
                 }
+                case TIMEOID:
+                {
+                    TimeADT pt = DatumGetTimeADT(prm->value);
+                    if ((int64_t) pt < 0 || (int64_t) pt >= 86400000000LL)
+                        goto fail;
+                    appendStringInfo(&buf, "{\"__warp_type__\":\"time\",\"v\":%lld}", (long long) pt);
+                    break;
+                }
+                case BYTEAOID:
+                {
+                    if ((pg_warp_warpdb_capabilities() & WARPDB_CAP_BYTEA_INET) == 0ULL)
+                        goto fail;
+                    bytea *b = DatumGetByteaPP(prm->value);
+                    size_t len = (size_t) VARSIZE_ANY_EXHDR(b);
+                    const unsigned char *ptr = (const unsigned char *) VARDATA_ANY(b);
+                    appendStringInfoString(&buf, "{\"__warp_type__\":\"bytea\",\"hex\":\"");
+                    for (size_t bi = 0; bi < len; bi++)
+                        appendStringInfo(&buf, "%02x", (unsigned int) ptr[bi]);
+                    appendStringInfoString(&buf, "\"}");
+                    if ((Pointer) b != DatumGetPointer(prm->value))
+                        pfree(b);
+                    break;
+                }
+                case INETOID:
+                case CIDROID:
+                {
+                    if ((pg_warp_warpdb_capabilities() & WARPDB_CAP_BYTEA_INET) == 0ULL)
+                        goto fail;
+                    char *s = DatumGetCString(DirectFunctionCall1(
+                        base_ptype == CIDROID ? cidr_out : inet_out, prm->value));
+                    appendStringInfo(&buf, "{\"__warp_type__\":\"%s\",\"v\":",
+                                     base_ptype == CIDROID ? "cidr" : "inet");
+                    pg_warp_append_json_str(&buf, s);
+                    appendStringInfoChar(&buf, '}');
+                    pfree(s);
+                    break;
+                }
                 case TEXTOID:
                 case VARCHAROID:
                 case BPCHAROID:
@@ -317,7 +357,7 @@ build_warp_options_json(ParamListInfo pinfo, int n_params, char **out_json)
                     text  *t = DatumGetTextPP(prm->value);
                     char  *ptr = VARDATA_ANY(t);
                     size_t len = (size_t) VARSIZE_ANY_EXHDR(t);
-                    if (prm->ptype == BPCHAROID)
+                    if (base_ptype == BPCHAROID)
                     {
                         while (len > 0 && ptr[len - 1] == ' ')
                             len--;
@@ -333,6 +373,16 @@ build_warp_options_json(ParamListInfo pinfo, int n_params, char **out_json)
                     break;
                 }
                 default:
+                    if (get_typtype(base_ptype) == TYPTYPE_ENUM)
+                    {
+                        Oid  outoid;
+                        bool isvarlena;
+                        getTypeOutputInfo(base_ptype, &outoid, &isvarlena);
+                        char *s = OidOutputFunctionCall(outoid, prm->value);
+                        pg_warp_append_json_str(&buf, s);
+                        pfree(s);
+                        break;
+                    }
                     goto fail;
             }
         }

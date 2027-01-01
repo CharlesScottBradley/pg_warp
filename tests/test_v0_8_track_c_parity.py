@@ -173,7 +173,7 @@ def main() -> None:
         # 1. Capability handshake & ABI v2 preservation
         # ------------------------------------------------------------------
         st = json.loads(pg.query_rows("SELECT warp.status();")[0])
-        assert st["version"] == "0.9.0", st
+        assert st["version"] == "0.10.0", st
         assert st["warpdb_abi_version"] == 2, st
         assert (int(st["warpdb_capabilities"]) & 0x7F) == 0x7F, st
         print(f"  [PASS] Section 1: warpdb_capabilities={st['warpdb_capabilities']} (ABI v{st['warpdb_abi_version']})")
@@ -247,15 +247,17 @@ def main() -> None:
             ("utf8-nested-len-sub", "SELECT id, length(substr(s, 2, 3)), length(left(s, 2)), length(right(s, 2)) FROM u_str ORDER BY id", True),
             ("utf8-case", "SELECT id, CASE WHEN strpos(s, '🚀') > 0 THEN left(s, 2) ELSE right(s, 2) END FROM u_str ORDER BY id", True),
             ("utf8-coalesce", "SELECT id, COALESCE(substr(s, 1, 3), 'none') FROM u_str ORDER BY id", True),
-            ("lower-strict-c", 'SELECT id, lower(s COLLATE "C"), upper(s COLLATE "C") FROM u_str ORDER BY id', True),
-            ("ilike-strict-c", 'SELECT id FROM u_str WHERE s COLLATE "C" ILIKE \'%CLAIR%\' ORDER BY id', True),
+            # v0.10.0: WarpDB implements PG-exact Unicode 1:1 case folding (C.UTF-8),
+            # so non-ASCII strict "C" (which folds ASCII-only in PG) declines fail-closed.
+            ("lower-strict-c-nonascii-decline", 'SELECT id, lower(s COLLATE "C"), upper(s COLLATE "C") FROM u_str ORDER BY id', False),
+            ("ilike-strict-c-nonascii-decline", 'SELECT id FROM u_str WHERE s COLLATE "C" ILIKE \'%CLAIR%\' ORDER BY id', False),
         ])
         if pg.pg_major >= 17:
             pg.psql("CREATE COLLATION IF NOT EXISTS test_cutf8 (provider = builtin, locale = 'C.UTF-8');")
             utf8_cases.extend([
-                ("lower-cutf8-decline", "SELECT id, lower(s COLLATE test_cutf8) FROM u_str ORDER BY id", False),
-                ("upper-cutf8-decline", "SELECT id, upper(s COLLATE test_cutf8) FROM u_str ORDER BY id", False),
-                ("ilike-cutf8-decline", "SELECT id FROM u_str WHERE s COLLATE test_cutf8 ILIKE '%éclair%' ORDER BY id", False),
+                ("lower-cutf8-v010", "SELECT id, lower(s COLLATE test_cutf8) FROM u_str ORDER BY id", True),
+                ("upper-cutf8-v010", "SELECT id, upper(s COLLATE test_cutf8) FROM u_str ORDER BY id", True),
+                ("ilike-cutf8-v010", "SELECT id FROM u_str WHERE s COLLATE test_cutf8 ILIKE '%éclair%' ORDER BY id", True),
             ])
         total_queries += run_batch_parity(pg, utf8_cases)
 

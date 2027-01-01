@@ -657,7 +657,7 @@ pg_warp_status(PG_FUNCTION_ARGS)
 
     initStringInfo(&buf);
     appendStringInfo(&buf,
-        "{\"version\":\"0.9.0\","
+        "{\"version\":\"0.10.0\","
         "\"libwarpdb_available\":%s,"
         "\"warpdb_abi_version\":%u,"
         "\"warpdb_capabilities\":%llu,"

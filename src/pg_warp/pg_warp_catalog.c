@@ -25,6 +25,7 @@
 #include "catalog/pg_class.h"
 #include "catalog/pg_index.h"
 #include "catalog/pg_inherits.h"
+#include "catalog/pg_enum.h"
 #include "catalog/pg_type_d.h"
 #include "commands/event_trigger.h"
 #include "commands/trigger.h"
@@ -35,6 +36,7 @@
 #include "port/atomics.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/catcache.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/pg_lsn.h"
@@ -1674,26 +1676,66 @@ pg_warp_compute_schema_hash(TupleDesc tupdesc)
         h = fnv1a_bytes(h, &typid, sizeof(typid));
         h = fnv1a_bytes(h, &typmod, sizeof(typmod));
         h = fnv1a_bytes(h, &nn, sizeof(nn));
-        if (typid == UUIDOID)
+
+        /* Unwrap DOMAIN to its base type and mix domain base metadata so altering a
+         * domain or upgrading native wire encodings automatically triggers resync. */
+        int32 base_tm = typmod;
+        Oid   base_typid = getBaseTypeAndTypmod(typid, &base_tm);
+        if (base_typid != typid)
         {
-            /* Mix UUID wire-encoding version (ABI v1 text vs ABI v2 16-byte w:16) so
-             * an in-place upgrade from ABI v1 to ABI v2 forces mirror resync cleanly. */
+            uint8 dtag = 0xD1;
+            h = fnv1a_bytes(h, &dtag, sizeof(dtag));
+            h = fnv1a_bytes(h, &base_typid, sizeof(base_typid));
+            h = fnv1a_bytes(h, &base_tm, sizeof(base_tm));
+        }
+        if (get_typtype(base_typid) == TYPTYPE_ENUM)
+        {
+            /* Mix all enum labels in OID/sort order so ALTER TYPE ... RENAME VALUE invalidates mirrors. */
+            uint8 etag = 0xE1;
+            h = fnv1a_bytes(h, &etag, sizeof(etag));
+            CatCList *enum_list = SearchSysCacheList1(ENUMTYPOIDNAME, ObjectIdGetDatum(base_typid));
+            if (enum_list)
+            {
+                for (int ei = 0; ei < enum_list->n_members; ei++)
+                {
+                    HeapTuple    etup = &enum_list->members[ei]->tuple;
+                    Form_pg_enum ef = (Form_pg_enum) GETSTRUCT(etup);
+                    const char  *lbl = NameStr(ef->enumlabel);
+                    h = fnv1a_bytes(h, &ef->oid, sizeof(ef->oid));
+                    h = fnv1a_bytes(h, lbl, strlen(lbl) + 1);
+                }
+                ReleaseSysCacheList(enum_list);
+            }
+        }
+
+        if (base_typid == UUIDOID)
+        {
             uint8 uver = (pg_warp_warpdb_abi_version() >= 2u) ? 2 : 1;
             h = fnv1a_bytes(h, &uver, sizeof(uver));
         }
-        else if (typid == INTERVALOID)
+        else if (base_typid == INTERVALOID)
         {
-            /* Mix INTERVAL wire-encoding version (v1 text vs v2 native Arrow "tin") so
-             * upgrading libwarpdb to Track C automatically resyncs text-encoded mirrors. */
             uint8 iver = ((pg_warp_warpdb_capabilities() & WARPDB_CAP_INTERVAL) != 0ULL) ? 2 : 1;
             h = fnv1a_bytes(h, &iver, sizeof(iver));
         }
-        else if (typid == INT4ARRAYOID || typid == INT8ARRAYOID ||
-                 typid == TEXTARRAYOID || typid == VARCHARARRAYOID)
+        else if (base_typid == BYTEAOID || base_typid == INETOID || base_typid == CIDROID)
         {
-            /* Mix array wire-encoding version (v1 text vs v2 native Arrow +l) so
-             * pre-v0.8 text-encoded array mirrors automatically trigger resync cleanly. */
+            uint8 bver = ((pg_warp_warpdb_capabilities() & WARPDB_CAP_BYTEA_INET) != 0ULL) ? 2 : 1;
+            h = fnv1a_bytes(h, &bver, sizeof(bver));
+        }
+        else if (base_typid == TIMEOID)
+        {
+            uint8 tver = 2;
+            h = fnv1a_bytes(h, &tver, sizeof(tver));
+        }
+        else if (base_typid == INT4ARRAYOID || base_typid == INT8ARRAYOID ||
+                 base_typid == TEXTARRAYOID || base_typid == VARCHARARRAYOID ||
+                 base_typid == BOOLARRAYOID || base_typid == INT2ARRAYOID ||
+                 base_typid == DATEARRAYOID || base_typid == UUIDARRAYOID)
+        {
             uint8 aver = ((pg_warp_warpdb_capabilities() & WARPDB_CAP_ARRAY_EXT) != 0ULL) ? 2 : 1;
+            if (base_typid == UUIDARRAYOID && pg_warp_warpdb_abi_version() < 2u)
+                aver = 1;
             h = fnv1a_bytes(h, &aver, sizeof(aver));
         }
     }

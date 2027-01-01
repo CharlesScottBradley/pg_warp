@@ -81,7 +81,7 @@ def test_suite_1_lakehouse_security_and_guardrails(root: Path, libwarpdb: str) -
         ) as pg:
             pg.psql("CREATE EXTENSION pg_warp;")
             st = json.loads(pg.query_rows("SELECT warp.status();")[0])
-            assert st["version"] == "0.9.0", f"Expected 0.9.0 status: {st}"
+            assert st["version"] == "0.10.0", f"Expected 0.10.0 status: {st}"
             assert st["warpdb_abi_version"] >= 2
 
             pg.psql("""
@@ -444,13 +444,19 @@ def test_suite_3_deparser_hybrid_numeric_date_and_ascii(root: Path, libwarpdb: s
         )
         if pg.pg_major >= 17:
             pg.psql("CREATE COLLATION IF NOT EXISTS test_cutf8 (provider = builtin, locale = 'C.UTF-8');")
-            assert_declined_parity(
-                pg, "subquery-ascii-bypass-lower-cutf8",
+            # v0.10.0 accelerates C.UTF-8 lower() with PG-exact Unicode 1:1 case folding,
+            # while declining non-ASCII strict "C" lower() (which folds ASCII only in PG).
+            assert_accel_parity(
+                pg, "subquery-lower-cutf8-v010",
                 "SELECT lower(a.s COLLATE test_cutf8) FROM m_ascii a WHERE EXISTS (SELECT 1 FROM m_utf8 u WHERE u.id = a.id) ORDER BY a.id;",
             )
-            assert_declined_parity(
-                pg, "subquery-ascii-bypass-derived-lower-cutf8",
+            assert_accel_parity(
+                pg, "subquery-derived-lower-cutf8-v010",
                 "SELECT lower(sub.s COLLATE test_cutf8) FROM (SELECT id, s FROM m_utf8) sub ORDER BY sub.id;",
+            )
+            assert_declined_parity(
+                pg, "subquery-ascii-bypass-derived-lower-strict-c",
+                'SELECT lower(sub.s COLLATE "C") FROM (SELECT id, s FROM m_utf8) sub ORDER BY sub.id;',
             )
 
         # 6. direct_scan system-catalog & warp.* isolation

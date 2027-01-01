@@ -468,7 +468,7 @@ jobs:
 
           Each tarball contains \`warpjit\`, \`pg_warp\`, \`libwarpcc\`, \`warpcc\`, \`libwarpdb\`, extension SQL scripts, license notices, and an offline \`./install.sh\` script (supporting \`--warpjit-only\`, \`--with-cuda\`, \`--pg-config\`, \`--no-symlinks\`, \`--dry-run\`, and \`--uninstall\`).
 
-          See \`CHANGELOG.md\` and \`docs/V0_9_VERDICT.md\` for full release notes and verification results.
+          See \`CHANGELOG.md\` and \`docs/V0_10_VERDICT.md\` for full release notes and verification results.
           EOF
 
           DRAFT_FLAG=""

@@ -2,6 +2,23 @@
 
 All notable changes to `pg_warp` are documented in this file.
 
+## [0.10.0] - 2027-01-01
+
+### Wave 1: Production PostgreSQL SQL, Types, Collations, Certified RLS, and `WarpDB v2.7.0` Alignment
+- **Runtime Alignment & Capability Bits 8..13 (`deps.env`, `include/warpdb_c.h`, `pg_warp.control`, `META.json`, `Makefile`, `docker/Dockerfile`, `sql/pg_warp--{0.9.0--0.10.0,0.10.0}.sql`):**
+  - Rolled `deps.env` programmatically to `WARPDB_VERSION="v2.7.0"` with verified SHA-256 digests across `darwin-arm64`, `linux-aarch64`, and `linux-x86_64`, preserving `WARPDB_C_ABI_VERSION == 2` and zero hard link dependencies (`otool -L` / `ldd`).
+  - Wired additive `warpdb_capabilities()` bits 8 through 13 (`0x3FFF`) so older `libwarpdb v2.x` binaries degrade fail-closed cleanly.
+- **Production PostgreSQL Data Types (`src/pg_warp/{pg_warp_arrow.c,pg_warp_catalog.c,pg_warp_planner.c,pg_warp_deparse.c}`):**
+  - Added Arrow export/readback, typed `$1` parameter serialization, schema-hash wire versioning, and deparser certification for `BYTEA` (`"Z"`), `TIME` (`"ttu"`, declining `24:00:00`), `INET`/`CIDR` (`"w:24"` `ArrowWarpInet`, `<<`/`<<=`/`>>`/`>>=`, `family`/`masklen`/`host`), `ENUM` (catalog label hashing; certified strictly for `=`/`<>`/`GROUP BY`/`COUNT`, declining ordering and `MIN`/`MAX`), `DOMAIN` (`getBaseTypeAndTypmod()` unwrapping; declining `T_CoerceToDomain`), `JSON` (`->`/`->>`/`json_typeof`), and native Arrow `+l` `BOOL[]`, `INT2[]`, `DATE[]`, and `UUID[]`.
+- **`C.UTF-8` Unicode 1:1 Case Folding & Ordering (`src/pg_warp/pg_warp_deparse.c`):**
+  - Certified PostgreSQL 17/18 `C.UTF-8` and `PG_UNICODE_FAST` for ordering, `lower()`, `upper()`, and `ILIKE` gated on `WARPDB_CAP_UTF8_CASEFOLD`, while declining non-ASCII strict `C`/`POSIX` case folding and linguistic libc/ICU collations fail-closed.
+- **SQL Expressiveness (`src/pg_warp/pg_warp_deparse.c`):**
+  - Added `GROUPING(...)` with `CollateExpr`-aware ordinal resolution on `groupingSets` sorts, `FETCH FIRST N ROWS WITH TIES` (declining window combinations fail-closed), ordered/filtered `STRING_AGG`/`ARRAY_AGG`/`JSONB_AGG` (`ORDER BY`/`DISTINCT`/`FILTER`), `FILTER (WHERE ...)` on `percentile_cont`, RE2-safe regex operators (`~`, `~*`, `!~`, `!~*`, `regexp_like`), interval `RANGE` window frames, and `RTE_FUNCTION` `unnest(1D array)`.
+- **Certified `proleakproof`-Gated RLS Pushdown (`src/pg_warp/pg_warp_deparse.c`):**
+  - Lifted blanket `rte->securityQuals` rejection for `RTE_RELATION` when zero outer joins/CTEs/setops exist and `rls_has_non_leakproof_walker()` certifies every user expression across both the RLS block and any enclosing block (`ctx->saw_rls`, protecting `security_invoker` views). Emits `rte->securityQuals` as mandatory leading `WHERE` conjuncts and supports `CURRENT_USER`/`USER`/`SESSION_USER` (`NAMEOID`) under `dependsOnRole = true` + `transientPlan = true`.
+- **Verification (`tests/test_v0_10_sql_rls.py`, `docs/V0_10_VERDICT.md`, `.github/workflows/{ci,release}.yml`):**
+  - Added `tests/test_v0_10_sql_rls.py` (57 differential parity and RLS isolation checks plus `0.9.0 -> 0.10.0` extension upgrade); passed `13/13` suites on macOS PG 18.6 and ARM64 Linux Docker PG 16, 17, and 18 + PG 18 `UBSan` (`0` warnings, `0` sanitizer findings).
+
 ## [0.9.0] - 2026-12-31
 
 ### Optional FTLC 0.6.1 CUDA GPU Tier, `WarpDB v2.6.0` / `warpcc v0.5.0` Alignment, and GPU Telemetry

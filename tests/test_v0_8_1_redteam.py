@@ -461,9 +461,10 @@ def test_p8_p9_bpchar_and_collation_guards() -> None:
                 [
                     ("p9_cutf8_ascii_col_accel", "SELECT id, lower(name COLLATE test_cutf8) FROM p8_t ORDER BY id", True),
                     ("p9_cutf8_const_folded_exact", "SELECT id, lower('ÉCOLE' COLLATE test_cutf8) FROM p8_t ORDER BY id", True),
-                    ("p9_cutf8_nonascii_case_decline", "SELECT id, lower((CASE WHEN id > 0 THEN 'ÉCOLE' ELSE 'A' END) COLLATE test_cutf8) FROM p8_t ORDER BY id", False),
-                    ("p9_cutf8_nonascii_concat_decline", "SELECT id, lower((name || 'É') COLLATE test_cutf8) FROM p8_t ORDER BY id", False),
-                    ("p9_cutf8_ilike_case_decline", "SELECT id FROM p8_t WHERE ((CASE WHEN id > 0 THEN 'ÉCOLE' ELSE 'A' END) COLLATE test_cutf8) ILIKE 'école' ORDER BY id", False),
+                    ("p9_cutf8_nonascii_case_v010", "SELECT id, lower((CASE WHEN id > 0 THEN 'ÉCOLE' ELSE 'A' END) COLLATE test_cutf8) FROM p8_t ORDER BY id", True),
+                    ("p9_cutf8_nonascii_concat_v010", "SELECT id, lower((name || 'É') COLLATE test_cutf8) FROM p8_t ORDER BY id", True),
+                    ("p9_cutf8_ilike_case_v010", "SELECT id FROM p8_t WHERE ((CASE WHEN id > 0 THEN 'ÉCOLE' ELSE 'A' END) COLLATE test_cutf8) ILIKE 'école' ORDER BY id", True),
+                    ("p9_strict_c_nonascii_case_decline", 'SELECT id, lower((CASE WHEN id > 0 THEN \'ÉCOLE\' ELSE \'A\' END) COLLATE "C") FROM p8_t ORDER BY id', False),
                 ],
             )
             p_on = pg.query_rows(
@@ -658,23 +659,23 @@ def test_j4_packaging_and_status() -> None:
         assert res.returncode == 0, f"bash -n failed on {sh}: {res.stderr}"
 
     ctrl = (ROOT / "pg_warp.control").read_text()
-    assert "default_version = '0.9.0'" in ctrl
+    assert "default_version = '0.10.0'" in ctrl
     meta = json.loads((ROOT / "META.json").read_text())
-    assert meta["version"] == "0.9.0"
-    assert meta["provides"]["pg_warp"]["version"] == "0.9.0"
+    assert meta["version"] == "0.10.0"
+    assert meta["provides"]["pg_warp"]["version"] == "0.10.0"
     df = (ROOT / "docker" / "Dockerfile").read_text()
-    assert "ARG DIST_VERSION=v0.9.0" in df
+    assert "ARG DIST_VERSION=v0.10.0" in df
     assert "FTLC 0.6.1" in df
     rel = (ROOT / ".github" / "workflows" / "release.yml").read_text()
-    assert "V0_9_VERDICT.md" in rel
+    assert "V0_10_VERDICT.md" in rel
 
     with _make_pg(wal_level="replica") as pg:
         pg.psql("CREATE EXTENSION pg_warp;")
         st = json.loads(_val(pg, "SELECT warp.status()::text;"))
-        assert st["version"] == "0.9.0", f"Expected warp.status version 0.9.0, got {st}"
+        assert st["version"] == "0.10.0", f"Expected warp.status version 0.10.0, got {st}"
         assert st["warpdb_abi_version"] == 2
-        assert (st["warpdb_capabilities"] & 0xFF) == 0xFF
-    print("  PASS: J4 packaging & version 0.9.0 consistency verified")
+        assert (st["warpdb_capabilities"] & 0x3FFF) == 0x3FFF
+    print("  PASS: J4 packaging & version 0.10.0 consistency verified")
 
 
 def test_p6_negative_dlopen_cache() -> None:
@@ -687,7 +688,7 @@ def test_p6_negative_dlopen_cache() -> None:
             "SET pg_warp.warpdb_lib_path = '/nonexistent/libwarpdb_missing.so'; "
             "SELECT warp.status()->>'version';",
         )
-        assert out == "0.9.0"
+        assert out == "0.10.0"
         if libwdb:
             out2 = _val(
                 pg,

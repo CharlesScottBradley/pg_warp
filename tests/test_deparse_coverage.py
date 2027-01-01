@@ -895,6 +895,11 @@ def main() -> None:
         check_accelerated(pg, "distinct-on", "SELECT DISTINCT ON (dept) dept, id, amt FROM sales ORDER BY dept, amt DESC;")
         print("  [PASS] Track C RECURSIVE CTE, LATERAL subquery, and DISTINCT ON accelerate with exact PG parity")
 
+        # 9C. v0.10.0 newly certified constructs (accelerated with exact PG parity!)
+        check_accelerated(pg, "grouping-func", "SELECT dept, GROUPING(dept), sum(amt) FROM sales GROUP BY ROLLUP(dept) ORDER BY dept NULLS LAST;")
+        check_accelerated(pg, "limit-with-ties", "SELECT grp FROM sales ORDER BY grp NULLS LAST FETCH FIRST 2 ROWS WITH TIES;")
+        print("  [PASS] v0.10.0 GROUPING() and FETCH FIRST WITH TIES accelerate with exact PG parity")
+
         # 10. Strict Fail-Closed Decline Matrix (zero errors, cleanly delegated to native PG)
         decline_cases = [
             ("recursive-cte-cycle", "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 3) CYCLE n SET is_cycle USING path SELECT count(*) FROM r, sales;"),
@@ -903,9 +908,7 @@ def main() -> None:
             ("window-groups", "SELECT id, sum(amt) OVER (ORDER BY grp GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM sales ORDER BY id;"),
             ("window-exclude", "SELECT id, sum(amt) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM sales ORDER BY id;"),
             ("window-filter", "SELECT id, count(*) FILTER (WHERE amt > 100) OVER (PARTITION BY dept) FROM sales ORDER BY id;"),
-            ("grouping-func", "SELECT dept, GROUPING(dept), sum(amt) FROM sales GROUP BY ROLLUP(dept) ORDER BY dept NULLS LAST;"),
             ("for-update", "SELECT id FROM sales WHERE id = 1 FOR UPDATE;"),
-            ("limit-with-ties", "SELECT id, grp FROM sales ORDER BY grp NULLS LAST FETCH FIRST 2 ROWS WITH TIES;"),
             ("volatile-fn", "SELECT count(*) FROM sales WHERE amt > random() * -1.0;"),
         ]
         for dtag, dsql in decline_cases:

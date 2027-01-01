@@ -574,8 +574,11 @@ def test_suite_4_deparser_semantics_and_fallback(root: Path, libwarpdb: str) -> 
             setup="CREATE FUNCTION pg_temp.abs(float8) RETURNS float8 LANGUAGE SQL IMMUTABLE AS 'SELECT -999.0::float8';",
         )
 
-        # SECURITY INVOKER view over RLS table MUST decline for v_user and enforce RLS!
-        assert_declined_with_parity(pg, "security-invoker-rls", "SELECT id, secret FROM v_invoker ORDER BY id;", user="v_user")
+        # SECURITY INVOKER view over RLS table: v0.10.0 accelerates leakproof queries
+        # with exact rte->securityQuals pushdown, while strictly declining non-leakproof
+        # outer expressions so PG's security-barrier planner prevents hidden-row probing!
+        assert_accelerated_with_parity(pg, "security-invoker-rls-leakproof", "SELECT id, secret FROM v_invoker ORDER BY id;", user="v_user")
+        assert_declined_with_parity(pg, "security-invoker-rls-nonleakproof", "SELECT id, (10 / (id - 1)) FROM v_invoker WHERE id = 2 ORDER BY id;", user="v_user")
         assert pg.query_rows("SET pg_warp.accelerate = on; SELECT id FROM v_invoker;", user="v_user") == ["2"]
 
         # Multi-row scalar subquery MUST decline so PG raises exact cardinality error!
