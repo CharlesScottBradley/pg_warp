@@ -57,6 +57,8 @@ char  *pg_warp_guc_temp_dir = NULL;
 int    pg_warp_guc_max_concurrent_queries = 0;
 int    pg_warp_guc_queue_timeout_ms = 0;
 bool   pg_warp_guc_log_declines = false;
+char  *pg_warp_guc_gpu = NULL;
+int    pg_warp_guc_gpu_memory_limit_mb = 0;
 
 planner_hook_type pg_warp_prev_planner_hook = NULL;
 int               pg_warp_internal_spi_depth = 0;
@@ -64,6 +66,21 @@ static object_access_hook_type pg_warp_prev_object_access_hook = NULL;
 static pid_t                   g_exit_hooks_pid = 0;
 
 extern void pg_warp_install_shmem_hooks(void);
+
+static bool
+check_gpu_guc(char **newval, void **extra, GucSource source)
+{
+    (void) extra;
+    (void) source;
+    if (!newval || !*newval)
+        return false;
+    if (strcmp(*newval, "off") == 0 ||
+        strcmp(*newval, "auto") == 0 ||
+        strcmp(*newval, "on") == 0)
+        return true;
+    GUC_check_errdetail("pg_warp.gpu must be 'off', 'auto', or 'on'.");
+    return false;
+}
 
 static bool
 check_sync_mode_guc(char **newval, void **extra, GucSource source)
@@ -504,6 +521,32 @@ _PG_init(void)
         NULL,
         NULL);
 
+    DefineCustomStringVariable(
+        "pg_warp.gpu",
+        "Optional FTLC 0.6.1 CUDA GPU tier mode inside WarpDB: 'auto' (default), 'off', or 'on'.",
+        NULL,
+        &pg_warp_guc_gpu,
+        "auto",
+        PGC_USERSET,
+        0,
+        check_gpu_guc,
+        NULL,
+        NULL);
+
+    DefineCustomIntVariable(
+        "pg_warp.gpu_memory_limit",
+        "Optional per-session GPU working-set memory limit in MB (0 = automatic 75% device budget).",
+        NULL,
+        &pg_warp_guc_gpu_memory_limit_mb,
+        0,
+        0,
+        1048576,
+        PGC_SUSET,
+        GUC_UNIT_MB,
+        NULL,
+        NULL,
+        NULL);
+
     /* PGC_POSTMASTER variables and shmem/worker hooks may only be registered during
      * shared_preload_libraries startup; dynamic CREATE EXTENSION skips them cleanly. */
     if (process_shared_preload_libraries_in_progress)
@@ -614,10 +657,11 @@ pg_warp_status(PG_FUNCTION_ARGS)
 
     initStringInfo(&buf);
     appendStringInfo(&buf,
-        "{\"version\":\"0.8.1\","
+        "{\"version\":\"0.9.0\","
         "\"libwarpdb_available\":%s,"
         "\"warpdb_abi_version\":%u,"
         "\"warpdb_capabilities\":%llu,"
+        "\"cuda_jit_capable\":%s,"
         "\"zygote_socket_active\":%s,"
         "\"shmem_active\":%s,"
         "\"logical_wal_available\":%s,"
@@ -627,6 +671,7 @@ pg_warp_status(PG_FUNCTION_ARGS)
         (api && api->available) ? "true" : "false",
         (api && api->available) ? (unsigned) api->abi_version : 0u,
         (unsigned long long) ((api && api->available) ? api->capabilities : 0ULL),
+        (api && api->available && (api->capabilities & WARPDB_CAP_CUDA_JIT) != 0ULL) ? "true" : "false",
         zygote_ok ? "true" : "false",
         shmem_ok ? "true" : "false",
         logical_ok ? "true" : "false",
@@ -651,7 +696,7 @@ pg_warp_status(PG_FUNCTION_ARGS)
         "\"allow_cpp_udf\":%s,"
         "\"allow_local_io\":%s,"
         "\"threads\":%d,"
-        "\"backend\":",
+        "\"gpu\":",
         pg_warp_guc_max_staleness_ms,
         pg_warp_guc_accelerate ? "true" : "false",
         pg_warp_guc_min_cost,
@@ -662,6 +707,11 @@ pg_warp_status(PG_FUNCTION_ARGS)
         pg_warp_guc_allow_cpp_udf ? "true" : "false",
         pg_warp_guc_allow_local_io ? "true" : "false",
         pg_warp_guc_threads);
+    pg_warp_append_json_str(&buf, (pg_warp_guc_gpu && pg_warp_guc_gpu[0]) ? pg_warp_guc_gpu : "auto");
+    appendStringInfo(&buf,
+        ",\"gpu_memory_limit_mb\":%d,"
+        "\"backend\":",
+        pg_warp_guc_gpu_memory_limit_mb);
     pg_warp_append_json_str(&buf, (pg_warp_guc_backend && pg_warp_guc_backend[0]) ? pg_warp_guc_backend : "default");
     appendStringInfoChar(&buf, '}');
 

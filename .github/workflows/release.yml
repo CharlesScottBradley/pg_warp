@@ -466,9 +466,9 @@ jobs:
           - \`pg_warp-${TAG}-pg{16,17,18}-linux-x86_64.tar.gz\` (x86_64 Linux, PGDG PostgreSQL 16/17/18)
           - \`SHA256SUMS.txt\` (SHA-256 verification checksums)
 
-          Each tarball contains \`warpjit\`, \`pg_warp\`, \`libwarpcc\`, \`warpcc\`, \`libwarpdb\`, extension SQL scripts, license notices, and an offline \`./install.sh\` script (supporting \`--warpjit-only\`, \`--pg-config\`, \`--no-symlinks\`, \`--dry-run\`, and \`--uninstall\`).
+          Each tarball contains \`warpjit\`, \`pg_warp\`, \`libwarpcc\`, \`warpcc\`, \`libwarpdb\`, extension SQL scripts, license notices, and an offline \`./install.sh\` script (supporting \`--warpjit-only\`, \`--with-cuda\`, \`--pg-config\`, \`--no-symlinks\`, \`--dry-run\`, and \`--uninstall\`).
 
-          See \`CHANGELOG.md\` and \`docs/V0_8_1_VERDICT.md\` for full release notes and verification results.
+          See \`CHANGELOG.md\` and \`docs/V0_9_VERDICT.md\` for full release notes and verification results.
           EOF
 
           DRAFT_FLAG=""

@@ -93,6 +93,7 @@ typedef struct PgWarpStatsShmem
     pg_atomic_uint64 total_compile_us;
     pg_atomic_uint64 total_exec_us;
     pg_atomic_uint64 total_spilled_bytes;
+    pg_atomic_uint64 gpu_queries;
     pg_atomic_uint32 live_active_queries;
     pg_atomic_uint64 declines[PG_WARP_DECLINE_MAX];
 } PgWarpStatsShmem;
@@ -126,6 +127,7 @@ init_stats_block(PgWarpStatsShmem *st)
     pg_atomic_init_u64(&st->total_compile_us, 0);
     pg_atomic_init_u64(&st->total_exec_us, 0);
     pg_atomic_init_u64(&st->total_spilled_bytes, 0);
+    pg_atomic_init_u64(&st->gpu_queries, 0);
     pg_atomic_init_u32(&st->live_active_queries, 0);
     for (int i = 0; i < PG_WARP_DECLINE_MAX; i++)
         pg_atomic_init_u64(&st->declines[i], 0);
@@ -1233,10 +1235,12 @@ pg_warp_record_decline(PgWarpDeclineReason reason, const char *detail)
 }
 
 void
-pg_warp_stats_record_accel(uint64 compile_us, uint64 exec_us, uint64 spilled_bytes)
+pg_warp_stats_record_accel(uint64 compile_us, uint64 exec_us, uint64 spilled_bytes, bool is_gpu)
 {
     PgWarpStatsShmem *st = active_stats_block();
     pg_atomic_fetch_add_u64(&st->queries_accelerated, 1);
+    if (is_gpu)
+        pg_atomic_fetch_add_u64(&st->gpu_queries, 1);
     if (compile_us > 0)
         pg_atomic_fetch_add_u64(&st->total_compile_us, compile_us);
     if (exec_us > 0)
@@ -1294,6 +1298,7 @@ pg_warp_stats_snapshot(PgWarpStatsSnapshot *out)
     out->total_compile_us = pg_atomic_read_u64(&st->total_compile_us);
     out->total_exec_us = pg_atomic_read_u64(&st->total_exec_us);
     out->total_spilled_bytes = pg_atomic_read_u64(&st->total_spilled_bytes);
+    out->gpu_queries = pg_atomic_read_u64(&st->gpu_queries);
 
     uint64 tot_dec = 0;
     for (int i = 1; i < PG_WARP_DECLINE_MAX; i++)
@@ -1329,6 +1334,7 @@ pg_warp_stats_reset_all(void)
     pg_atomic_write_u64(&st->total_compile_us, 0);
     pg_atomic_write_u64(&st->total_exec_us, 0);
     pg_atomic_write_u64(&st->total_spilled_bytes, 0);
+    pg_atomic_write_u64(&st->gpu_queries, 0);
     for (int i = 0; i < PG_WARP_DECLINE_MAX; i++)
         pg_atomic_write_u64(&st->declines[i], 0);
 }

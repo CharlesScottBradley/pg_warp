@@ -658,23 +658,23 @@ def test_j4_packaging_and_status() -> None:
         assert res.returncode == 0, f"bash -n failed on {sh}: {res.stderr}"
 
     ctrl = (ROOT / "pg_warp.control").read_text()
-    assert "default_version = '0.8.1'" in ctrl
+    assert "default_version = '0.9.0'" in ctrl
     meta = json.loads((ROOT / "META.json").read_text())
-    assert meta["version"] == "0.8.1"
-    assert meta["provides"]["pg_warp"]["version"] == "0.8.1"
+    assert meta["version"] == "0.9.0"
+    assert meta["provides"]["pg_warp"]["version"] == "0.9.0"
     df = (ROOT / "docker" / "Dockerfile").read_text()
-    assert "ARG DIST_VERSION=v0.8.1" in df
-    assert "FTLC 0.5.10" in df
+    assert "ARG DIST_VERSION=v0.9.0" in df
+    assert "FTLC 0.6.1" in df
     rel = (ROOT / ".github" / "workflows" / "release.yml").read_text()
-    assert "V0_8_1_VERDICT.md" in rel
+    assert "V0_9_VERDICT.md" in rel
 
     with _make_pg(wal_level="replica") as pg:
         pg.psql("CREATE EXTENSION pg_warp;")
         st = json.loads(_val(pg, "SELECT warp.status()::text;"))
-        assert st["version"] == "0.8.1", f"Expected warp.status version 0.8.1, got {st}"
+        assert st["version"] == "0.9.0", f"Expected warp.status version 0.9.0, got {st}"
         assert st["warpdb_abi_version"] == 2
-        assert (st["warpdb_capabilities"] & 0x7F) == 0x7F
-    print("  PASS: J4 packaging & version 0.8.1 consistency verified")
+        assert (st["warpdb_capabilities"] & 0xFF) == 0xFF
+    print("  PASS: J4 packaging & version 0.9.0 consistency verified")
 
 
 def test_p6_negative_dlopen_cache() -> None:
@@ -687,7 +687,7 @@ def test_p6_negative_dlopen_cache() -> None:
             "SET pg_warp.warpdb_lib_path = '/nonexistent/libwarpdb_missing.so'; "
             "SELECT warp.status()->>'version';",
         )
-        assert out == "0.8.1"
+        assert out == "0.9.0"
         if libwdb:
             out2 = _val(
                 pg,

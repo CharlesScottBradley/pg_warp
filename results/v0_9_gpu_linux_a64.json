@@ -1,0 +1,145 @@
+{
+  "version": "0.9.0",
+  "warpdb_version": "2.6.0",
+  "warpcc_version": "0.5.0",
+  "ftlc_base_version": "0.6.1",
+  "platform": {
+    "os": "linux",
+    "arch": "aarch64",
+    "cpu_cores": 20,
+    "pg_parallel_workers": 8,
+    "gpu": "NVIDIA GB10",
+    "cuda_driver": "libcuda.so.1 (driver-only, zero CUDA Toolkit)",
+    "notes": "Stock PostgreSQL 18 (VACUUM FREEZE, ANALYZE, parallel + llvmjit), pg_warp CPU WJIT, and pg_warp CUDA GPU run back-to-back on identical mirrored tables.",
+    "pg_version": "18.7 (Debian 18.7-1.pgdg13+5)"
+  },
+  "gpu_mode_default": "auto",
+  "small_table_auto_backend": "warpcc-jit",
+  "benchmarks": {
+    "sparse_join_10m_x_1m": {
+      "probe_rows": 10000000,
+      "build_rows": 1000000,
+      "pg18_stock_warm_ms": 870.945,
+      "pg18_stock_trials_ms": [
+        1335.356,
+        1062.021,
+        858.879,
+        846.171,
+        870.945
+      ],
+      "cpu_wjit": {
+        "backend": "warpcc-jit",
+        "cold_compile_ms": 10.659,
+        "cold_exec_ms": 38.901,
+        "warm_median_ms": 20.738,
+        "warm_trials_ms": [
+          20.585,
+          21.287,
+          20.738,
+          21.46,
+          20.154
+        ]
+      },
+      "gpu_cuda": {
+        "backend": "warpcc-cuda",
+        "cold_compile_ms": 49.589,
+        "cold_exec_ms": 368.321,
+        "warm_median_ms": 20.374,
+        "warm_trials_ms": [
+          20.377,
+          20.334,
+          20.298,
+          20.903,
+          20.374
+        ],
+        "gpu_queries_stat": 6
+      },
+      "gpu_vs_pg18_speedup": 42.75,
+      "gpu_vs_cpu_wjit_speedup": 1.02,
+      "parity": "exact"
+    },
+    "groupby_10m_1m": {
+      "rows": 10000000,
+      "groups": 1000000,
+      "pg18_stock_warm_ms": 1777.996,
+      "pg18_stock_trials_ms": [
+        1763.882,
+        1765.92,
+        1786.661,
+        1777.996,
+        1794.114
+      ],
+      "cpu_wjit": {
+        "backend": "warpcc-jit",
+        "cold_compile_ms": 15.294,
+        "cold_exec_ms": 339.905,
+        "warm_median_ms": 335.854,
+        "warm_trials_ms": [
+          323.021,
+          398.444,
+          335.854,
+          278.642,
+          386.721
+        ]
+      },
+      "gpu_cuda": {
+        "backend": "warpcc-cuda",
+        "cold_compile_ms": 53.435,
+        "cold_exec_ms": 730.999,
+        "warm_median_ms": 121.2,
+        "warm_trials_ms": [
+          115.396,
+          116.701,
+          121.2,
+          122.311,
+          202.363
+        ],
+        "gpu_queries_stat": 6
+      },
+      "gpu_vs_pg18_speedup": 14.67,
+      "gpu_vs_cpu_wjit_speedup": 2.77,
+      "parity": "exact"
+    },
+    "scan_agg_30m_q6": {
+      "rows": 30000000,
+      "pg18_stock_warm_ms": 496.541,
+      "pg18_stock_trials_ms": [
+        496.541,
+        494.891,
+        496.887,
+        498.596,
+        483.743
+      ],
+      "cpu_wjit": {
+        "backend": "warpcc-jit",
+        "cold_compile_ms": 12.659,
+        "cold_exec_ms": 27.145,
+        "warm_median_ms": 8.758,
+        "warm_trials_ms": [
+          8.999,
+          8.853,
+          8.758,
+          8.26,
+          8.698
+        ]
+      },
+      "gpu_cuda": {
+        "backend": "warpcc-cuda",
+        "cold_compile_ms": 28.608,
+        "cold_exec_ms": 488.047,
+        "warm_median_ms": 2.508,
+        "warm_trials_ms": [
+          2.751,
+          2.3,
+          2.672,
+          2.419,
+          2.508
+        ],
+        "gpu_queries_stat": 6
+      },
+      "gpu_vs_pg18_speedup": 197.98,
+      "gpu_vs_cpu_wjit_speedup": 3.49,
+      "parity": "exact"
+    }
+  }
+}

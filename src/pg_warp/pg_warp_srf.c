@@ -391,8 +391,8 @@ pg_warp_stats_srf(PG_FUNCTION_ARGS)
 {
     ReturnSetInfo      *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
     PgWarpStatsSnapshot snap;
-    Datum               values[8];
-    bool                nulls[8];
+    Datum               values[9];
+    bool                nulls[9];
 
     InitMaterializedSRF(fcinfo, 0);
     pg_warp_stats_snapshot(&snap);
@@ -406,6 +406,8 @@ pg_warp_stats_srf(PG_FUNCTION_ARGS)
     values[5] = Float8GetDatum((double) snap.total_compile_us / 1000.0);
     values[6] = Float8GetDatum((double) snap.total_exec_us / 1000.0);
     values[7] = Int64GetDatum((int64) snap.total_spilled_bytes);
+    if (rsinfo->setDesc->natts >= 9)
+        values[8] = Int64GetDatum((int64) snap.gpu_queries);
 
     tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
     return (Datum) 0;

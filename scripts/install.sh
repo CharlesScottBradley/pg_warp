@@ -11,7 +11,8 @@
 #   ./install.sh
 #   ./install.sh --warpjit-only
 #   ./install.sh --pg-config /usr/lib/postgresql/17/bin/pg_config
-#   ./install.sh --version v0.8.1 --dry-run
+#   ./install.sh --version v0.9.0 --dry-run
+#   ./install.sh --with-cuda
 #   ./install.sh --uninstall
 
 set -euo pipefail
@@ -20,6 +21,7 @@ REPO="${PG_WARP_REPO:-CharlesScottBradley/pg_warp}"
 VERSION="${PG_WARP_VERSION:-latest}"
 PG_CONFIG_BIN="${PG_CONFIG:-}"
 WARPJIT_ONLY=0
+WITH_CUDA=0
 UNINSTALL=0
 DRY_RUN=0
 NO_SYMLINKS=0
@@ -34,6 +36,7 @@ Options:
   --pg-config PATH   Path to pg_config (auto-detected if omitted)
   --version TAG      Release tag to install (default: latest; ignored in offline bundle)
   --warpjit-only     Install only standalone warpjit + libwarpcc + warpcc (no libwarpdb / SQL extension)
+  --with-cuda        Also install optional Linux warpcc-ptx + libwarpcc_cuda.so for GPU acceleration
   --bin-dir DIR      Directory for warpcc binary (default: $(pg_config --bindir))
   --destdir DIR      Staging root prefix (like make DESTDIR=...)
   --no-symlinks      Do not create convenience symlinks in /usr/local or Homebrew prefix
@@ -48,6 +51,7 @@ while [ $# -gt 0 ]; do
     --pg-config)     PG_CONFIG_BIN="${2:?missing path}"; shift 2 ;;
     --version)       VERSION="${2:?missing tag}"; shift 2 ;;
     --warpjit-only)  WARPJIT_ONLY=1; shift ;;
+    --with-cuda)     WITH_CUDA=1; shift ;;
     --bin-dir)       BIN_DIR_OVERRIDE="${2:?missing dir}"; shift 2 ;;
     --destdir)       DESTDIR_VAL="${2:?missing dir}"; shift 2 ;;
     --no-symlinks)   NO_SYMLINKS=1; shift ;;
@@ -162,9 +166,11 @@ if [ "$UNINSTALL" -eq 1 ]; then
     "${DST_PKGLIB}/warpjit.${LIB_EXT}" \
     "${DST_PKGLIB}/pg_warp.${LIB_EXT}" \
     "${DST_PKGLIB}/libwarpcc.${LIB_EXT}" \
+    "${DST_PKGLIB}/libwarpcc_cuda.so" \
     "${DST_PKGLIB}/libwarpdb.${LIB_EXT}" \
     "${DST_EXTDIR}/pg_warp.control" \
-    "${DST_BINDIR}/warpcc"
+    "${DST_BINDIR}/warpcc" \
+    "${DST_BINDIR}/warpcc-ptx"
   for f in "${DST_EXTDIR}"/pg_warp--*.sql; do
     [ -e "$f" ] && run_cmd rm -f "$f"
   done
@@ -302,6 +308,37 @@ if [ "$WARPJIT_ONLY" -eq 0 ]; then
   for f in "${BUNDLE_DIR}"/share/extension/pg_warp--*.sql; do
     run_cmd install -m 644 "$f" "${DST_EXTDIR}/$(basename "$f")"
   done
+  if [ "$WITH_CUDA" -eq 1 ]; then
+    if [ "$OS_ARCH" = "darwin-arm64" ]; then
+      echo "INFO: --with-cuda is Linux-only; skipping CUDA PTX runtime on darwin-arm64."
+    elif [ -f "${BUNDLE_DIR}/lib/libwarpcc_cuda.so" ] && [ -x "${BUNDLE_DIR}/bin/warpcc-ptx" ]; then
+      run_cmd install -m 755 "${BUNDLE_DIR}/lib/libwarpcc_cuda.so" "${DST_PKGLIB}/libwarpcc_cuda.so"
+      run_cmd install -m 755 "${BUNDLE_DIR}/bin/warpcc-ptx" "${DST_BINDIR}/warpcc-ptx"
+    else
+      FETCH_SH=""
+      DEPS_ENV=""
+      if [ -x "${BUNDLE_DIR}/fetch_runtimes.sh" ] && [ -f "${BUNDLE_DIR}/deps.env" ]; then
+        FETCH_SH="${BUNDLE_DIR}/fetch_runtimes.sh"
+        DEPS_ENV="${BUNDLE_DIR}/deps.env"
+      elif [ -n "${SCRIPT_DIR}" ] && [ -x "${SCRIPT_DIR}/fetch_runtimes.sh" ] && [ -f "${SCRIPT_DIR}/../deps.env" ]; then
+        FETCH_SH="${SCRIPT_DIR}/fetch_runtimes.sh"
+        DEPS_ENV="${SCRIPT_DIR}/../deps.env"
+      fi
+      if [ -n "${FETCH_SH}" ]; then
+        CUDA_TMP="$(mktemp -d "${TMPDIR:-/tmp}/pg_warp_cuda.XXXXXX")"
+        if [ "$DRY_RUN" -eq 1 ]; then
+          echo "[dry-run] fetch SHA-256-verified warpcc-cuda (${OS_ARCH}) into ${DST_BINDIR}/warpcc-ptx and ${DST_PKGLIB}/libwarpcc_cuda.so"
+        else
+          "${FETCH_SH}" --arch "${OS_ARCH}" --out-dir "${CUDA_TMP}" --with-cuda --env-file "${DEPS_ENV}"
+          install -m 755 "${CUDA_TMP}/warpcc-cuda/bin/warpcc-ptx" "${DST_BINDIR}/warpcc-ptx"
+          install -m 755 "${CUDA_TMP}/warpcc-cuda/lib/libwarpcc_cuda.so" "${DST_PKGLIB}/libwarpcc_cuda.so"
+        fi
+        rm -rf "${CUDA_TMP}"
+      else
+        echo "INFO: warpcc-cuda archive not bundled; install warpcc-cuda into ~/.ftlc/{bin,lib} or pass --with-cuda from a release bundle or source checkout."
+      fi
+    fi
+  fi
 fi
 
 # Convenience symlinks so libwarpdb and system shells resolve warpcc + libwarpcc without env vars

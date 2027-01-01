@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Charles Scott Bradley
  * Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
  *
- * Internal declarations for the pg_warp PostgreSQL extension (v0.8.1):
+ * Internal declarations for the pg_warp PostgreSQL extension (v0.9.0):
  *   - optional shared pg_warp_zygote BackgroundWorker (libwarpcc)
  *   - shared-memory mirror freshness registry and sync-worker coordination
  *   - native PG 16/17/18 logical decoding plugin + PK-delta incremental sync
@@ -85,6 +85,8 @@ extern char  *pg_warp_guc_temp_dir;
 extern int    pg_warp_guc_max_concurrent_queries;
 extern int    pg_warp_guc_queue_timeout_ms;
 extern bool   pg_warp_guc_log_declines;
+extern char  *pg_warp_guc_gpu;
+extern int    pg_warp_guc_gpu_memory_limit_mb;
 
 extern planner_hook_type pg_warp_prev_planner_hook;
 extern int               pg_warp_internal_spi_depth;
@@ -123,6 +125,7 @@ typedef struct PgWarpStatsSnapshot
     uint64 total_compile_us;
     uint64 total_exec_us;
     uint64 total_spilled_bytes;
+    uint64 gpu_queries;
     uint64 declines[PG_WARP_DECLINE_MAX];
 } PgWarpStatsSnapshot;
 
@@ -162,6 +165,9 @@ typedef struct WarpdbApi
     int32_t           (*set_memory_limit_fn)(warpdb_session_t *, uint64_t);
     int32_t           (*set_temp_dir_fn)(warpdb_session_t *, const char *);
     int32_t           (*set_warpcc_paths_fn)(warpdb_session_t *, const char *, const char *);
+    int32_t           (*set_gpu_mode_fn)(warpdb_session_t *, const char *);
+    int32_t           (*set_gpu_memory_limit_fn)(warpdb_session_t *, uint64_t);
+    int32_t           (*set_warpcc_cuda_paths_fn)(warpdb_session_t *, const char *, const char *);
     const char       *(*default_backend_fn)(warpdb_session_t *);
     int32_t           (*register_table_fn)(warpdb_session_t *, const char *, const char *);
     int32_t           (*register_arrow_fn)(warpdb_session_t *, const char *, struct ArrowSchema *, struct ArrowArray *);
@@ -288,7 +294,7 @@ void pg_warp_shmem_release_query_slot(int slot_idx);
 void pg_warp_shmem_release_my_query_slot(void);
 const char *pg_warp_decline_reason_name(PgWarpDeclineReason r);
 void pg_warp_record_decline(PgWarpDeclineReason reason, const char *detail);
-void pg_warp_stats_record_accel(uint64 compile_us, uint64 exec_us, uint64 spilled_bytes);
+void pg_warp_stats_record_accel(uint64 compile_us, uint64 exec_us, uint64 spilled_bytes, bool is_gpu);
 void pg_warp_stats_record_fallback(void);
 void pg_warp_stats_record_hybrid_scan(void);
 void pg_warp_stats_inc_active(void);

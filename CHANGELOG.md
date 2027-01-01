@@ -2,6 +2,21 @@
 
 All notable changes to `pg_warp` are documented in this file.
 
+## [0.9.0] - 2026-12-31
+
+### Optional FTLC 0.6.1 CUDA GPU Tier, `WarpDB v2.6.0` / `warpcc v0.5.0` Alignment, and GPU Telemetry
+- **Runtime Alignment & Additive C ABI v2 GPU Controls (`deps.env`, `include/{warpcc_jit,warpdb_c}.h`, `src/pg_warp/{pg_warp_internal.h,pg_warp_init.c,pg_warp_catalog.c}`):**
+  - Rolled `deps.env` to `FTLC_BASE_VERSION="0.6.1"`, `WARPCC_TAG="v0.5.0"` (plus optional Linux `WARPCC_CUDA_SHA256_LINUX_{AARCH64,X86_64}` digests), and `WARPDB_VERSION="v2.6.0"` with verified SHA-256 digests across `darwin-arm64`, `linux-aarch64`, and `linux-x86_64`.
+  - Added `pg_warp.gpu` (`PGC_USERSET`, default `'auto'`, values `'off'|'auto'|'on'`) and `pg_warp.gpu_memory_limit` (`PGC_SUSET`, `GUC_UNIT_MB`, default `0`) and wired them per-session via optional `dlsym` resolution of `warpdb_set_gpu_mode()`, `warpdb_set_gpu_memory_limit()`, and `warpdb_set_warpcc_cuda_paths()` (`WARPDB_C_ABI_VERSION == 2` preserved; `WARPDB_CAP_CUDA_JIT = 1ULL << 7`).
+  - Kept zero CUDA headers and zero hard link dependencies (`otool -L` / `ldd`) in `warpjit.{dylib,so}` and `pg_warp.{dylib,so}`, keeping `warpjit` completely independent of `libwarpdb`, mirrors, and CUDA.
+- **Shared-Memory GPU Telemetry & Extension Upgrade (`src/pg_warp/{pg_warp_shmem.c,pg_warp_planner.c,pg_warp_srf.c}`, `sql/pg_warp--{0.8.1--0.9.0,0.9.0}.sql`, `pg_warp.control`, `META.json`):**
+  - Added lock-free `gpu_queries` counter to `PgWarpShmemState` surfaced as the 9th column of `warp.stats()` (guarded by `rsinfo->setDesc->natts >= 9`), and added `cuda_jit_capable`, `gpu`, and `gpu_memory_limit_mb` fields to `warp.status()`.
+  - Added clean `0.8.1 -> 0.9.0` upgrade script and updated `pg_warp.control`, `META.json`, `Makefile`, `docker/Dockerfile`, and `scripts/demo.py`.
+- **Opt-In CUDA Packaging & Verification (`scripts/{fetch_runtimes,install}.sh`, `Makefile`, `.github/workflows/{ci,release}.yml`, `tests/test_v0_9_gpu.py`, `bench/run_v0_9_gpu_bench.py`, `results/v0_9_gpu_linux_a64.json`, `docs/V0_9_VERDICT.md`):**
+  - Added `--with-cuda` opt-in support to `scripts/fetch_runtimes.sh` and `scripts/install.sh` (bundling `deps.env` and `fetch_runtimes.sh` into `make dist` archives and removing `warpcc-ptx` / `libwarpcc_cuda.so` on `--uninstall`).
+  - Added `tests/test_v0_9_gpu.py` verifying GUC validation, `0.8.1 -> 0.9.0` upgrade, zero hard CUDA link deps, macOS/CPU-only graceful fallback, and live NVIDIA GB10 PostgreSQL end-to-end parity, multi-backend post-fork CUDA isolation, and cancel recovery (`12/12` suites on macOS PG 18.6 and ARM64 Linux PG 18 + `UBSan` + PG 16 and PG 17).
+  - Locked live NVIDIA GB10 PostgreSQL 18.7 benchmarks in `results/v0_9_gpu_linux_a64.json`: under default `pg_warp.gpu = 'auto'`, `scan_agg_30m_q6` runs in `2.51 ms` (`197.98x` vs. Stock PG 18, `3.49x` vs. CPU WJIT), `groupby_10m_1m` in `121.20 ms` (`14.67x` vs. Stock PG 18, `2.77x` vs. CPU WJIT), and `sparse_join_10m_x_1m` in `20.37 ms` (`42.75x` vs. Stock PG 18) with exact parity while small 20K tables stay on `warpcc-jit`.
+
 ## [0.8.1] - 2026-12-31
 
 ### Phase 1 + Phase 2 Adversarial Red-Team Remediation, `WarpDB v2.5.1` Wave 1E Alignment, and Standalone `warpjit` Fixes

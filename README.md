@@ -4,8 +4,8 @@ PostgreSQL ships with an LLVM JIT compiler (`llvmjit.so`) that takes 28 to 91 ms
 
 `pg_warp` pairs two independent shared libraries for **PostgreSQL 16, 17, and 18** across **Apple Silicon macOS, ARM64 Linux, and x86_64 Linux**, targeting both expression JIT compilation latency and analytical query throughput with zero patches to PostgreSQL core and zero hard link dependencies:
 
-1. **`warpjit` (`warpjit.dylib` / `warpjit.so`)**: a standalone drop-in PostgreSQL `jit_provider` backed by `libwarpcc` (the W^X in-process C23/C++23 JIT library from `warpcc v0.4.0`, an independent MIT fork of Rysana's FTLC 0.5.10 compiler). It compiles PostgreSQL `ExprState` programs, 4-way load-grouped `__restrict` fixed-offset tuple deformers, function-entry hoisted tuple slot pointers, inline `CurrentMemoryContext` switching, short-header `NUMERIC` (unified 2-slot `+`, stack-buffered non-escaping `+`/`-`/`*`, comparisons, and `MIN`/`MAX` extrema fast paths), `UUID`, `DATE`, `TIMESTAMP`/`TIMESTAMPTZ` (including inline `MIN`/`MAX` transitions), `bool_and`/`bool_or`, deterministic `TEXT` `IS DISTINCT FROM`/`NULLIF`, and `C`/`POSIX` `TEXT` comparisons and extrema fast paths as zero-header C23 in 3.3 to 7.9 ms uncached, reloads from the shared zygote in 0.07 to 0.62 ms, and hits the backend L1 LRU cache in 0.00 ms. It has zero dependency on `libwarpdb`, shared-memory mirror state, or logical decoding.
-2. **`pg_warp` (`pg_warp.dylib` / `pg_warp.so`)**: a PostgreSQL 16/17/18 extension (SQL schema `warp`, since PostgreSQL reserves `pg_` for system catalogs) providing a shared postmaster C23 compiler zygote (`pg_warp_zygote`), incremental columnar mirrors for regular and declarative partitioned tables (`pg_warp_sync` BackgroundWorker + native logical decoding output plugin + zero-config `replica` PK-delta fallback), a bidirectional Apache Arrow C Data Interface bridge into `libwarpdb` (`WarpDB v2.5.1`, including native 16-byte `UUID`, 16-byte `INTERVAL`, and Arrow `+l` `int4[]`/`int8[]`/`text[]`/`varchar[]`), hybrid mirrored-plus-unmirrored heap joins, certified UTF-8 string primitives, `DISTINCT ON`, semi-naive `WITH RECURSIVE`, two-tier decorrelated `LATERAL`, extended `JSONB` and 3VL `ARRAY` operators, Parquet/Delta/Iceberg table functions and atomic read-only Parquet export, crash-safe shared-memory concurrency admission and memory/spill guardrails, lock-free telemetry and a mirror advisor, superuser-gated C++23 UDF registration, non-signal query cancellation (`statement_timeout` and `pg_cancel_backend()` via `warpdb_cancel()`), and cost-based `CustomScan (WarpDB)` routing (`pg_warp.min_cost = 100.0` default) with semantic deparser certification and silent native fallback.
+1. **`warpjit` (`warpjit.dylib` / `warpjit.so`)**: a standalone drop-in PostgreSQL `jit_provider` backed by `libwarpcc` (the W^X in-process C23/C++23 JIT library from `warpcc v0.5.0`, an independent MIT fork of Rysana's FTLC 0.6.1 compiler). It compiles PostgreSQL `ExprState` programs, 4-way load-grouped `__restrict` fixed-offset tuple deformers, function-entry hoisted tuple slot pointers, inline `CurrentMemoryContext` switching, short-header `NUMERIC` (unified 2-slot `+`, stack-buffered non-escaping `+`/`-`/`*`, comparisons, and `MIN`/`MAX` extrema fast paths), `UUID`, `DATE`, `TIMESTAMP`/`TIMESTAMPTZ` (including inline `MIN`/`MAX` transitions), `bool_and`/`bool_or`, deterministic `TEXT` `IS DISTINCT FROM`/`NULLIF`, and `C`/`POSIX` `TEXT` comparisons and extrema fast paths as zero-header C23 in 3.3 to 7.9 ms uncached, reloads from the shared zygote in 0.07 to 0.62 ms, and hits the backend L1 LRU cache in 0.00 ms. It has zero dependency on `libwarpdb`, shared-memory mirror state, logical decoding, or CUDA.
+2. **`pg_warp` (`pg_warp.dylib` / `pg_warp.so`)**: a PostgreSQL 16/17/18 extension (SQL schema `warp`, since PostgreSQL reserves `pg_` for system catalogs) providing a shared postmaster C23 compiler zygote (`pg_warp_zygote`), incremental columnar mirrors for regular and declarative partitioned tables (`pg_warp_sync` BackgroundWorker + native logical decoding output plugin + zero-config `replica` PK-delta fallback), a bidirectional Apache Arrow C Data Interface bridge into `libwarpdb` (`WarpDB v2.6.0`, including native 16-byte `UUID`, 16-byte `INTERVAL`, Arrow `+l` `int4[]`/`int8[]`/`text[]`/`varchar[]`, and an optional cost-gated FTLC 0.6.1 CUDA GPU tier on Linux via driver-only `libcuda.so.1` + `warpcc-ptx`), hybrid mirrored-plus-unmirrored heap joins, certified UTF-8 string primitives, `DISTINCT ON`, semi-naive `WITH RECURSIVE`, two-tier decorrelated `LATERAL`, extended `JSONB` and 3VL `ARRAY` operators, Parquet/Delta/Iceberg table functions and atomic read-only Parquet export, crash-safe shared-memory concurrency admission and memory/spill guardrails, lock-free telemetry and a mirror advisor, superuser-gated C++23 UDF registration, non-signal query cancellation (`statement_timeout` and `pg_cancel_backend()` via `warpdb_cancel()`), and cost-based `CustomScan (WarpDB)` routing (`pg_warp.min_cost = 100.0` default) with semantic deparser certification and silent native fallback.
 
 ![pg_warp v0.6.0 3-platform benchmark summary](docs/pg_warp_v0_6_benchmarks.png)
 
@@ -93,7 +93,9 @@ PostgreSQL 16 / 17 / 18 Backend
 
 In `v0.8.1` (aligned onto `WarpDB v2.5.1` with Wave 1E native zero-copy flat `LIST<T>` WJIT and 4096-row sub-morsels plus full Phase 1/2 red-team remediation), the 8-query Track C suite reaches `28.71x` total (`4.77x` geomean, `array_3vl_any_overlap` `5.92 ms`, `1.82x`) on Apple M5 Max and `17.16x` total (`12.47x` geomean, `8/8` wins, `array_3vl_any_overlap` `4.64 ms`, `22.08x`) on ARM64 Linux (`results/v0_8_1_track_c_{macos,linux_a64}.json`, [docs/V0_8_1_VERDICT.md](docs/V0_8_1_VERDICT.md)), building on `v0.8.0`'s 22/22 TPC-H SF1 warm totals of `102.67 ms` (`30.46x` vs. Stock PG 18) on Apple M5 Max and `229.28 ms` (`21.24x` vs. Stock PG 18 + `llvmjit`) on ARM64 Linux ([docs/V0_8_VERDICT.md](docs/V0_8_VERDICT.md)).
 
-### Design Invariants (v0.8.1)
+In `v0.9.0` (aligned onto `FTLC 0.6.1`, `warpcc v0.5.0`, and `WarpDB v2.6.0`), `pg_warp` adds optional cost-gated CUDA GPU execution (`pg_warp.gpu = 'auto'`, `pg_warp.gpu_memory_limit`, and `warp.stats().gpu_queries`) with zero CUDA headers or hard link dependencies. On ARM64 Linux with an NVIDIA GB10 (`results/v0_9_gpu_linux_a64.json`, [docs/V0_9_VERDICT.md](docs/V0_9_VERDICT.md)), mirrored PostgreSQL 18.7 queries under default `pg_warp.gpu = 'auto'` reach `2.51 ms` on 30M-row `DECIMAL128` scan/agg (`197.98x` vs. Stock PG 18, `3.49x` vs. CPU WJIT), `121.20 ms` on 10M-row / 1M-group `GROUP BY` (`14.67x` vs. Stock PG 18, `2.77x` vs. CPU WJIT), and `20.37 ms` on 10M x 1M sparse 64-bit hash join (`42.75x` vs. Stock PG 18) with exact parity, while small tables stay on CPU `warpcc-jit` without touching `libcuda.so.1`.
+
+### Design Invariants (v0.9.0)
 
 - **Hybrid mirrored + projected unmirrored joins with silent native fallback**: analytical queries that join mirrored fact tables with small unmirrored lookup tables (or scan unmirrored tables directly when `pg_warp.direct_scan = on`, excluding system catalogs and internal `warp.*` tables) project only referenced columns under the active MVCC snapshot, register them as transient `__pg_heap_<oid>` tables, and unregister them in `PG_FINALLY`. Unprojected unsupported columns (such as `bytea`) do not block acceleration. If a stale `reltuples` estimate hides a table exceeding `pg_warp.hybrid_heap_max_rows`, or if a scanned row holds an unsupported special value (`DATE`/`TIMESTAMP` infinity, `NUMERIC` `NaN`/`Infinity`, an overflowing `INTERVAL`, or a multi-dimensional array), execution switches silently to the embedded native PostgreSQL subplan inside `cscan->custom_plans`.
 - **Certified SQL semantics and capability gating**: the deparser queries `warpdb_capabilities()` (keeping `WARPDB_C_ABI_VERSION == 2`) and certifies collations (via `pg_database` and `pg_collation` catalogs without ICU header coupling, enforcing strict `C`/`POSIX` and excluding PG 17/18 `C.UTF-8` for `lower()`/`upper()`/`ILIKE` with `expr_is_provably_ascii()` verification and explicit `COLLPROVIDER_BUILTIN` allowlisting), `PG_CATALOG_NAMESPACE` operators and default B-tree sort operators, `ONLY`/`INHERITS`, `securityQuals`/`checkAsUser` RLS contexts, unpopulated materialized view rejection, native UTF-8 codepoint string primitives (`substr`, `SUBSTRING FROM FOR`, `left`, `right`, `strpos`, `position`, `length`, `LIKE '_'`), native 16-byte `UUID` and 16-byte `INTERVAL` (with 3-tier runtime `tz_req` verification for `TIMESTAMPTZ` arithmetic and wire-versioned `schema_hash`), native Arrow `+l` 3VL `ARRAY` (`int4[]`, `int8[]`, `text[]`, `varchar[]`), `DISTINCT ON`, semi-naive `WITH RECURSIVE`, `LATERAL` subqueries, extended `JSONB` (`?`, `@>`, `<@`, `->`/`->>`, `jsonb_typeof`), exact `SUM(int8)` via `DECIMAL(20, 0)`, conservative `(precision, scale)` bounds analysis for exact half-away-from-zero `ROUND(numeric, n)` and `DECIMAL128` arithmetic, and bounded-constant `DATE +/- int4` / `DATE - DATE` with `IS_VALID_DATE` / `IS_VALID_TIMESTAMP` readback validation. Uncertified constructs fail closed to native PostgreSQL and increment structured counters in `warp.decline_reasons()`.
@@ -104,7 +106,7 @@ In `v0.8.1` (aligned onto `WarpDB v2.5.1` with Wave 1E native zero-copy flat `LI
 
 ### Prebuilt Multi-Arch Docker Images (GHCR, PostgreSQL 16, 17, and 18)
 
-Prebuilt native `linux/amd64` and `linux/arm64` images bundle PostgreSQL (`16`, `17`, or `18`), `warpjit`, `pg_warp`, `warpcc v0.4.0` (FTLC `0.5.10` base), and `WarpDB v2.5.1`:
+Prebuilt native `linux/amd64` and `linux/arm64` images bundle PostgreSQL (`16`, `17`, or `18`), `warpjit`, `pg_warp`, `warpcc v0.5.0` (FTLC `0.6.1` base), and `WarpDB v2.6.0`:
 
 ```bash
 # Run the 30-second side-by-side demo (works as root or --user postgres)
@@ -114,7 +116,7 @@ docker run --rm --shm-size=2g ghcr.io/charlesscottbradley/pg_warp:18 pg_warp_dem
 docker run --rm -p 5432:5432 --shm-size=2g -e POSTGRES_PASSWORD=postgres ghcr.io/charlesscottbradley/pg_warp:18
 ```
 
-Tags are published for `16`, `17`, `18`, `v0.8.1-pg16`, `v0.8.1-pg17`, `v0.8.1-pg18`, and `latest` (PG 18).
+Tags are published for `16`, `17`, `18`, `v0.9.0-pg16`, `v0.9.0-pg17`, `v0.9.0-pg18`, and `latest` (PG 18).
 
 ### Prebuilt Release Archives (macOS ARM64, Linux ARM64, Linux x86_64)
 
@@ -122,9 +124,12 @@ Each release publishes self-contained archives for PostgreSQL 16, 17, and 18 bun
 
 ```bash
 # Unpack a release tarball and install (auto-detects pg_config and PG 16/17/18)
-tar -xzf pg_warp-v0.8.1-pg18-linux-x86_64.tar.gz
-cd pg_warp-v0.8.1-pg18-linux-x86_64
+tar -xzf pg_warp-v0.9.0-pg18-linux-x86_64.tar.gz
+cd pg_warp-v0.9.0-pg18-linux-x86_64
 sudo ./install.sh
+
+# Optionally fetch and install SHA-256-verified Linux CUDA PTX runtime (warpcc-ptx + libwarpcc_cuda.so)
+sudo ./install.sh --with-cuda
 
 # Or install only the standalone warpjit JIT provider (no libwarpdb or SQL extension)
 sudo ./install.sh --warpjit-only
@@ -151,8 +156,9 @@ docker run --rm --shm-size=2g pg_warp:18 pg_warp_demo
 
 Prerequisites:
 - PostgreSQL 16, 17, or 18 with server development headers (`pg_config` in `PATH` or passed via `PG_CONFIG=...`)
-- `warpcc v0.4.0` (`libwarpcc.dylib` / `libwarpcc.so` + `warpcc` binary, searched via `WARPCC_JIT_LIB`, sibling `pkglibdir`, `~/.ftlc/lib/`, and system library paths)
-- Optional for Stage 2 analytics (`pg_warp`): `WarpDB v2.5.1` (`libwarpdb.dylib` / `libwarpdb.so`, searched via `WARPDB_LIB_PATH`, `pg_warp.warpdb_lib_path`, sibling `pkglibdir`, `~/.ftlc/lib/`, or system library paths)
+- `warpcc v0.5.0` (`libwarpcc.dylib` / `libwarpcc.so` + `warpcc` binary, searched via `WARPCC_JIT_LIB`, sibling `pkglibdir`, `~/.ftlc/lib/`, and system library paths)
+- Optional for Stage 2 analytics (`pg_warp`): `WarpDB v2.6.0` (`libwarpdb.dylib` / `libwarpdb.so`, searched via `WARPDB_LIB_PATH`, `pg_warp.warpdb_lib_path`, sibling `pkglibdir`, `~/.ftlc/lib/`, or system library paths)
+- Optional for Linux NVIDIA GPU acceleration (`pg_warp.gpu = 'auto'`): `warpcc-ptx` + `libwarpcc_cuda.so` (installed via `install.sh --with-cuda` or `~/.ftlc/{bin,lib}`) plus an NVIDIA Linux driver (`libcuda.so.1`; zero CUDA Toolkit required)
 
 ```bash
 make all
@@ -232,6 +238,8 @@ SELECT count(*) FROM warp.read_parquet('/var/lib/postgresql/orders.parquet') AS 
 | `pg_warp.allow_cpp_udf` | `off` | `SUSET` | Permit superuser C++23 UDF/UDAF registration (`checked` policy enforced) |
 | `pg_warp.threads` | `0` | `USERSET` | WarpDB execution thread count (`0` = hardware default) |
 | `pg_warp.backend` | `''` | `USERSET` | WarpDB compiler backend override |
+| `pg_warp.gpu` | `'auto'` | `USERSET` | Optional Linux CUDA GPU routing: `'off'`, `'auto'` (cost-gated), or `'on'` (silent CPU fallback when unavailable) |
+| `pg_warp.gpu_memory_limit` | `0` | `SUSET` | Per-session GPU slab budget (`GUC_UNIT_MB`, `0` = automatic) |
 | `pg_warp.warpdb_lib_path` | `''` | `SUSET` | Explicit path to `libwarpdb.{dylib,so}` |
 | `pg_warp.zygote` | `on` | `POSTMASTER` | Start shared `pg_warp_zygote` BackgroundWorker when preloaded |
 | `pg_warp.zygote_cache_size` | `512` | `POSTMASTER` | Max `WJIT0002` blobs cached by `pg_warp_zygote` |
@@ -247,7 +255,7 @@ SELECT count(*) FROM warp.read_parquet('/var/lib/postgresql/orders.parquet') AS 
 
 ## Running Tests and Benchmarks
 
-All 11 test suites run against isolated ephemeral `initdb` clusters and execute in GitHub Actions CI across 8 jobs (`linux-x86_64` PG 16/17/18 + `linux-x86_64-pg18-asan-ubsan`, `linux-arm64` PG 16/17/18, and `macos-arm64` PG 18):
+All 12 test suites run against isolated ephemeral `initdb` clusters and execute in GitHub Actions CI across 8 jobs (`linux-x86_64` PG 16/17/18 + `linux-x86_64-pg18-asan-ubsan`, `linux-arm64` PG 16/17/18, and `macos-arm64` PG 18):
 
 ```bash
 python3 tests/test_warpjit_correctness.py
@@ -261,14 +269,15 @@ python3 tests/test_v0_6_1_redteam.py
 python3 tests/test_v0_7_perf_tracks.py
 python3 tests/test_v0_8_track_c_parity.py
 python3 tests/test_v0_8_1_redteam.py
+python3 tests/test_v0_9_gpu.py
 ```
 
 ## Credits and License
 
 - `pg_warp` is source-available under the **MIT + NO CLAUDE License (`MITNC-1.0`)**, SPDX `LicenseRef-MITNC-1.0`, Copyright (c) 2026 Charles Scott Bradley. See [LICENSE](LICENSE). `MITNC-1.0` is a source-available license, not an OSI-approved open-source license.
-- Vendored `include/warpcc_jit.h` retains its upstream **MIT License** header from `warpcc` (`v0.4.0`), an independent MIT fork of Rysana's **FTLC** (`0.5.10`) C/C++ compiler.
-- Analytical execution delegates dynamically to **WarpDB** (`libwarpdb` v2.5.1) via its C ABI (`include/warpdb_c.h`).
+- Vendored `include/warpcc_jit.h` retains its upstream **MIT License** header from `warpcc` (`v0.5.0`), an independent MIT fork of Rysana's **FTLC** (`0.6.1`) C/C++ compiler.
+- Analytical execution delegates dynamically to **WarpDB** (`libwarpdb` v2.6.0) via its C ABI (`include/warpdb_c.h`).
 
 ---
 
-Built by **[Picasso Studio](https://picassostudio.cc)** ([@picassostudioai](https://x.com/picassostudioai)). Native C++23 and in-process JIT primitives from the Warp family power Picasso Studio — our local accelerator for Claude Code, Codex, Cursor, and OpenCode.
+Built by **[Picasso Studio](https://picassostudio.cc)** ([@picassostudioai](https://x.com/picassostudioai)). Native C++23 and in-process JIT primitives from the Warp family power Picasso Studio, our local accelerator for Claude Code, Codex, Cursor, and OpenCode.

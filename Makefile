@@ -179,7 +179,7 @@ ifeq ($(UNAME_S),Darwin)
 else
   DIST_OS_ARCH := linux-$(shell uname -m)
 endif
-DIST_VERSION ?= v0.8.1
+DIST_VERSION ?= v0.9.0
 DIST_DIR     ?= dist
 DIST_NAME    := pg_warp-$(DIST_VERSION)-pg$(PG_MAJOR)-$(DIST_OS_ARCH)
 
@@ -197,6 +197,8 @@ dist: all
 	done
 	printf '%s\n' "$(PG_MAJOR)" > "$(DIST_DIR)/$(DIST_NAME)/PG_MAJOR"
 	install -m 755 scripts/install.sh "$(DIST_DIR)/$(DIST_NAME)/install.sh"
+	install -m 755 scripts/fetch_runtimes.sh "$(DIST_DIR)/$(DIST_NAME)/fetch_runtimes.sh"
+	install -m 644 deps.env "$(DIST_DIR)/$(DIST_NAME)/deps.env"
 	install -m 644 LICENSE "$(DIST_DIR)/$(DIST_NAME)/licenses/LICENSE-pg_warp-MITNC-1.0"
 	install -m 644 README.md "$(DIST_DIR)/$(DIST_NAME)/README.md"
 	@if [ -n "$(WARPCC_JIT_LIB)" ]; then \
@@ -235,6 +237,7 @@ test: all
 	python3 tests/test_v0_6_1_redteam.py
 	python3 tests/test_v0_8_track_c_parity.py
 	python3 tests/test_v0_8_1_redteam.py
+	python3 tests/test_v0_9_gpu.py
 
 info:
 	@echo "PG_CONFIG     = $(PG_CONFIG)"

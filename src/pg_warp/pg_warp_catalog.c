@@ -1023,6 +1023,12 @@ try_dlopen_warpdb(const char *path)
         dlsym(h, "warpdb_set_temp_dir");
     tmp.set_warpcc_paths_fn = (int32_t (*)(warpdb_session_t *, const char *, const char *))
         dlsym(h, "warpdb_set_warpcc_paths");
+    tmp.set_gpu_mode_fn = (int32_t (*)(warpdb_session_t *, const char *))
+        dlsym(h, "warpdb_set_gpu_mode");
+    tmp.set_gpu_memory_limit_fn = (int32_t (*)(warpdb_session_t *, uint64_t))
+        dlsym(h, "warpdb_set_gpu_memory_limit");
+    tmp.set_warpcc_cuda_paths_fn = (int32_t (*)(warpdb_session_t *, const char *, const char *))
+        dlsym(h, "warpdb_set_warpcc_cuda_paths");
     tmp.default_backend_fn = (const char *(*)(warpdb_session_t *))
         dlsym(h, "warpdb_default_backend");
     tmp.register_table_fn = (int32_t (*)(warpdb_session_t *, const char *, const char *))
@@ -1223,6 +1229,25 @@ enforce_session_policies(const WarpdbApi *api, warpdb_session_t *sess)
                             errmsg("pg_warp: failed to configure WarpDB memory_limit")));
     }
 
+    if (api->set_gpu_mode_fn)
+    {
+        const char *gmode = (pg_warp_guc_gpu && pg_warp_guc_gpu[0]) ? pg_warp_guc_gpu : "auto";
+        if (api->set_gpu_mode_fn(sess, gmode) != 0)
+            ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                            errmsg("pg_warp: failed to configure WarpDB gpu mode '%s': %s",
+                                   gmode, api->last_error_fn ? api->last_error_fn() : "unknown")));
+    }
+
+    if (api->set_gpu_memory_limit_fn)
+    {
+        uint64_t gpu_limit_bytes = (pg_warp_guc_gpu_memory_limit_mb > 0)
+                                       ? ((uint64_t) pg_warp_guc_gpu_memory_limit_mb * 1024ULL * 1024ULL)
+                                       : 0ULL;
+        if (api->set_gpu_memory_limit_fn(sess, gpu_limit_bytes) != 0)
+            ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
+                            errmsg("pg_warp: failed to configure WarpDB gpu_memory_limit")));
+    }
+
     if (api->set_temp_dir_fn)
     {
         char eff_dir[MAXPGPATH];
@@ -1414,6 +1439,60 @@ pg_warp_get_session(bool require_available)
                                          (wcc_lib && wcc_lib[0]) ? wcc_lib : NULL) != 0)
             {
                 elog(DEBUG1, "pg_warp: warpdb_set_warpcc_paths skipped: %s",
+                     api->last_error_fn ? api->last_error_fn() : "unknown");
+            }
+        }
+    }
+
+    /* Optional per-session warpcc-ptx and libwarpcc_cuda.so discovery (zero hard CUDA deps). */
+    if (api->set_warpcc_cuda_paths_fn)
+    {
+        char        ptx_buf[MAXPGPATH];
+        char        clib_buf[MAXPGPATH];
+        const char *ptx_bin = NULL;
+        const char *cuda_lib = NULL;
+        const char *env_ptx = getenv("WARPCC_PTX_BIN");
+        const char *env_clib = getenv("WARPCC_CUDA_LIB");
+        if (env_ptx && env_ptx[0] && access(env_ptx, X_OK) == 0)
+        {
+            ptx_bin = env_ptx;
+        }
+        else if (pg_warp_sibling_path((const void *) (uintptr_t) pg_warp_get_session,
+                                      "../bin/warpcc-ptx", ptx_buf, sizeof(ptx_buf)) &&
+                 access(ptx_buf, X_OK) == 0)
+        {
+            ptx_bin = ptx_buf;
+        }
+        else if (my_exec_path[0])
+        {
+            const char *sl = strrchr(my_exec_path, '/');
+            if (sl && (size_t) (sl - my_exec_path) + 16 < sizeof(ptx_buf))
+            {
+                snprintf(ptx_buf, sizeof(ptx_buf), "%.*s/warpcc-ptx",
+                         (int) (sl - my_exec_path), my_exec_path);
+                if (access(ptx_buf, X_OK) == 0)
+                    ptx_bin = ptx_buf;
+            }
+        }
+
+        if (env_clib && env_clib[0] && access(env_clib, R_OK) == 0)
+        {
+            cuda_lib = env_clib;
+        }
+        else if (pg_warp_sibling_path((const void *) (uintptr_t) pg_warp_get_session,
+                                      "libwarpcc_cuda.so", clib_buf, sizeof(clib_buf)) &&
+                 access(clib_buf, R_OK) == 0)
+        {
+            cuda_lib = clib_buf;
+        }
+
+        if ((ptx_bin && ptx_bin[0]) || (cuda_lib && cuda_lib[0]))
+        {
+            if (api->set_warpcc_cuda_paths_fn(g_wdb_sess,
+                                              (ptx_bin && ptx_bin[0]) ? ptx_bin : NULL,
+                                              (cuda_lib && cuda_lib[0]) ? cuda_lib : NULL) != 0)
+            {
+                elog(DEBUG1, "pg_warp: warpdb_set_warpcc_cuda_paths skipped: %s",
                      api->last_error_fn ? api->last_error_fn() : "unknown");
             }
         }

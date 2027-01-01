@@ -681,7 +681,8 @@ warp_execute_now(WarpDBScanState *ws)
         pg_warp_stats_record_accel(
             (uint64) (ws->stats_compile_ms > 0.0 ? ws->stats_compile_ms * 1000.0 : 0.0),
             (uint64) (ws->stats_exec_ms > 0.0 ? ws->stats_exec_ms * 1000.0 : 0.0),
-            spilled_bytes);
+            spilled_bytes,
+            strcmp(ws->stats_backend, "warpcc-cuda") == 0);
         ws->cur_row = 0;
         ws->executed = true;
     }

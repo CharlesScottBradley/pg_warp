@@ -7,11 +7,12 @@
 #
 # Usage:
 #   scripts/fetch_runtimes.sh --arch <darwin-arm64|linux-aarch64|linux-x86_64> \
-#                             --out-dir <dir> [--env-file <path/to/deps.env>]
+#                             --out-dir <dir> [--with-cuda] [--env-file <path/to/deps.env>]
 #
 # Extracts into:
-#   <out-dir>/warpcc/  (contains bin/warpcc, lib/libwarpcc.{dylib,so}, include/warpcc_jit.h, LICENSE)
-#   <out-dir>/warpdb/  (contains bin/warpdb, lib/libwarpdb.{dylib,so}, include/warpdb/warpdb_c.h, LICENSE)
+#   <out-dir>/warpcc/       (contains bin/warpcc, lib/libwarpcc.{dylib,so}, include/warpcc_jit.h, LICENSE)
+#   <out-dir>/warpdb/       (contains bin/warpdb, lib/libwarpdb.{dylib,so}, include/warpdb/warpdb_c.h, LICENSE)
+#   <out-dir>/warpcc-cuda/  (optional, --with-cuda on Linux: bin/warpcc-ptx, lib/libwarpcc_cuda.so, include/warpcc_cuda.h)
 
 set -euo pipefail
 
@@ -19,12 +20,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="${SCRIPT_DIR}/../deps.env"
 OS_ARCH=""
 OUT_DIR=""
+WITH_CUDA=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --arch)     OS_ARCH="$2"; shift 2 ;;
-    --out-dir)  OUT_DIR="$2"; shift 2 ;;
-    --env-file) ENV_FILE="$2"; shift 2 ;;
+    --arch)      OS_ARCH="$2"; shift 2 ;;
+    --out-dir)   OUT_DIR="$2"; shift 2 ;;
+    --env-file)  ENV_FILE="$2"; shift 2 ;;
+    --with-cuda) WITH_CUDA=1; shift ;;
     -h|--help)
       sed -n '1,18p' "$0"
       exit 0
@@ -63,16 +66,19 @@ source "${ENV_FILE}"
 case "${OS_ARCH}" in
   darwin-arm64)
     WARPCC_SHA="${WARPCC_SHA256_DARWIN_ARM64}"
+    WARPCC_CUDA_SHA=""
     WARPDB_SHA="${WARPDB_SHA256_DARWIN_ARM64}"
     LIB_EXT="dylib"
     ;;
   linux-aarch64)
     WARPCC_SHA="${WARPCC_SHA256_LINUX_AARCH64}"
+    WARPCC_CUDA_SHA="${WARPCC_CUDA_SHA256_LINUX_AARCH64:-}"
     WARPDB_SHA="${WARPDB_SHA256_LINUX_AARCH64}"
     LIB_EXT="so"
     ;;
   linux-x86_64)
     WARPCC_SHA="${WARPCC_SHA256_LINUX_X86_64}"
+    WARPCC_CUDA_SHA="${WARPCC_CUDA_SHA256_LINUX_X86_64:-}"
     WARPDB_SHA="${WARPDB_SHA256_LINUX_X86_64}"
     LIB_EXT="so"
     ;;
@@ -137,5 +143,17 @@ test -f "${OUT_DIR}/warpcc/lib/libwarpcc.${LIB_EXT}"
 test -f "${OUT_DIR}/warpcc/LICENSE"
 test -f "${OUT_DIR}/warpdb/lib/libwarpdb.${LIB_EXT}"
 test -f "${OUT_DIR}/warpdb/LICENSE"
+
+if [ "${WITH_CUDA}" -eq 1 ]; then
+  if [ -z "${WARPCC_CUDA_SHA}" ]; then
+    echo "INFO: --with-cuda skipped on ${OS_ARCH} (CUDA PTX runtime is Linux-only)"
+  else
+    WARPCC_CUDA_TAR="warpcc-cuda-${WARPCC_TAG}-${OS_ARCH}.tar.gz"
+    fetch_and_unpack "CharlesScottBradley/warpcc" "${WARPCC_TAG}" "${WARPCC_CUDA_TAR}" "${WARPCC_CUDA_SHA}" "${OUT_DIR}/warpcc-cuda"
+    test -x "${OUT_DIR}/warpcc-cuda/bin/warpcc-ptx"
+    test -f "${OUT_DIR}/warpcc-cuda/lib/libwarpcc_cuda.so"
+    echo "Verified optional CUDA runtime (${OS_ARCH}): warpcc-cuda ${WARPCC_TAG} -> ${OUT_DIR}/warpcc-cuda"
+  fi
+fi
 
 echo "Verified runtimes (${OS_ARCH}): warpcc ${WARPCC_TAG}, WarpDB ${WARPDB_VERSION} -> ${OUT_DIR}"
