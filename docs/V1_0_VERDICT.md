@@ -64,6 +64,13 @@ On filtered 10% selectivity queries, `pg_warp` exact SIMD (`r@10 = 1.000`, zero 
 | **ARM64 Linux 5M (stock)** | 5,305.25 ms | 6,130.83 ms (33.4 ms) | 4,917.91 ms (89.9 ms) | 4,822.38 ms | **4,819.78 ms** | **1.27x vs. llvmjit** |
 | **Apple M5 Max 5M (forced)** | 2,832.27 ms | (no Homebrew LLVM) | 1,803.17 ms (37.7 ms) | 1,760.34 ms | **1,752.67 ms** | **1.62x vs. off** |
 | **Apple M5 Max 5M (stock)** | 2,832.27 ms | (no Homebrew LLVM) | 2,417.56 ms (36.4 ms) | 2,356.28 ms | **2,347.52 ms** | **1.21x vs. off** |
+| **x86_64 Linux 10k (forced)** | 9.25 ms | 328.76 ms (321.8 ms) | 65.88 ms (58.8 ms) | 7.07 ms | **5.81 ms** | **56.57x vs. llvmjit** |
+| **x86_64 Linux 100k (forced)** | 92.89 ms | 385.05 ms (318.8 ms) | 124.53 ms (61.7 ms) | 60.34 ms | **58.45 ms** | **6.59x vs. llvmjit** |
+| **x86_64 Linux 1M (forced)** | 966.91 ms | 1,022.95 ms (336.5 ms) | 674.60 ms (60.4 ms) | **606.62 ms** | 607.74 ms | **1.69x vs. llvmjit** |
+| **x86_64 Linux 5M (forced)** | 4,741.75 ms | 3,792.49 ms (348.7 ms) | 3,103.58 ms (60.6 ms) | **3,032.59 ms** | 3,039.35 ms | **1.25x vs. llvmjit** |
+| **x86_64 Linux 5M (stock)** | 4,741.75 ms | 4,280.76 ms (25.9 ms) | 4,107.50 ms (58.2 ms) | **4,049.84 ms** | 4,059.49 ms | **1.06x vs. llvmjit** |
+
+On native x86_64 Linux TPC-H SF1 (`results/v1_0_tpch_linux_x64.json`, 4c, PG 18.7 + `llvmjit`), `pg_warp v1.0.0` completes all 22/22 queries in `387.96 ms` warm (`18.66x` total speedup, `16.43x` geomean, `22/22` wins vs. `7,241.26 ms` Stock PG 18) and `1,164.67 ms` true cold (`6.22x` faster cold than warm Stock PG 18).
 
 ## 3. Verification Matrix
 

@@ -80,11 +80,12 @@ Paired with `WarpDB v2.2.0`'s native `.warpdb` v4 `WLD1`/`WLU1` WAL delete/updat
 | **ARM64 Linux 1M** (v1.0.0, 8q, PG 18.7) | 1,075.54 ms | 1,360.35 ms (302.2 ms) | 941.36 ms (86.8 ms) | 843.23 ms | **843.19 ms** | **1.61x vs. llvmjit** |
 | **ARM64 Linux 5M** (v1.0.0, 8q, PG 18.7) | 5,305.25 ms | 5,371.43 ms (323.4 ms) | 4,178.31 ms (87.8 ms) | 4,139.40 ms | **4,105.38 ms** | **1.31x vs. llvmjit** |
 | **macOS ARM64 5M** (v1.0.0, 8q, M5 Max) | 2,832.27 ms | (no Homebrew LLVM) | 1,803.17 ms (37.7 ms) | 1,760.34 ms | **1,752.67 ms** | **1.62x vs. off** |
-| **x86_64 Linux 100k** (v0.6.0, 6q, PG 18.7) | 87.70 ms | 379.31 ms (312.1 ms) | 103.26 ms (40.3 ms) | 63.57 ms | 62.93 ms | **6.03x vs. llvmjit** |
-| **x86_64 Linux 1M** (v0.6.0, 6q, PG 18.7) | 883.45 ms | 997.81 ms (321.8 ms) | 684.67 ms (44.4 ms) | 640.65 ms | 640.97 ms | **1.56x vs. llvmjit** |
-| **x86_64 Linux 5M** (v0.6.0, 6q, PG 18.7) | 4,419.05 ms | 3,722.28 ms (329.5 ms) | 3,270.09 ms (46.1 ms) | 3,210.49 ms | 3,213.51 ms | **1.16x vs. llvmjit** |
+| **x86_64 Linux 10k** (v1.0.0, 8q, PG 18.7) | 9.25 ms | 328.76 ms (321.8 ms) | 65.88 ms (58.8 ms) | 7.07 ms | **5.81 ms** | **56.57x vs. llvmjit** |
+| **x86_64 Linux 100k** (v1.0.0, 8q, PG 18.7) | 92.89 ms | 385.05 ms (318.8 ms) | 124.53 ms (61.7 ms) | 60.34 ms | **58.45 ms** | **6.59x vs. llvmjit** |
+| **x86_64 Linux 1M** (v1.0.0, 8q, PG 18.7) | 966.91 ms | 1,022.95 ms (336.5 ms) | 674.60 ms (60.4 ms) | **606.62 ms** | 607.74 ms | **1.69x vs. llvmjit** |
+| **x86_64 Linux 5M** (v1.0.0, 8q, PG 18.7) | 4,741.75 ms | 3,792.49 ms (348.7 ms) | 3,103.58 ms (60.6 ms) | **3,032.59 ms** | 3,039.35 ms | **1.25x vs. llvmjit** |
 
-Under `stock` PostgreSQL thresholds at 5M rows (`100k <= cost < 500k`), `warpjit v1.0.0` finishes the 8-query batch `1.27x` faster than `llvmjit` on ARM64 Linux (`4,819.78 ms` vs. `6,130.83 ms`) and `1.21x` faster than `jit = off` on macOS (`2,347.52 ms` vs. `2,832.27 ms`). Full per-workload tables live in [docs/V1_0_VERDICT.md](docs/V1_0_VERDICT.md), [docs/V0_12_VERDICT.md](docs/V0_12_VERDICT.md), and [docs/V0_6_VERDICT.md](docs/V0_6_VERDICT.md).
+Under `stock` PostgreSQL thresholds at 5M rows (`100k <= cost < 500k`), `warpjit v1.0.0` finishes the 8-query batch `1.27x` faster than `llvmjit` on ARM64 Linux (`4,819.78 ms` vs. `6,130.83 ms`), `1.06x` faster than `llvmjit` on x86_64 Linux (`4,049.84 ms` vs. `4,280.76 ms`), and `1.21x` faster than `jit = off` on macOS (`2,347.52 ms` vs. `2,832.27 ms`). On x86_64 Linux TPC-H SF1 (`results/v1_0_tpch_linux_x64.json`, 4c, PG 18.7 + `llvmjit`), `pg_warp v1.0.0` reaches `387.96 ms` warm (`18.66x` total, `16.43x` geomean, `22/22` wins) and `1,164.67 ms` cold (`6.22x` cold vs. warm Stock PG 18). Full per-workload tables live in [docs/V1_0_VERDICT.md](docs/V1_0_VERDICT.md), [docs/V0_12_VERDICT.md](docs/V0_12_VERDICT.md), and [docs/V0_6_VERDICT.md](docs/V0_6_VERDICT.md).
 
 ## Architecture
 
