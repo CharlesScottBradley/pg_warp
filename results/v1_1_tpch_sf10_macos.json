@@ -1,0 +1,476 @@
+{
+  "benchmark": "pg_warp_tpch_sf10",
+  "version": "1.1.0",
+  "platform": "macos_arm64_m5_max",
+  "cpu_cores": 18,
+  "pg_parallel_workers": 8,
+  "stock_llvmjit": false,
+  "gpu_name": null,
+  "summary": {
+    "sf": 10,
+    "queries_compared": 18,
+    "stock_timeouts": 4,
+    "stock_pg_total_ms": 47790.13,
+    "pg_warp_cpu_total_ms_compared": 987.56,
+    "pg_warp_cpu_total_ms_all22": 1155.45,
+    "cpu_total_speedup": 48.392,
+    "cpu_geomean_speedup": 26.289,
+    "cpu_wins": 18,
+    "sync_seconds": 38.29,
+    "mirror_disk_bytes": 6629346153
+  },
+  "spill_proof": {
+    "memory_limit_gb": 4.0,
+    "queries_passed": 22,
+    "total_ms": 12218.25,
+    "total_spilled_bytes": 5295717505
+  },
+  "queries": {
+    "Q01": {
+      "stock_pg": {
+        "median_ms": 1523.385,
+        "runs_ms": [
+          1509.234,
+          1523.385,
+          1549.089
+        ],
+        "timed_out": false
+      },
+      "pg_warp_cpu": {
+        "median_ms": 66.68,
+        "runs_ms": [
+          66.68,
+          68.147,
+          64.313
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": true
+    },
+    "Q02": {
+      "stock_pg": {
+        "median_ms": null,
+        "runs_ms": [],
+        "timed_out": true
+      },
+      "pg_warp_cpu": {
+        "median_ms": 19.624,
+        "runs_ms": [
+          19.665,
+          19.624,
+          19.537
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": null
+    },
+    "Q03": {
+      "stock_pg": {
+        "median_ms": 982.34,
+        "runs_ms": [
+          982.34,
+          983.565,
+          978.467
+        ],
+        "timed_out": false
+      },
+      "pg_warp_cpu": {
+        "median_ms": 47.723,
+        "runs_ms": [
+          47.055,
+          47.772,
+          47.723
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": true
+    },
+    "Q04": {
+      "stock_pg": {
+        "median_ms": 1416.984,
+        "runs_ms": [
+          1439.61,
+          1416.984,
+          1402.896
+        ],
+        "timed_out": false
+      },
+      "pg_warp_cpu": {
+        "median_ms": 52.608,
+        "runs_ms": [
+          52.608,
+          50.796,
+          52.651
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": true
+    },
+    "Q05": {
+      "stock_pg": {
+        "median_ms": 937.714,
+        "runs_ms": [
+          937.714,
+          931.79,
+          944.166
+        ],
+        "timed_out": false
+      },
+      "pg_warp_cpu": {
+        "median_ms": 52.772,
+        "runs_ms": [
+          52.696,
+          52.772,
+          53.133
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": true
+    },
+    "Q06": {
+      "stock_pg": {
+        "median_ms": 450.812,
+        "runs_ms": [
+          450.812,
+          474.338,
+          447.32
+        ],
+        "timed_out": false
+      },
+      "pg_warp_cpu": {
+        "median_ms": 20.706,
+        "runs_ms": [
+          20.816,
+          20.706,
+          20.343
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": true
+    },
+    "Q07": {
+      "stock_pg": {
+        "median_ms": 886.101,
+        "runs_ms": [
+          926.713,
+          886.101,
+          879.973
+        ],
+        "timed_out": false
+      },
+      "pg_warp_cpu": {
+        "median_ms": 43.607,
+        "runs_ms": [
+          43.46,
+          43.607,
+          43.902
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": true
+    },
+    "Q08": {
+      "stock_pg": {
+        "median_ms": 2605.893,
+        "runs_ms": [
+          2632.289,
+          2605.893,
+          2595.343
+        ],
+        "timed_out": false
+      },
+      "pg_warp_cpu": {
+        "median_ms": 46.103,
+        "runs_ms": [
+          46.321,
+          45.369,
+          46.103
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": true
+    },
+    "Q09": {
+      "stock_pg": {
+        "median_ms": 7084.536,
+        "runs_ms": [
+          7084.536,
+          7054.615,
+          7371.718
+        ],
+        "timed_out": false
+      },
+      "pg_warp_cpu": {
+        "median_ms": 72.814,
+        "runs_ms": [
+          75.804,
+          72.814,
+          70.41
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": true
+    },
+    "Q10": {
+      "stock_pg": {
+        "median_ms": 1333.215,
+        "runs_ms": [
+          1333.215,
+          1331.374,
+          1339.623
+        ],
+        "timed_out": false
+      },
+      "pg_warp_cpu": {
+        "median_ms": 138.583,
+        "runs_ms": [
+          138.786,
+          138.535,
+          138.583
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": true
+    },
+    "Q11": {
+      "stock_pg": {
+        "median_ms": 285.968,
+        "runs_ms": [
+          285.968,
+          283.853,
+          288.472
+        ],
+        "timed_out": false
+      },
+      "pg_warp_cpu": {
+        "median_ms": 13.295,
+        "runs_ms": [
+          13.307,
+          13.295,
+          13.231
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": true
+    },
+    "Q12": {
+      "stock_pg": {
+        "median_ms": 1120.711,
+        "runs_ms": [
+          1116.832,
+          1120.711,
+          1121.64
+        ],
+        "timed_out": false
+      },
+      "pg_warp_cpu": {
+        "median_ms": 63.767,
+        "runs_ms": [
+          63.767,
+          64.154,
+          62.874
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": true
+    },
+    "Q13": {
+      "stock_pg": {
+        "median_ms": 9363.551,
+        "runs_ms": [
+          9351.423,
+          9449.517,
+          9363.551
+        ],
+        "timed_out": false
+      },
+      "pg_warp_cpu": {
+        "median_ms": 71.703,
+        "runs_ms": [
+          71.821,
+          71.703,
+          70.267
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": true
+    },
+    "Q14": {
+      "stock_pg": {
+        "median_ms": 663.702,
+        "runs_ms": [
+          655.912,
+          673.537,
+          663.702
+        ],
+        "timed_out": false
+      },
+      "pg_warp_cpu": {
+        "median_ms": 37.244,
+        "runs_ms": [
+          36.807,
+          37.458,
+          37.244
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": true
+    },
+    "Q15": {
+      "stock_pg": {
+        "median_ms": 581.861,
+        "runs_ms": [
+          581.861,
+          579.904,
+          582.288
+        ],
+        "timed_out": false
+      },
+      "pg_warp_cpu": {
+        "median_ms": 30.787,
+        "runs_ms": [
+          31.223,
+          30.787,
+          30.135
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": true
+    },
+    "Q16": {
+      "stock_pg": {
+        "median_ms": 601.912,
+        "runs_ms": [
+          601.912,
+          605.274,
+          599.514
+        ],
+        "timed_out": false
+      },
+      "pg_warp_cpu": {
+        "median_ms": 49.473,
+        "runs_ms": [
+          49.473,
+          49.037,
+          49.664
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": true
+    },
+    "Q17": {
+      "stock_pg": {
+        "median_ms": null,
+        "runs_ms": [],
+        "timed_out": true
+      },
+      "pg_warp_cpu": {
+        "median_ms": 30.854,
+        "runs_ms": [
+          31.616,
+          30.614,
+          30.854
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": null
+    },
+    "Q18": {
+      "stock_pg": {
+        "median_ms": 16983.366,
+        "runs_ms": [
+          16858.586,
+          17172.974,
+          16983.366
+        ],
+        "timed_out": false
+      },
+      "pg_warp_cpu": {
+        "median_ms": 66.647,
+        "runs_ms": [
+          66.278,
+          67.077,
+          66.647
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": true
+    },
+    "Q19": {
+      "stock_pg": {
+        "median_ms": 625.911,
+        "runs_ms": [
+          635.901,
+          625.911,
+          621.372
+        ],
+        "timed_out": false
+      },
+      "pg_warp_cpu": {
+        "median_ms": 96.249,
+        "runs_ms": [
+          96.249,
+          95.119,
+          97.574
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": true
+    },
+    "Q20": {
+      "stock_pg": {
+        "median_ms": null,
+        "runs_ms": [],
+        "timed_out": true
+      },
+      "pg_warp_cpu": {
+        "median_ms": 39.796,
+        "runs_ms": [
+          39.796,
+          40.342,
+          38.435
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": null
+    },
+    "Q21": {
+      "stock_pg": {
+        "median_ms": null,
+        "runs_ms": [],
+        "timed_out": true
+      },
+      "pg_warp_cpu": {
+        "median_ms": 77.618,
+        "runs_ms": [
+          79.044,
+          73.563,
+          77.618
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": null
+    },
+    "Q22": {
+      "stock_pg": {
+        "median_ms": 342.171,
+        "runs_ms": [
+          355.54,
+          332.719,
+          342.171
+        ],
+        "timed_out": false
+      },
+      "pg_warp_cpu": {
+        "median_ms": 16.796,
+        "runs_ms": [
+          16.796,
+          16.864,
+          16.666
+        ],
+        "backend": "warpcc-jit"
+      },
+      "parity_verified": true
+    }
+  }
+}

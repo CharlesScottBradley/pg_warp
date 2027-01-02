@@ -2,6 +2,21 @@
 
 All notable changes to `pg_warp` are documented in this file.
 
+## [1.1.0] - 2027-01-02
+
+### Linear-Time Regex Pushdown, High-Recall Parallel SIMD/GPU IVF-PQ, Idle GB10 Benchmarks, and Refreshed Visuals
+- **Runtime Alignment & Additive C ABI v2 (`deps.env`, `include/warpdb_c.h`, `pg_warp.control`, `META.json`, `Makefile`, `docker/Dockerfile`, `.github/workflows/{ci,release}.yml`, `sql/pg_warp--{1.0.0--1.1.0,1.1.0}.sql`):**
+  - Rolled `deps.env` programmatically to `WARPDB_VERSION="v2.10.0"` with verified SHA-256 digests across `darwin-arm64`, `linux-aarch64`, and `linux-x86_64` (`WARPDB_C_ABI_VERSION == 2`, `warpdb_capabilities() == 0x1FFFFF` with `WARPDB_CAP_FAST_REGEX = 1ULL << 20`, zero hard link dependencies).
+- **Certified `regexp_replace()` Pushdown & Parallel-Aware Tier 2 Costing (`src/pg_warp/{pg_warp_deparse,pg_warp_planner}.c`):**
+  - Certified 3-arg and 4-arg `pg_catalog.regexp_replace()` gated on `WARPDB_CAP_FAST_REGEX` using `is_re2_safe_regex_pattern()` (`pg_regcomp`), capture-group bounds (`<= 9`), deterministic collation + `PG_UTF8`/ASCII checks, and lossless PG-to-WarpDB replacement escape translation (`\\` -> `\`, `\&` -> `$&`, `\1..\9` -> `$1..$9`, `$` -> `$$`, fail-closed on unknown escapes or unsupported flags).
+  - Updated `warp_add_subtree_custom_path()` for `PG_WARP_SUBTREE_REL` to account for the non-parallel Arrow-to-PostgreSQL tuple materialization boundary and compare against `rel->partial_pathlist` on low-selectivity wide scans so unpushed outer aggregations retain PostgreSQL parallel workers.
+- **High-Recall IVF-PQ Controls (`src/pg_warp/{pg_warp_internal.h,pg_warp_init.c,pg_warp_catalog.c}`):**
+  - Added `pg_warp.ann_rerank_k` (`PGC_USERSET`, default `0` = adaptive `clamp(max(top_k * 64, 1024), top_k, 4096)`, range `0..65536`) resolved optionally via `dlsym("warpdb_set_ann_rerank_k")`, and exposed `fast_regex_capable` and `ann_rerank_k` in `warp.status()`.
+- **Verification, Locked Benchmarks & Editorial Visuals (`tests/test_v1_1_regex_ivfpq.py`, `bench/generate_v1_1_launch_graphics.py`, `results/v1_1_*.json`, `docs/pg_warp_v1_1_benchmarks.{svg,png}`, `docs/pg_warp_launch_1_warpjit_v1_1.{svg,png}`, `docs/V1_1_VERDICT.md`):**
+  - Verified `18/18` test suites on macOS PG 18.6, ARM64 Linux PG 16/17/18 + idle NVIDIA GB10, and x86_64 Linux PG 16/17/18 + ASan/UBSan (`0` warnings, `0` sanitizer findings, `0` hard link dependencies).
+  - Locked ClickBench 43Q (2M rows): total time dropped to `2,406.39 ms` (`4.94x` total, `17.24x` geomean, Q28 `799.8 ms` down from `5,530 ms`) on Apple M5 Max and `3,540.79 ms` (`4.42x` total, `10.89x` geomean, Q28 `812.4 ms`) on ARM64 Linux.
+  - Locked idle GB10 30M GPU microbench (`1.96 ms`, `240.74x` vs. PG 18 on `scan_agg_30m_q6`), `pgvector` 100K/1M/10M shootout (`1.00` recall@10 on IVF-PQ across all scales, `43.59 s` 10M build, `33.39 ms` 10M GPU exact), TPC-H SF10 (`987.56 ms` / `48.39x` Mac, `2,088.19 ms` / `31.38x` ARM64 Linux + 4 GB spill 22/22 parity), and `warpjit` across all three architectures.
+
 ## [1.0.0] - 2027-01-02
 
 ### Production 1.0.0 Release: Pre-1.0 Adversarial Red-Team Hardening, `WarpDB v2.9.3` Alignment, and Large-Scale Benchmarks

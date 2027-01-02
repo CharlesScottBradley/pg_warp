@@ -5,37 +5,47 @@ PostgreSQL ships with an LLVM JIT compiler (`llvmjit.so`) that takes 28 to 91 ms
 `pg_warp` pairs two independent shared libraries for **PostgreSQL 16, 17, and 18** across **Apple Silicon macOS, ARM64 Linux, and x86_64 Linux**, targeting both expression JIT compilation latency and analytical query throughput with zero patches to PostgreSQL core and zero hard link dependencies:
 
 1. **`warpjit` (`warpjit.dylib` / `warpjit.so`)**: a standalone drop-in PostgreSQL `jit_provider` backed by `libwarpcc` (the W^X in-process C23/C++23 JIT library from `warpcc v0.5.0`, an independent MIT fork of Rysana's FTLC 0.6.1 compiler). It compiles PostgreSQL `ExprState` programs, 4-way load-grouped `__restrict` fixed-offset plus inline nullable and varlena (`attlen == -1`) tuple deformers, function-entry hoisted tuple slot pointers, inline `CurrentMemoryContext` switching, unified short-header `NUMERIC` (same/opposite-sign `|wa-wb| <= 1` `+`/`-`, 2x2-digit stack-buffered `*`, comparisons, and `MIN`/`MAX` extrema), in-place `float8_accum` (`AVG`/`STDDEV`/`VARIANCE`), `EEOP_SCALARARRAYOP`/`EEOP_HASHED_SCALARARRAYOP` (`IN`/`= ANY`/`NOT IN`), inline `LIKE`/`NOT LIKE`, Jenkins `hashint2/4/8`/`hashoid` and `EEOP_HASHDATUM_*`, `UUID`, `DATE`, `TIMESTAMP`/`TIMESTAMPTZ`, `bool_and`/`bool_or`, deterministic `TEXT` `IS DISTINCT FROM`/`NULLIF`, and `C`/`POSIX`/glibc `C.UTF-8` `TEXT` comparisons and extrema as zero-header C23 in 3.3 to 7.9 ms uncached, reloads from the shared zygote in 0.07 to 0.62 ms, and hits the backend L1 LRU cache in 0.00 ms. It has zero dependency on `libwarpdb`, shared-memory mirror state, logical decoding, or CUDA.
-2. **`pg_warp` (`pg_warp.dylib` / `pg_warp.so`)**: a PostgreSQL 16/17/18 extension (SQL schema `warp`, since PostgreSQL reserves `pg_` for system catalogs) providing a shared postmaster C23 and CPU-only CUDA PTX compiler zygote (`pg_warp_zygote`), incremental columnar mirrors for regular, declarative partitioned, and selective-column tables (`warp.warpdb_sync(..., columns => ...)`, `pg_warp.max_mirror_disk_gb` disk budgets, `pg_warp_sync` BackgroundWorker with physical hot standby HA via `BgWorkerStart_ConsistentState` + `standby_state.json`, native logical decoding output plugin, and zero-config `replica` PK-delta fallback), a bidirectional Apache Arrow C Data Interface bridge into `libwarpdb` (`WarpDB v2.9.3`, including complete out-of-core disk spill for joins, aggregations, external sorts, and streaming `DISTINCT ON`, Linux `memfd_create` SHM backing, zero-dependency dynamic `pgvector` `vector(D)` `<=>`/`<->`/`<#>` acceleration and native `.warpdb` IVF-PQ ANN indexes via `warp.create_ann_index()` / `pg_warp.ann_nprobe`, native `BYTEA`, `TIME`, `INET`/`CIDR`, equality-only `ENUM`, `DOMAIN`, `JSON`, 16-byte `UUID`, 16-byte `INTERVAL`, Arrow `+l` `bool[]`/`int2[]`/`int4[]`/`int8[]`/`date[]`/`uuid[]`/`text[]`/`varchar[]`, and an optional cost-gated FTLC 0.6.1 CUDA GPU tier on Linux via driver-only `libcuda.so.1` + `warpcc-ptx`), hybrid mirrored-plus-unmirrored heap joins, certified UTF-8 string primitives and `C.UTF-8` Unicode 1:1 case folding, `GROUPING()`, `FETCH FIRST N ROWS WITH TIES`, ordered/filtered `STRING_AGG`/`ARRAY_AGG`/`JSONB_AGG`, RE2-safe regex, interval `RANGE` window frames, `unnest()`, `DISTINCT ON`, semi-naive `WITH RECURSIVE`, two-tier decorrelated `LATERAL`, extended `JSONB` and 3VL `ARRAY` operators, `proleakproof`-gated Row-Level Security pushdown, hardened local and remote (`pg_warp.allow_remote_io`, session-scoped `warp.create_secret()`/`warp.drop_secret()`, `s3://`, `r2://`, `gs://`, `http(s)://`, `rest+http(s)://`) Parquet/Delta/Iceberg table functions and atomic read-only Parquet and Iceberg v2 export (`warp.export_parquet()`, `warp.export_iceberg()`), crash-safe shared-memory concurrency admission and memory/spill guardrails, lock-free telemetry and a mirror advisor, superuser-gated C++23 UDF registration, non-signal query cancellation (`statement_timeout` and `pg_cancel_backend()` via `warpdb_cancel()`), `DISCARD ALL`/`PLANS`/`TEMP` session reset, and two-tier cost-based `CustomScan (WarpDB)` routing (`whole-query` fast path plus `subtree-rel` / `subtree-join` / `subtree-agg` `CustomPath` pushdown under outer PL/pgSQL UDFs or unmirrored joins, `pg_warp.min_cost = 100.0` default) with semantic deparser certification and silent native fallback.
+2. **`pg_warp` (`pg_warp.dylib` / `pg_warp.so`)**: a PostgreSQL 16/17/18 extension (SQL schema `warp`, since PostgreSQL reserves `pg_` for system catalogs) providing a shared postmaster C23 and CPU-only CUDA PTX compiler zygote (`pg_warp_zygote`), incremental columnar mirrors for regular, declarative partitioned, and selective-column tables (`warp.warpdb_sync(..., columns => ...)`, `pg_warp.max_mirror_disk_gb` disk budgets, `pg_warp_sync` BackgroundWorker with physical hot standby HA via `BgWorkerStart_ConsistentState` + `standby_state.json`, native logical decoding output plugin, and zero-config `replica` PK-delta fallback), a bidirectional Apache Arrow C Data Interface bridge into `libwarpdb` (`WarpDB v2.10.0`, including zero-dependency linear-time Thompson Bitset NFA and PikeVM regex callbacks, complete out-of-core disk spill for joins, aggregations, external sorts, and streaming `DISTINCT ON`, Linux `memfd_create` SHM backing, zero-dependency dynamic `pgvector` `vector(D)` `<=>`/`<->`/`<#>` acceleration and high-recall parallel SIMD/GPU `.warpdb` IVF-PQ ANN indexes via `warp.create_ann_index()` / `pg_warp.ann_nprobe` / `pg_warp.ann_rerank_k`, native `BYTEA`, `TIME`, `INET`/`CIDR`, equality-only `ENUM`, `DOMAIN`, `JSON`, 16-byte `UUID`, 16-byte `INTERVAL`, Arrow `+l` `bool[]`/`int2[]`/`int4[]`/`int8[]`/`date[]`/`uuid[]`/`text[]`/`varchar[]`, and an optional cost-gated FTLC 0.6.1 CUDA GPU tier on Linux via driver-only `libcuda.so.1` + `warpcc-ptx`), hybrid mirrored-plus-unmirrored heap joins, certified UTF-8 string primitives and `C.UTF-8` Unicode 1:1 case folding, `GROUPING()`, `FETCH FIRST N ROWS WITH TIES`, ordered/filtered `STRING_AGG`/`ARRAY_AGG`/`JSONB_AGG`, certified RE2-safe `regexp_like()` and `regexp_replace()`, interval `RANGE` window frames, `unnest()`, `DISTINCT ON`, semi-naive `WITH RECURSIVE`, two-tier decorrelated `LATERAL`, extended `JSONB` and 3VL `ARRAY` operators, `proleakproof`-gated Row-Level Security pushdown, hardened local and remote (`pg_warp.allow_remote_io`, session-scoped `warp.create_secret()`/`warp.drop_secret()`, `s3://`, `r2://`, `gs://`, `http(s)://`, `rest+http(s)://`) Parquet/Delta/Iceberg table functions and atomic read-only Parquet and Iceberg v2 export (`warp.export_parquet()`, `warp.export_iceberg()`), crash-safe shared-memory concurrency admission and memory/spill guardrails, lock-free telemetry and a mirror advisor, superuser-gated C++23 UDF registration, non-signal query cancellation (`statement_timeout` and `pg_cancel_backend()` via `warpdb_cancel()`), `DISCARD ALL`/`PLANS`/`TEMP` session reset, and two-tier cost-based `CustomScan (WarpDB)` routing (`whole-query` fast path plus parallel-aware `subtree-rel` / `subtree-join` / `subtree-agg` `CustomPath` pushdown under outer PL/pgSQL UDFs or unmirrored joins, `pg_warp.min_cost = 100.0` default) with semantic deparser certification and silent native fallback.
 
-![pg_warp v0.6.0 3-platform benchmark summary](docs/pg_warp_v0_6_benchmarks.png)
+![pg_warp v1.1.0 benchmark overview](docs/pg_warp_v1_1_benchmarks.png)
 
-## Measured Performance (v1.0.0)
+## Measured Performance (v1.1.0)
 
-Every benchmark follows a fair baseline methodology: Stock PostgreSQL 18 runs in a separate clean cluster with `VACUUM FREEZE`, `ANALYZE`, core-matched parallel workers (`min(8, max(2, cpus/2))`), and authentic stock PostgreSQL JIT thresholds (`jit_above_cost = 100000`, `jit_inline_above_cost = 500000`, `jit_optimize_above_cost = 500000`) with `llvmjit.so` wherever available. Raw locked v1.0.0 artifacts live in `results/v1_0_*.json` and full disclosures live in [docs/V1_0_VERDICT.md](docs/V1_0_VERDICT.md).
+Every benchmark follows a fair baseline methodology: Stock PostgreSQL 18 runs in a separate clean cluster with `VACUUM FREEZE`, `ANALYZE`, core-matched parallel workers (`min(8, max(2, cpus/2))`), and authentic stock PostgreSQL JIT thresholds (`jit_above_cost = 100000`, `jit_inline_above_cost = 500000`, `jit_optimize_above_cost = 500000`) with `llvmjit.so` wherever available. Raw locked v1.1.0 artifacts live in `results/v1_1_*.json` and full disclosures live in [docs/V1_1_VERDICT.md](docs/V1_1_VERDICT.md).
 
-### TPC-H SF10 (60,000,000 `lineitem` Rows) and 4 GB Out-of-Core Spill Proof (v1.0.0)
+### TPC-H SF10 (60,000,000 `lineitem` Rows) and 4 GB Out-of-Core Spill Proof (v1.1.0)
 
 All 22 unmodified official TPC-H SF10 queries (`4 GB` `shared_buffers`, `256 MB` `work_mem`, 8 parallel workers, 120 s per-query Stock PG timeout; Stock PG 18 timed out on `Q02`, `Q17`, `Q20`, and `Q21` on both platforms):
 
 | Platform | Stock PG 18 (18 finished / 4 timeout) | `pg_warp` CPU (18 compared) | `pg_warp` CPU (all 22/22) | Total Speedup | Geomean | 4 GB Spill Proof (22/22 Parity) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Apple M5 Max (18c, PG 18.6, 8w)** | 47,744.12 ms | **999.96 ms** | **1,164.61 ms** | **47.75x** | **25.98x** | 11.51 s, 5.30 GB spilled |
-| **ARM64 Linux (20c, PG 18.7, 8w + llvm)** | 72,510.48 ms | **1,872.57 ms** | **2,145.04 ms** | **38.72x** | **23.45x** | 18.22 s, 5.42 GB spilled |
+| **Apple M5 Max (18c, PG 18.6, 8w)** | 47,790.13 ms | **987.56 ms** | **1,155.45 ms** | **48.39x** | **26.29x** | 12.22 s, 5.30 GB spilled |
+| **ARM64 Linux (20c, PG 18.7, 8w + llvm)** | 65,525.17 ms | **2,088.19 ms** | **2,409.68 ms** | **31.38x** | **19.58x** | 18.64 s, 5.36 GB spilled |
 
-### ClickBench 43-Query Web-Analytics Suite (2,000,000 Rows, 105 Columns, v1.0.0)
+### ClickBench 43-Query Web-Analytics Suite (2,000,000 Rows, 105 Columns, v1.1.0)
 
-| Platform | Accelerated | Wins | Stock PG 18 (43q) | `pg_warp` CPU (43q) | Excl. Q28 Regex (42q) | Geomean (All 43q) |
-| :--- | :---: | :---: | ---: | ---: | ---: | ---: |
-| **Apple M5 Max (PG 18.6, 8w)** | **43/43** | **42/43** | 12,432.90 ms | 6,920.42 ms | **1,388.59 vs. 11,488.07 ms (8.27x)** | **17.89x** |
-| **ARM64 Linux (PG 18.7, 8w + llvm)** | **43/43** | **41/43** | 18,063.92 ms | 9,644.93 ms | **3,059.01 vs. 17,080.07 ms (5.58x)** | **10.71x** |
+With WarpDB v2.10.0's zero-header linear-time PikeVM regex engine and certified `regexp_replace()` pushdown, ClickBench Q28 drops `6.9x` (`5,530 ms` to `799.8 ms` on Apple M5 Max), accelerating all 43/43 queries end-to-end:
 
-### Head-to-Head `pgvector` Scale Shootout (100K, 1M, 10M x 128D Cosine, ARM64 Linux PG 18.7 + GB10, v1.0.0)
+| Platform | Accelerated | Stock PG 18 (43q) | `pg_warp` CPU (43q) | Total Speedup | Geomean (All 43q) | Q28 (`REGEXP_REPLACE`) |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: |
+| **Apple M5 Max (PG 18.6, 8w)** | **43/43** | 11,881.96 ms | **2,406.39 ms** | **4.94x** | **17.24x** | **799.79 ms** vs. 934.27 ms Stock |
+| **ARM64 Linux (PG 18.7, 8w + llvm)** | **43/43** | 15,659.13 ms | **3,540.79 ms** | **4.42x** | **10.89x** | **812.36 ms** vs. 939.49 ms Stock |
 
-| Scale | `pgvector` Exact (Unfilt / Filt 10%) | `pg_warp` CPU Exact (r@10=1.0) | `pg_warp` GPU Exact (r@10=1.0) | `pg_warp` IVF-PQ (Build / Query) | `pgvector` HNSW (Build / Unfilt / Filt) |
+### Head-to-Head `pgvector` Scale Shootout (100K, 1M, 10M x 128D Cosine, Idle GB10, v1.1.0)
+
+| Scale | `pgvector` Exact (Unfilt / Filt 10%) | `pg_warp` CPU Exact (r@10=1.0) | `pg_warp` GPU Exact (r@10=1.0) | `pg_warp` IVF-PQ (Build / Query / r@10) | `pgvector` HNSW (Build / Unfilt / Filt) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **100K** | 19.30 / 7.67 ms | **1.32 / 0.82 ms (14.6x / 9.4x)** | **1.57 / 1.71 ms (12.3x / 4.5x)** | 3.68 s / 0.58 ms (r=0.6) | 11.21 s / 0.70 ms (r=1.0) / 2.10 ms (r=0.5) |
-| **1M** | 56.28 / 33.32 ms | **5.96 / 1.14 ms (9.4x / 29.2x)** | **9.11 / 2.50 ms (6.2x / 13.3x)** | 37.49 s / 1.88 ms (r=0.4) | 155.47 s / 0.85 ms (r=0.7) / 1.83 ms (r=0.5) |
-| **10M** | 334.67 / 240.10 ms | **48.00 / 6.01 ms (7.0x / 40.0x)** | **49.16 / 15.46 ms (6.8x / 15.5x)** | 78.59 s / 25.51 ms (`ivfpq-cuda`, r=0.3) | skipped (build >25 min) |
+| **100K** | 12.09 / 4.05 ms | **0.84 / 0.81 ms (14.5x / 5.0x)** | 1.18 / 1.09 ms (10.2x / 3.7x) | **1.09 s** / 1.06 ms (**1.00**, `ivfpq-cpu`) | 7.33 s / 0.29 ms (1.00) / 0.89 ms (1.00) |
+| **1M** | 45.01 / 25.88 ms | 5.56 / **1.27 ms (8.1x / 20.4x)** | **4.08 / 2.14 ms (11.0x / 12.1x)** | **7.51 s** / **2.81 ms** (**1.00**, `ivfpq-cpu`) | 105.79 s / 0.45 ms (0.70) / 0.79 ms (0.70) |
+| **10M** | 316.53 / 194.88 ms | 45.06 / **5.82 ms (7.0x / 33.5x)** | **33.39 / 12.16 ms (9.5x / 16.0x)** | **43.59 s** / 37.85 ms (**1.00**, `ivfpq-cuda`) | skipped (build >25 min) |
+
+### Idle NVIDIA Blackwell GB10 GPU Tier (Persistent Session, 10M to 30M Rows, v1.1.0)
+
+| Workload | Stock PG 18 (8w + llvm) | `pg_warp` CPU WJIT | `pg_warp` GPU CUDA | GPU vs. PG 18 | GPU vs. CPU WJIT |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `scan_agg_30m_q6` (30M rows) | 470.65 ms | 7.83 ms | **1.96 ms** | **240.74x** | **4.00x** |
+| `sparse_join_10m_x_1m` (10M x 1M) | 820.30 ms | 20.93 ms | **11.42 ms** | **71.82x** | **1.83x** |
+| `groupby_10m_1m` (10M rows, 1M groups) | 893.07 ms | 113.45 ms | **64.92 ms** | **13.76x** | **1.75x** |
 
 ### Full 22/22 TPC-H SF1 (`CustomScan (WarpDB)`, 3 Platforms, v0.6.0 Baseline)
 
@@ -69,23 +79,23 @@ Paired with `WarpDB v2.2.0`'s native `.warpdb` v4 `WLD1`/`WLU1` WAL delete/updat
 | Incremental `UPDATE` 100 rows | 3.03 ms (60.0x) / 3.54 ms (55.2x) | 10.60 ms (52.8x) / 11.50 ms (51.6x) | 3.94 ms (147.3x) / 4.38 ms (132.7x) |
 | Incremental `DELETE` 1,000 rows | 4.34 ms (41.9x) / 11.61 ms (16.8x) | 13.79 ms (40.6x) / 18.80 ms (31.5x) | 6.45 ms (90.0x) / 9.82 ms (59.2x) |
 
-### Standalone `warpjit` vs. `llvmjit` and `jit = off` (v1.0.0 Wave 6 8-Workload Suite)
+### Standalone `warpjit` vs. `llvmjit` and `jit = off` (v1.1.0 Wave 6 8-Workload Suite)
 
-`warpjit` Wave 6 compiles inline nullable and varlena tuple deforming, pointer-independent `IN`/`= ANY`/`NOT IN` array membership, deterministic inline UTF-8/`SQL_ASCII` `LIKE`/`NOT LIKE`, `PG_UTF8`-gated glibc `C.UTF-8` bytewise ordering, Jenkins `lookup3` hashing (`hashint2/4/8`/`hashoid` and PG 18 `EEOP_HASHDATUM_*`), unified same/opposite-sign short-`NUMERIC` arithmetic plus 2x2-digit stack-buffered multiplication, in-place `float8_accum` (`AVG`/`STDDEV`/`VARIANCE`), and wider register promotion into aggregate transitions and hash steps. Full tables live in [docs/V1_0_VERDICT.md](docs/V1_0_VERDICT.md) (`results/v1_0_warpjit_{macos,linux_a64}.json`).
+`warpjit` compiles inline nullable and varlena tuple deforming, pointer-independent `IN`/`= ANY`/`NOT IN` array membership, deterministic inline UTF-8/`SQL_ASCII` `LIKE`/`NOT LIKE`, `PG_UTF8`-gated glibc `C.UTF-8` bytewise ordering, Jenkins `lookup3` hashing (`hashint2/4/8`/`hashoid` and PG 18 `EEOP_HASHDATUM_*`), unified same/opposite-sign short-`NUMERIC` arithmetic plus 2x2-digit stack-buffered multiplication, in-place `float8_accum` (`AVG`/`STDDEV`/`VARIANCE`), and wider register promotion into aggregate transitions and hash steps. Full tables live in [docs/V1_1_VERDICT.md](docs/V1_1_VERDICT.md) (`results/v1_1_warpjit_{macos,linux_a64,linux_x64}.json`, [4-scale chart](docs/pg_warp_launch_1_warpjit_v1_1.png)).
 
 | Platform & Scale (Forced JIT) | `jit = off` | `llvmjit` (total / jit) | `warpjit` nocache (total / jit) | `warpjit` zygote | `warpjit` L1 | Best Speedup |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **ARM64 Linux 10k** (v1.0.0, 8q, PG 18.7) | 12.78 ms | 281.43 ms (269.7 ms) | 87.90 ms (75.2 ms) | 12.79 ms | **10.22 ms** | **27.54x vs. llvmjit** |
-| **ARM64 Linux 100k** (v1.0.0, 8q, PG 18.7) | 106.22 ms | 400.35 ms (290.3 ms) | 192.26 ms (79.3 ms) | 97.22 ms | **88.48 ms** | **4.52x vs. llvmjit** |
-| **ARM64 Linux 1M** (v1.0.0, 8q, PG 18.7) | 1,075.54 ms | 1,360.35 ms (302.2 ms) | 941.36 ms (86.8 ms) | 843.23 ms | **843.19 ms** | **1.61x vs. llvmjit** |
-| **ARM64 Linux 5M** (v1.0.0, 8q, PG 18.7) | 5,305.25 ms | 5,371.43 ms (323.4 ms) | 4,178.31 ms (87.8 ms) | 4,139.40 ms | **4,105.38 ms** | **1.31x vs. llvmjit** |
-| **macOS ARM64 5M** (v1.0.0, 8q, M5 Max) | 2,832.27 ms | (no Homebrew LLVM) | 1,803.17 ms (37.7 ms) | 1,760.34 ms | **1,752.67 ms** | **1.62x vs. off** |
-| **x86_64 Linux 10k** (v1.0.0, 8q, PG 18.7) | 9.25 ms | 328.76 ms (321.8 ms) | 65.88 ms (58.8 ms) | 7.07 ms | **5.81 ms** | **56.57x vs. llvmjit** |
-| **x86_64 Linux 100k** (v1.0.0, 8q, PG 18.7) | 92.89 ms | 385.05 ms (318.8 ms) | 124.53 ms (61.7 ms) | 60.34 ms | **58.45 ms** | **6.59x vs. llvmjit** |
-| **x86_64 Linux 1M** (v1.0.0, 8q, PG 18.7) | 966.91 ms | 1,022.95 ms (336.5 ms) | 674.60 ms (60.4 ms) | **606.62 ms** | 607.74 ms | **1.69x vs. llvmjit** |
-| **x86_64 Linux 5M** (v1.0.0, 8q, PG 18.7) | 4,741.75 ms | 3,792.49 ms (348.7 ms) | 3,103.58 ms (60.6 ms) | **3,032.59 ms** | 3,039.35 ms | **1.25x vs. llvmjit** |
+| **ARM64 Linux 10k** (v1.1.0, 8q, PG 18.7) | 13.66 ms | 267.12 ms (257.9 ms) | 62.84 ms (53.6 ms) | 10.80 ms | **10.00 ms** | **26.71x vs. llvmjit** |
+| **ARM64 Linux 100k** (v1.1.0, 8q, PG 18.7) | 93.22 ms | 350.63 ms (264.3 ms) | 149.24 ms (59.7 ms) | 84.75 ms | **72.09 ms** | **4.86x vs. llvmjit** |
+| **ARM64 Linux 1M** (v1.1.0, 8q, PG 18.7) | 937.44 ms | 1,126.90 ms (268.7 ms) | 753.68 ms (63.0 ms) | 686.69 ms | **684.48 ms** | **1.65x vs. llvmjit** |
+| **ARM64 Linux 5M** (v1.1.0, 8q, PG 18.7) | 4,762.83 ms | 4,598.19 ms (271.2 ms) | 3,546.68 ms (61.2 ms) | **3,479.41 ms** | 3,501.28 ms | **1.32x vs. llvmjit** |
+| **macOS ARM64 5M** (v1.1.0, 8q, M5 Max) | 2,880.99 ms | (no Homebrew LLVM) | 1,805.46 ms (37.7 ms) | **1,761.25 ms** | 1,774.27 ms | **1.64x vs. off** |
+| **x86_64 Linux 10k** (v1.1.0, 8q, PG 18.7) | 11.06 ms | 407.50 ms (398.1 ms) | 74.72 ms (66.8 ms) | **8.80 ms** | 7.62 ms | **46.32x vs. llvmjit** |
+| **x86_64 Linux 100k** (v1.1.0, 8q, PG 18.7) | 109.87 ms | 480.86 ms (394.4 ms) | 140.11 ms (66.9 ms) | **74.01 ms** | 72.81 ms | **6.50x vs. llvmjit** |
+| **x86_64 Linux 1M** (v1.1.0, 8q, PG 18.7) | 1,108.21 ms | 1,272.46 ms (412.9 ms) | 830.71 ms (73.9 ms) | **760.85 ms** | 768.25 ms | **1.67x vs. llvmjit** |
+| **x86_64 Linux 5M** (v1.1.0, 8q, PG 18.7) | 5,633.93 ms | 4,760.04 ms (412.6 ms) | 3,897.09 ms (73.8 ms) | **3,822.36 ms** | 3,873.53 ms | **1.25x vs. llvmjit** |
 
-Under `stock` PostgreSQL thresholds at 5M rows (`100k <= cost < 500k`), `warpjit v1.0.0` finishes the 8-query batch `1.27x` faster than `llvmjit` on ARM64 Linux (`4,819.78 ms` vs. `6,130.83 ms`), `1.06x` faster than `llvmjit` on x86_64 Linux (`4,049.84 ms` vs. `4,280.76 ms`), and `1.21x` faster than `jit = off` on macOS (`2,347.52 ms` vs. `2,832.27 ms`). On x86_64 Linux TPC-H SF1 (`results/v1_0_tpch_linux_x64.json`, 4c, PG 18.7 + `llvmjit`), `pg_warp v1.0.0` reaches `387.96 ms` warm (`18.66x` total, `16.43x` geomean, `22/22` wins) and `1,164.67 ms` cold (`6.22x` cold vs. warm Stock PG 18). Full per-workload tables live in [docs/V1_0_VERDICT.md](docs/V1_0_VERDICT.md), [docs/V0_12_VERDICT.md](docs/V0_12_VERDICT.md), and [docs/V0_6_VERDICT.md](docs/V0_6_VERDICT.md).
+Under `stock` PostgreSQL thresholds at 5M rows (`100k <= cost < 500k`), `warpjit v1.1.0` finishes the 8-query batch `1.31x` faster than `llvmjit` on ARM64 Linux (`4,309.59 ms` vs. `5,643.20 ms`), `1.07x` faster than `llvmjit` on x86_64 Linux (`4,777.33 ms` vs. `5,096.48 ms`), and `1.21x` faster than `jit = off` on macOS (`2,378.71 ms` vs. `2,880.99 ms`). On x86_64 Linux TPC-H SF1 (`results/v1_1_tpch_linux_x64.json`, 4c, PG 18.7 + `llvmjit`), `pg_warp v1.1.0` reaches `446.44 ms` warm (`16.58x` total, `14.23x` geomean, `21/22` wins) and `1,276.17 ms` cold (`5.80x` cold vs. warm Stock PG 18). Full per-workload tables live in [docs/V1_1_VERDICT.md](docs/V1_1_VERDICT.md), [docs/V1_0_VERDICT.md](docs/V1_0_VERDICT.md), and [docs/V0_12_VERDICT.md](docs/V0_12_VERDICT.md).
 
 ## Architecture
 
@@ -129,7 +139,7 @@ In `v0.9.0` (aligned onto `FTLC 0.6.1`, `warpcc v0.5.0`, and `WarpDB v2.6.0`), `
 
 ### Prebuilt Multi-Arch Docker Images (GHCR, PostgreSQL 16, 17, and 18)
 
-Prebuilt native `linux/amd64` and `linux/arm64` images bundle PostgreSQL (`16`, `17`, or `18`), `warpjit`, `pg_warp`, `warpcc v0.5.0` (FTLC `0.6.1` base), and `WarpDB v2.9.3`:
+Prebuilt native `linux/amd64` and `linux/arm64` images bundle PostgreSQL (`16`, `17`, or `18`), `warpjit`, `pg_warp`, `warpcc v0.5.0` (FTLC `0.6.1` base), and `WarpDB v2.10.0`:
 
 ```bash
 # Run the 30-second side-by-side demo (works as root or --user postgres)
@@ -139,7 +149,7 @@ docker run --rm --shm-size=2g ghcr.io/picassostudio/pg_warp:18 pg_warp_demo
 docker run --rm -p 5432:5432 --shm-size=2g -e POSTGRES_PASSWORD=postgres ghcr.io/picassostudio/pg_warp:18
 ```
 
-Tags are published for `16`, `17`, `18`, `v1.0.0-pg16`, `v1.0.0-pg17`, `v1.0.0-pg18`, and `latest` (PG 18).
+Tags are published for `16`, `17`, `18`, `v1.1.0-pg16`, `v1.1.0-pg17`, `v1.1.0-pg18`, and `latest` (PG 18).
 
 ### Prebuilt Release Archives (macOS ARM64, Linux ARM64, Linux x86_64)
 
@@ -147,8 +157,8 @@ Each release publishes self-contained archives for PostgreSQL 16, 17, and 18 bun
 
 ```bash
 # Unpack a release tarball and install (auto-detects pg_config and PG 16/17/18)
-tar -xzf pg_warp-v1.0.0-pg18-linux-x86_64.tar.gz
-cd pg_warp-v1.0.0-pg18-linux-x86_64
+tar -xzf pg_warp-v1.1.0-pg18-linux-x86_64.tar.gz
+cd pg_warp-v1.1.0-pg18-linux-x86_64
 sudo ./install.sh
 
 # Optionally fetch and install SHA-256-verified Linux CUDA PTX runtime (warpcc-ptx + libwarpcc_cuda.so)
