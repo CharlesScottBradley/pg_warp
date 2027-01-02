@@ -270,6 +270,7 @@ SELECT count(*) FROM warp.read_parquet('/var/lib/postgresql/orders.parquet') AS 
 | `pg_warp.allow_local_io` | `off` | `SUSET` | Permit local file I/O in `warp.warpdb_sql()`, `read_{parquet,delta,iceberg}()`, and `export_{parquet,iceberg}()` |
 | `pg_warp.allow_remote_io` | `off` | `SUSET` | Permit remote URI I/O (`s3://`, `r2://`, `gs://`, `http(s)://`, `rest+http(s)://`) with SSRF protection |
 | `pg_warp.ann_nprobe` | `16` | `USERSET` | IVF-PQ ANN probe count (`0` = exact scan, max `65536`) |
+| `pg_warp.ann_rerank_k` | `0` | `USERSET` | IVF-PQ FP32 rerank shortlist size (`0` = adaptive default `max(k * 64, 512)`) |
 | `pg_warp.max_mirror_disk_gb` | `0` | `SIGHUP` | Per-database mirror disk budget in GiB (`0` = unlimited) |
 | `pg_warp.allow_cpp_udf` | `off` | `SUSET` | Permit superuser C++23 UDF/UDAF registration (`checked` policy enforced) |
 | `pg_warp.threads` | `0` | `USERSET` | WarpDB execution thread count (`0` = hardware default) |
@@ -291,7 +292,7 @@ SELECT count(*) FROM warp.read_parquet('/var/lib/postgresql/orders.parquet') AS 
 
 ## Running Tests and Benchmarks
 
-All 17 test suites run against isolated ephemeral `initdb` clusters and execute in GitHub Actions CI across 8 jobs (`linux-x86_64` PG 16/17/18 + `linux-x86_64-pg18-asan-ubsan`, `linux-arm64` PG 16/17/18, and `macos-arm64` PG 18):
+All 18 test suites run against isolated ephemeral `initdb` clusters and execute in GitHub Actions CI across 8 jobs (`linux-x86_64` PG 16/17/18 + `linux-x86_64-pg18-asan-ubsan`, `linux-arm64` PG 16/17/18, and `macos-arm64` PG 18):
 
 ```bash
 python3 tests/test_warpjit_correctness.py
@@ -311,13 +312,14 @@ python3 tests/test_v0_11_pgvector_and_ptx_zygote.py
 python3 tests/test_v0_12_subtree_and_warpjit_w6.py
 python3 tests/test_v0_13_ha_selective_and_remote_io.py
 python3 tests/test_v1_0_redteam_hardening.py
+python3 tests/test_v1_1_regex_ivfpq.py
 ```
 
 ## Credits and License
 
 - `pg_warp` is source-available under the **MIT + NO CLAUDE License (`MITNC-1.0`)**, SPDX `LicenseRef-MITNC-1.0`, Copyright (c) 2026 Charles Scott Bradley. See [LICENSE](LICENSE). `MITNC-1.0` is a source-available license, not an OSI-approved open-source license.
 - Vendored `include/warpcc_jit.h` and `include/warpcc_cuda.h` retain their upstream **MIT License** headers from `warpcc` (`v0.5.0`), an independent MIT fork of Rysana's **FTLC** (`0.6.1`) C/C++ compiler.
-- Analytical execution delegates dynamically to **WarpDB** (`libwarpdb` v2.9.3) via its C ABI (`include/warpdb_c.h`).
+- Analytical execution delegates dynamically to **WarpDB** (`libwarpdb` v2.10.0) via its C ABI (`include/warpdb_c.h`).
 
 ---
 

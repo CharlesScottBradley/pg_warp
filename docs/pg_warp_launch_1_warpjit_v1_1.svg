@@ -1,88 +1,95 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900">
-<rect width="1600" height="900" fill="#F6F3EC" />
-<line x1="800" y1="84" x2="800" y2="816" stroke="#DED8CC" stroke-width="1" />
-<line x1="88" y1="450" x2="1512" y2="450" stroke="#DED8CC" stroke-width="1" />
-<text x="88" y="142" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="21" font-weight="700" letter-spacing="-0.3" fill="#161616">10,000 rows</text>
-<text x="744" y="142" text-anchor="end" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace"><tspan fill="#C93B2B" font-size="16" font-weight="700">46.3x</tspan><tspan dx="7" fill="#857F76" font-size="13">vs llvmjit</tspan></text>
-<text x="88" y="198" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#524E48">llvmjit</text>
-<line x1="222.0" y1="193.0" x2="662.0" y2="193.0" stroke="#EAE5DC" stroke-width="1" />
-<rect x="222.0" y="178.0" width="429.8" height="30.0" fill="#2A2826" />
-<rect x="651.8" y="178.0" width="10.2" height="30.0" fill="#CBC4B7" />
-<text x="232.0" y="197.5" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" fill="#F6F3EC">compile 398 ms</text>
-<text x="674.0" y="198.0" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#524E48">408 ms</text>
-<text x="88" y="254" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#524E48">jit = off</text>
-<line x1="222.0" y1="249.0" x2="662.0" y2="249.0" stroke="#EAE5DC" stroke-width="1" />
-<rect x="222.0" y="234.0" width="11.9" height="30.0" fill="#CFC9BC" />
-<text x="245.9" y="254.0" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#524E48">11.1 ms</text>
-<text x="88" y="310" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#524E48">warpjit cold</text>
-<line x1="222.0" y1="305.0" x2="662.0" y2="305.0" stroke="#EAE5DC" stroke-width="1" />
-<rect x="222.0" y="290.0" width="72.2" height="30.0" fill="#E39B8F" />
-<rect x="294.2" y="290.0" width="8.5" height="30.0" fill="#C93B2B" />
-<text x="314.7" y="310.0" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#524E48">74.7 ms</text>
-<text x="88" y="366" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="700" fill="#161616">warpjit</text>
-<line x1="222.0" y1="361.0" x2="662.0" y2="361.0" stroke="#EAE5DC" stroke-width="1" />
-<rect x="222.0" y="346.0" width="9.5" height="30.0" fill="#C93B2B" />
-<text x="243.5" y="366.0" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#C93B2B">8.80 ms</text>
-<text x="856" y="142" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="21" font-weight="700" letter-spacing="-0.3" fill="#161616">100,000 rows</text>
-<text x="1512" y="142" text-anchor="end" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace"><tspan fill="#C93B2B" font-size="16" font-weight="700">6.50x</tspan><tspan dx="7" fill="#857F76" font-size="13">vs llvmjit</tspan></text>
-<text x="856" y="198" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#524E48">llvmjit</text>
-<line x1="990.0" y1="193.0" x2="1430.0" y2="193.0" stroke="#EAE5DC" stroke-width="1" />
-<rect x="990.0" y="178.0" width="360.9" height="30.0" fill="#2A2826" />
-<rect x="1350.9" y="178.0" width="79.1" height="30.0" fill="#CBC4B7" />
-<text x="1000.0" y="197.5" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" fill="#F6F3EC">compile 394 ms</text>
-<text x="1442.0" y="198.0" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#524E48">481 ms</text>
-<text x="856" y="254" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#524E48">jit = off</text>
-<line x1="990.0" y1="249.0" x2="1430.0" y2="249.0" stroke="#EAE5DC" stroke-width="1" />
-<rect x="990.0" y="234.0" width="100.5" height="30.0" fill="#CFC9BC" />
-<text x="1102.5" y="254.0" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#524E48">110 ms</text>
-<text x="856" y="310" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#524E48">warpjit cold</text>
-<line x1="990.0" y1="305.0" x2="1430.0" y2="305.0" stroke="#EAE5DC" stroke-width="1" />
-<rect x="990.0" y="290.0" width="61.3" height="30.0" fill="#E39B8F" />
-<rect x="1051.3" y="290.0" width="67.0" height="30.0" fill="#C93B2B" />
-<text x="1130.2" y="310.0" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#524E48">140 ms</text>
-<text x="856" y="366" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="700" fill="#161616">warpjit</text>
-<line x1="990.0" y1="361.0" x2="1430.0" y2="361.0" stroke="#EAE5DC" stroke-width="1" />
-<rect x="990.0" y="346.0" width="67.7" height="30.0" fill="#C93B2B" />
-<text x="1069.7" y="366.0" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#C93B2B">74.0 ms</text>
-<text x="88" y="526" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="21" font-weight="700" letter-spacing="-0.3" fill="#161616">1,000,000 rows</text>
-<text x="744" y="526" text-anchor="end" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace"><tspan fill="#C93B2B" font-size="16" font-weight="700">1.67x</tspan><tspan dx="7" fill="#857F76" font-size="13">vs llvmjit</tspan></text>
-<text x="88" y="582" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#524E48">llvmjit</text>
-<line x1="222.0" y1="577.0" x2="662.0" y2="577.0" stroke="#EAE5DC" stroke-width="1" />
-<rect x="222.0" y="562.0" width="142.8" height="30.0" fill="#2A2826" />
-<rect x="364.8" y="562.0" width="297.2" height="30.0" fill="#CBC4B7" />
-<text x="232.0" y="581.5" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" fill="#F6F3EC">compile 413 ms</text>
-<text x="674.0" y="582.0" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#524E48">1.27 s</text>
-<text x="88" y="638" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#524E48">jit = off</text>
-<line x1="222.0" y1="633.0" x2="662.0" y2="633.0" stroke="#EAE5DC" stroke-width="1" />
-<rect x="222.0" y="618.0" width="383.2" height="30.0" fill="#CFC9BC" />
-<text x="617.2" y="638.0" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#524E48">1.11 s</text>
-<text x="88" y="694" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#524E48">warpjit cold</text>
-<line x1="222.0" y1="689.0" x2="662.0" y2="689.0" stroke="#EAE5DC" stroke-width="1" />
-<rect x="222.0" y="674.0" width="25.6" height="30.0" fill="#E39B8F" />
-<rect x="247.6" y="674.0" width="261.7" height="30.0" fill="#C93B2B" />
-<text x="521.2" y="694.0" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#524E48">831 ms</text>
-<text x="88" y="750" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="700" fill="#161616">warpjit</text>
-<line x1="222.0" y1="745.0" x2="662.0" y2="745.0" stroke="#EAE5DC" stroke-width="1" />
-<rect x="222.0" y="730.0" width="263.1" height="30.0" fill="#C93B2B" />
-<text x="497.1" y="750.0" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#C93B2B">761 ms</text>
-<text x="856" y="526" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="21" font-weight="700" letter-spacing="-0.3" fill="#161616">5,000,000 rows</text>
-<text x="1512" y="526" text-anchor="end" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace"><tspan fill="#C93B2B" font-size="16" font-weight="700">1.25x</tspan><tspan dx="7" fill="#857F76" font-size="13">vs llvmjit</tspan></text>
-<text x="856" y="582" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#524E48">llvmjit</text>
-<line x1="990.0" y1="577.0" x2="1430.0" y2="577.0" stroke="#EAE5DC" stroke-width="1" />
-<rect x="990.0" y="562.0" width="32.2" height="30.0" fill="#2A2826" />
-<rect x="1022.2" y="562.0" width="339.5" height="30.0" fill="#CBC4B7" />
-<text x="1373.8" y="582.0" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#524E48">4.76 s</text>
-<text x="856" y="638" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#524E48">jit = off</text>
-<line x1="990.0" y1="633.0" x2="1430.0" y2="633.0" stroke="#EAE5DC" stroke-width="1" />
-<rect x="990.0" y="618.0" width="440.0" height="30.0" fill="#CFC9BC" />
-<text x="1442.0" y="638.0" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#524E48">5.63 s</text>
-<text x="856" y="694" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#524E48">warpjit cold</text>
-<line x1="990.0" y1="689.0" x2="1430.0" y2="689.0" stroke="#EAE5DC" stroke-width="1" />
-<rect x="990.0" y="674.0" width="5.8" height="30.0" fill="#E39B8F" />
-<rect x="995.8" y="674.0" width="298.6" height="30.0" fill="#C93B2B" />
-<text x="1306.4" y="694.0" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#524E48">3.90 s</text>
-<text x="856" y="750" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="700" fill="#161616">warpjit</text>
-<line x1="990.0" y1="745.0" x2="1430.0" y2="745.0" stroke="#EAE5DC" stroke-width="1" />
-<rect x="990.0" y="730.0" width="298.5" height="30.0" fill="#C93B2B" />
-<text x="1300.5" y="750.0" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#C93B2B">3.82 s</text>
+<rect width="1600" height="900" fill="#ECE7D9" />
+<line x1="800" y1="68" x2="800" y2="760" stroke="#CFC8B6" stroke-width="1" />
+<line x1="88" y1="414" x2="1512" y2="414" stroke="#CFC8B6" stroke-width="1" />
+<text x="88" y="118" font-family="'Instrument Sans', 'IBM Plex Sans', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="21" font-weight="700" letter-spacing="-0.3" fill="#12151C">10,000 rows</text>
+<text x="744" y="118" text-anchor="end" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace"><tspan fill="#1B4793" font-size="16" font-weight="700">46.3x</tspan><tspan dx="7" fill="#757880" font-size="13">vs llvmjit</tspan></text>
+<text x="88" y="174" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#484B52">llvmjit</text>
+<line x1="222.0" y1="169.0" x2="662.0" y2="169.0" stroke="#DDD7C6" stroke-width="1" />
+<rect x="222.0" y="154.0" width="429.8" height="30.0" fill="#1E222B" />
+<rect x="651.8" y="154.0" width="10.2" height="30.0" fill="#B8B3A7" />
+<text x="232.0" y="173.5" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" fill="#ECE7D9">compile 398 ms</text>
+<text x="674.0" y="174.0" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#484B52">408 ms</text>
+<text x="88" y="230" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#484B52">jit = off</text>
+<line x1="222.0" y1="225.0" x2="662.0" y2="225.0" stroke="#DDD7C6" stroke-width="1" />
+<rect x="222.0" y="210.0" width="11.9" height="30.0" fill="#A7A49A" />
+<text x="245.9" y="230.0" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#484B52">11.1 ms</text>
+<text x="88" y="286" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#484B52">warpjit cold</text>
+<line x1="222.0" y1="281.0" x2="662.0" y2="281.0" stroke="#DDD7C6" stroke-width="1" />
+<rect x="222.0" y="266.0" width="72.2" height="30.0" fill="#7B99CA" />
+<rect x="294.2" y="266.0" width="8.5" height="30.0" fill="#1B4793" />
+<text x="314.7" y="286.0" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#484B52">74.7 ms</text>
+<text x="88" y="342" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="700" fill="#12151C">warpjit</text>
+<line x1="222.0" y1="337.0" x2="662.0" y2="337.0" stroke="#DDD7C6" stroke-width="1" />
+<rect x="222.0" y="322.0" width="9.5" height="30.0" fill="#1B4793" />
+<text x="243.5" y="342.0" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#1B4793">8.80 ms</text>
+<text x="856" y="118" font-family="'Instrument Sans', 'IBM Plex Sans', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="21" font-weight="700" letter-spacing="-0.3" fill="#12151C">100,000 rows</text>
+<text x="1512" y="118" text-anchor="end" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace"><tspan fill="#1B4793" font-size="16" font-weight="700">6.50x</tspan><tspan dx="7" fill="#757880" font-size="13">vs llvmjit</tspan></text>
+<text x="856" y="174" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#484B52">llvmjit</text>
+<line x1="990.0" y1="169.0" x2="1430.0" y2="169.0" stroke="#DDD7C6" stroke-width="1" />
+<rect x="990.0" y="154.0" width="360.9" height="30.0" fill="#1E222B" />
+<rect x="1350.9" y="154.0" width="79.1" height="30.0" fill="#B8B3A7" />
+<text x="1000.0" y="173.5" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" fill="#ECE7D9">compile 394 ms</text>
+<text x="1442.0" y="174.0" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#484B52">481 ms</text>
+<text x="856" y="230" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#484B52">jit = off</text>
+<line x1="990.0" y1="225.0" x2="1430.0" y2="225.0" stroke="#DDD7C6" stroke-width="1" />
+<rect x="990.0" y="210.0" width="100.5" height="30.0" fill="#A7A49A" />
+<text x="1102.5" y="230.0" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#484B52">110 ms</text>
+<text x="856" y="286" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#484B52">warpjit cold</text>
+<line x1="990.0" y1="281.0" x2="1430.0" y2="281.0" stroke="#DDD7C6" stroke-width="1" />
+<rect x="990.0" y="266.0" width="61.3" height="30.0" fill="#7B99CA" />
+<rect x="1051.3" y="266.0" width="67.0" height="30.0" fill="#1B4793" />
+<text x="1130.2" y="286.0" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#484B52">140 ms</text>
+<text x="856" y="342" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="700" fill="#12151C">warpjit</text>
+<line x1="990.0" y1="337.0" x2="1430.0" y2="337.0" stroke="#DDD7C6" stroke-width="1" />
+<rect x="990.0" y="322.0" width="67.7" height="30.0" fill="#1B4793" />
+<text x="1069.7" y="342.0" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#1B4793">74.0 ms</text>
+<text x="88" y="490" font-family="'Instrument Sans', 'IBM Plex Sans', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="21" font-weight="700" letter-spacing="-0.3" fill="#12151C">1,000,000 rows</text>
+<text x="744" y="490" text-anchor="end" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace"><tspan fill="#1B4793" font-size="16" font-weight="700">1.67x</tspan><tspan dx="7" fill="#757880" font-size="13">vs llvmjit</tspan></text>
+<text x="88" y="546" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#484B52">llvmjit</text>
+<line x1="222.0" y1="541.0" x2="662.0" y2="541.0" stroke="#DDD7C6" stroke-width="1" />
+<rect x="222.0" y="526.0" width="142.8" height="30.0" fill="#1E222B" />
+<rect x="364.8" y="526.0" width="297.2" height="30.0" fill="#B8B3A7" />
+<text x="232.0" y="545.5" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" fill="#ECE7D9">compile 413 ms</text>
+<text x="674.0" y="546.0" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#484B52">1.27 s</text>
+<text x="88" y="602" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#484B52">jit = off</text>
+<line x1="222.0" y1="597.0" x2="662.0" y2="597.0" stroke="#DDD7C6" stroke-width="1" />
+<rect x="222.0" y="582.0" width="383.2" height="30.0" fill="#A7A49A" />
+<text x="617.2" y="602.0" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#484B52">1.11 s</text>
+<text x="88" y="658" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#484B52">warpjit cold</text>
+<line x1="222.0" y1="653.0" x2="662.0" y2="653.0" stroke="#DDD7C6" stroke-width="1" />
+<rect x="222.0" y="638.0" width="25.6" height="30.0" fill="#7B99CA" />
+<rect x="247.6" y="638.0" width="261.7" height="30.0" fill="#1B4793" />
+<text x="521.2" y="658.0" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#484B52">831 ms</text>
+<text x="88" y="714" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="700" fill="#12151C">warpjit</text>
+<line x1="222.0" y1="709.0" x2="662.0" y2="709.0" stroke="#DDD7C6" stroke-width="1" />
+<rect x="222.0" y="694.0" width="263.1" height="30.0" fill="#1B4793" />
+<text x="497.1" y="714.0" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#1B4793">761 ms</text>
+<text x="856" y="490" font-family="'Instrument Sans', 'IBM Plex Sans', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="21" font-weight="700" letter-spacing="-0.3" fill="#12151C">5,000,000 rows</text>
+<text x="1512" y="490" text-anchor="end" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace"><tspan fill="#1B4793" font-size="16" font-weight="700">1.25x</tspan><tspan dx="7" fill="#757880" font-size="13">vs llvmjit</tspan></text>
+<text x="856" y="546" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#484B52">llvmjit</text>
+<line x1="990.0" y1="541.0" x2="1430.0" y2="541.0" stroke="#DDD7C6" stroke-width="1" />
+<rect x="990.0" y="526.0" width="32.2" height="30.0" fill="#1E222B" />
+<rect x="1022.2" y="526.0" width="339.5" height="30.0" fill="#B8B3A7" />
+<text x="1373.8" y="546.0" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#484B52">4.76 s</text>
+<text x="856" y="602" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#484B52">jit = off</text>
+<line x1="990.0" y1="597.0" x2="1430.0" y2="597.0" stroke="#DDD7C6" stroke-width="1" />
+<rect x="990.0" y="582.0" width="440.0" height="30.0" fill="#A7A49A" />
+<text x="1442.0" y="602.0" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#484B52">5.63 s</text>
+<text x="856" y="658" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="400" fill="#484B52">warpjit cold</text>
+<line x1="990.0" y1="653.0" x2="1430.0" y2="653.0" stroke="#DDD7C6" stroke-width="1" />
+<rect x="990.0" y="638.0" width="5.8" height="30.0" fill="#7B99CA" />
+<rect x="995.8" y="638.0" width="298.6" height="30.0" fill="#1B4793" />
+<text x="1306.4" y="658.0" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="400" fill="#484B52">3.90 s</text>
+<text x="856" y="714" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="700" fill="#12151C">warpjit</text>
+<line x1="990.0" y1="709.0" x2="1430.0" y2="709.0" stroke="#DDD7C6" stroke-width="1" />
+<rect x="990.0" y="694.0" width="298.5" height="30.0" fill="#1B4793" />
+<text x="1300.5" y="714.0" font-family="'IBM Plex Mono', 'SF Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#1B4793">3.82 s</text>
+<line x1="88" y1="802" x2="1512" y2="802" stroke="#CFC8B6" stroke-width="1" />
+<g transform="translate(60.61 808.90) scale(0.042201)">
+<path fill="#1B4793" d="M 914.966 571.436 C 937.455 571.314 959.558 571.087 981.911 573.838 C 1081.02 586.034 1164.95 631.958 1235.22 701.576 C 1313.14 777.789 1357.32 882.015 1357.9 991.008 C 1357.82 1105.05 1312.14 1214.33 1231.05 1294.51 C 1163.54 1362.06 1068.42 1409.75 973.38 1420.45 C 940.53 1424.14 904.067 1423.1 870.712 1423.05 L 829.716 1423.04 C 829.438 1395.56 829.407 1373.55 838.269 1346.95 C 859.315 1283.76 905.28 1247.82 966.989 1227.99 L 975.388 1225.78 C 971.327 1225.05 970.404 1224.98 966.231 1224.88 C 960.586 1224.92 954.532 1224.85 948.938 1224.14 L 831.823 1224.3 C 832.727 1160.62 834.965 1096.32 835.142 1032.71 C 773.732 1059.19 710.178 1089.79 649.023 1115.15 C 671.181 1068.32 696.06 1019.73 719.173 973.191 L 795.043 818.008 L 874.002 655.425 C 887.22 628.198 901.058 598.084 914.966 571.436 z" />
+<path fill="#5067B1" d="M 948.938 1224.14 C 952.421 1223.83 978.661 1223.5 980.424 1224.54 L 980.457 1224.73 C 979.158 1226.06 977.077 1225.95 975.388 1225.78 C 971.327 1225.05 970.404 1224.98 966.231 1224.88 C 960.586 1224.92 954.532 1224.85 948.938 1224.14 z" />
+<path fill="#C88A2B" d="M 1003.11 755.722 C 1062.36 748.461 1116.29 790.595 1123.58 849.844 C 1130.86 909.094 1088.75 963.039 1029.51 970.352 C 970.224 977.67 916.238 935.529 908.946 876.241 C 901.655 816.954 943.821 762.987 1003.11 755.722 z" />
+</g>
+<text x="131" y="858" font-family="'Instrument Sans', 'IBM Plex Sans', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="20" font-weight="700" letter-spacing="-0.4" fill="#12151C">Picasso warp pg</text>
 </svg>
