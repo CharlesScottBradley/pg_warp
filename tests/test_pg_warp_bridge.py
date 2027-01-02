@@ -443,7 +443,7 @@ def test_arrow_large_utf8_attnotnull_and_short_numeric_decimal(pg: EphemeralPG):
 
     # Verify status reports version 0.6.0
     st = json.loads(pg.query_rows("SELECT warp.status();")[0])
-    assert st["version"] == "0.12.0", f"Expected version 0.12.0, got {st}"
+    assert st["version"] == "0.13.0", f"Expected version 0.13.0, got {st}"
     assert st["min_cost"] == 0.0, f"Expected min_cost=0.0 in bridge test cluster, got {st}"
 
     print("  [PASS] v0.2 Arrow large_utf8 ('U'), attnotnull fast path, reltuples pre-sizing, short-NUMERIC DECIMAL128")

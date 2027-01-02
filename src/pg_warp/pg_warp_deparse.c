@@ -85,6 +85,7 @@ typedef struct DeparseScope
     int                  n_rtis;
     char               **rti_alias;     /* globally unique: t1, t2, ... */
     char               **rti_mirror;    /* non-NULL for RTE_RELATION (mirror or __pg_heap_<oid>) */
+    PgWarpMirrorInfo   **rti_mirror_info; /* non-NULL for mirrored RTE_RELATION with column subset */
     PgWarpHybridRel    **rti_hybrid;    /* non-NULL when RTE_RELATION is an unmirrored hybrid heap rel */
     char               **rti_cte_emit;  /* non-NULL for RTE_CTE */
     Node               **rti_unnest_arg;/* non-NULL for RTE_FUNCTION unnest(arg) */
@@ -1602,6 +1603,24 @@ deparse_const_impl(DeparseCtx *ctx, Const *c, bool prefer_midnight_date)
 }
 
 static bool
+check_mirrored_attnum(DeparseCtx *ctx, DeparseScope *sc, Index varno, AttrNumber attnum, const char *attname)
+{
+    if (!sc || !sc->rti_mirror_info || varno < 1 || (int) varno > sc->n_rtis)
+        return true;
+    const PgWarpMirrorInfo *mi = sc->rti_mirror_info[varno];
+    if (!mi || !mi->has_col_subset)
+        return true;
+    if (!pg_warp_col_bitmap_test(mi->col_bitmap, attnum))
+    {
+        deparse_set_decline(ctx, PG_WARP_DECLINE_NOT_MIRRORED,
+                            "column '%s' is not included in selective mirror '%s'",
+                            attname ? attname : "?", mi->mirror_name);
+        return false;
+    }
+    return true;
+}
+
+static bool
 deparse_var(DeparseCtx *ctx, DeparseScope *scope, Var *v)
 {
     if (v->varattno <= 0)
@@ -1633,6 +1652,11 @@ deparse_var(DeparseCtx *ctx, DeparseScope *scope, Var *v)
         char *attname = get_attname(rte->relid, v->varattno, true);
         if (!attname)
             return false;
+        if (!check_mirrored_attnum(ctx, sc, v->varno, v->varattno, attname))
+        {
+            pfree(attname);
+            return false;
+        }
         if (sc->rti_hybrid && sc->rti_hybrid[v->varno] != NULL)
         {
             PgWarpHybridRel *hr = sc->rti_hybrid[v->varno];
@@ -1722,6 +1746,11 @@ deparse_jsonb_operand(DeparseCtx *ctx, DeparseScope *scope, Node *node, bool all
         char *attname = get_attname(rte->relid, v->varattno, true);
         if (!attname)
             return false;
+        if (!check_mirrored_attnum(ctx, sc, v->varno, v->varattno, attname))
+        {
+            pfree(attname);
+            return false;
+        }
         if (sc->rti_hybrid && sc->rti_hybrid[v->varno] != NULL)
         {
             PgWarpHybridRel *hr = sc->rti_hybrid[v->varno];
@@ -1904,6 +1933,11 @@ deparse_jsonb_extract_text(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op)
     char *attname = get_attname(rte->relid, v->varattno, true);
     if (!attname)
         return false;
+    if (!check_mirrored_attnum(ctx, sc, v->varno, v->varattno, attname))
+    {
+        pfree(attname);
+        return false;
+    }
 
     if (sc->rti_hybrid && sc->rti_hybrid[v->varno] != NULL)
     {
@@ -5570,6 +5604,7 @@ deparse_query_node(
     {
         scope.rti_alias = (char **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(char *));
         scope.rti_mirror = (char **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(char *));
+        scope.rti_mirror_info = (PgWarpMirrorInfo **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(PgWarpMirrorInfo *));
         scope.rti_hybrid = (PgWarpHybridRel **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(PgWarpHybridRel *));
         scope.rti_cte_emit = (char **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(char *));
         scope.rti_unnest_arg = (Node **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(Node *));
@@ -5879,6 +5914,12 @@ deparse_query_node(
 
             scope.rti_alias[rti] = psprintf("t%d", ++ctx->next_alias_id);
             scope.rti_mirror[rti] = pstrdup(mi.mirror_name);
+            if (mi.has_col_subset)
+            {
+                PgWarpMirrorInfo *copy = (PgWarpMirrorInfo *) palloc(sizeof(PgWarpMirrorInfo));
+                *copy = mi;
+                scope.rti_mirror_info[rti] = copy;
+            }
 
             if (!list_member_oid(ctx->mirror_oids, rte->relid))
             {
@@ -6408,6 +6449,12 @@ relopt_bind_join_node(DeparseCtx *ctx, DeparseScope *scope, const PgWarpJoinNode
     {
         scope->rti_alias[rti] = psprintf("t%d", ++ctx->next_alias_id);
         scope->rti_mirror[rti] = pstrdup(mi.mirror_name);
+        if (mi.has_col_subset && scope->rti_mirror_info)
+        {
+            PgWarpMirrorInfo *copy = (PgWarpMirrorInfo *) palloc(sizeof(PgWarpMirrorInfo));
+            *copy = mi;
+            scope->rti_mirror_info[rti] = copy;
+        }
     }
 
     if (!list_member_oid(ctx->mirror_oids, rte->relid))
@@ -6668,6 +6715,7 @@ pg_warp_deparse_relopt(
 
     scope.rti_alias = (char **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(char *));
     scope.rti_mirror = (char **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(char *));
+    scope.rti_mirror_info = (PgWarpMirrorInfo **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(PgWarpMirrorInfo *));
     scope.rti_hybrid = (PgWarpHybridRel **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(PgWarpHybridRel *));
     scope.rti_cte_emit = (char **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(char *));
     scope.rti_unnest_arg = (Node **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(Node *));

@@ -2,6 +2,26 @@
 
 All notable changes to `pg_warp` are documented in this file.
 
+## [0.13.0] - 2027-01-02
+
+### Wave 4: `WarpDB v2.9.0` Spill Alignment, Selective Column Mirrors, Mirror Disk Budgets, Physical Hot Standby HA, and Hardened Cloud Remote I/O
+- **Runtime Alignment & Additive C ABI v2 (`deps.env`, `include/warpdb_c.h`, `pg_warp.control`, `META.json`, `Makefile`, `docker/Dockerfile`, `sql/pg_warp--{0.12.0--0.13.0,0.13.0}.sql`):**
+  - Rolled `deps.env` programmatically to `WARPDB_VERSION="v2.9.0"` with verified SHA-256 digests across `darwin-arm64`, `linux-aarch64`, and `linux-x86_64`, preserving `WARPDB_C_ABI_VERSION == 2` and zero hard link dependencies (`otool -L` / `ldd`).
+  - Wired additive `warpdb_capabilities()` bits 17 through 19 (`0xFFFFF`: `WARPDB_CAP_SPILL_V2`, `WARPDB_CAP_CLOUD_WRITE`, `WARPDB_CAP_ICEBERG_REST`) and optional `dlsym` resolution for `warpdb_set_allow_remote_io()`, `warpdb_get_allow_remote_io()`, `warpdb_set_secret()`, `warpdb_drop_secret()`, and `warpdb_export_iceberg()`.
+- **Selective Column Mirrors & Mirror Disk Budgets (`src/pg_warp/{pg_warp_internal.h,pg_warp_init.c,pg_warp_shmem.c,pg_warp_arrow.c,pg_warp_catalog.c,pg_warp_sync.c,pg_warp_deparse.c,pg_warp_srf.c}`):**
+  - Extended `warp.mirrors` with `columns text[]` and `disk_bytes bigint DEFAULT 0`, and extended `warp.warpdb_sync(rel, mirror_name, full_resync, columns => ...)` with automatic primary-key column inclusion so incremental sync works seamlessly on selective mirrors across both logical and replica sync modes.
+  - Added a compact 1,664-bit per-mirror column bitmap (`uint64 col_bitmap[26]`) in shared memory and `PgWarpMirrorInfo` checked in O(1) inside `pg_warp_deparse.c` (`check_mirrored_attnum`) so queries referencing unmirrored columns decline cleanly to native PostgreSQL.
+  - Added `pg_warp.max_mirror_disk_gb` (`PGC_SIGHUP`, default `0` = unlimited), recursive `O_NOFOLLOW` mirror disk accounting (`pg_warp_dir_disk_bytes()`), `ERRCODE_DISK_FULL` enforcement before catalog commit (leaving zero orphan staged directories and preserving existing mirrors), `mirror_disk_bytes` in `warp.stats()` (10th column), and `mirror_disk_bytes` / `max_mirror_disk_gb` in `warp.status()`.
+- **Physical Hot Standby Read-Replica HA (`src/pg_warp/{pg_warp_catalog.c,pg_warp_sync.c,pg_warp_init.c}`):**
+  - Switched `pg_warp_sync` BackgroundWorker startup from `BgWorkerStart_RecoveryFinished` to `BgWorkerStart_ConsistentState` with automatic recovery-to-primary promotion handling.
+  - Added zero-catalog-write standby synchronization (`pg_warp_sync_standby_mirror()`): reads replicated `warp.mirrors` read-only, builds local standby `.warpdb` mirror generations (`standby_rel_<oid>_g<N>`), persists local state atomically in `$PGDATA/pg_warpdb/db_<oid>/standby_state.json`, and verifies MVCC freshness via `synced_lsn >= GetXLogReplayRecPtr(NULL)` (or bounded `max_staleness_ms`).
+- **Hardened Cloud Remote I/O & Writable Iceberg v2 (`src/pg_warp/{pg_warp_init.c,pg_warp_catalog.c,pg_warp_srf.c}`):**
+  - Added superuser-only `pg_warp.allow_remote_io` (`PGC_SUSET`, default `off`, separate from `pg_warp.allow_local_io` so WarpDB SSRF loopback/private-IP blocking stays active when `allow_local_io = off`).
+  - Added superuser-only session-scoped `warp.create_secret(name, type, options jsonb)` and `warp.drop_secret(name)` (scrubbing serialized credential buffers immediately and never emitting secrets into `warp.status()` or `warp.stats()`).
+  - Enabled `s3://`, `r2://`, `gs://`, `http://`, `https://`, `rest+http://`, and `rest+https://` URIs in `warp.read_parquet()`, `warp.read_iceberg()`, `warp.read_delta()`, `warp.export_parquet()`, and new `warp.export_iceberg(query_sql, table_uri)` while blocking unknown URI schemes and local `$PGDATA` writes.
+- **Verification (`tests/test_v0_13_ha_selective_and_remote_io.py`, `docs/V0_13_VERDICT.md`, `.github/workflows/{ci,release}.yml`):**
+  - Verified `16/16` suites on macOS PG 18.6 and ARM64 Linux Docker PG 16, 17, and 18 + PG 18 `UBSan` (`0` warnings under `-Wall -Wextra -Werror`, `0` sanitizer findings, zero hard link dependencies), including a real streaming `pg_basebackup -R` primary-to-hot-standby cluster with live WAL catch-up.
+
 ## [0.12.0] - 2027-01-02
 
 ### Wave 3: Two-Tier Subtree `CustomPath` Pushdown and Standalone `warpjit` Wave 6

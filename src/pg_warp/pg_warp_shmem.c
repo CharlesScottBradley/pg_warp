@@ -64,8 +64,11 @@ typedef struct PgWarpMirrorSlot
     int64      schema_hash;
     int64      wal_rows;
     int64      deleted_rows;
+    int64      disk_bytes;
     uint64     synced_fxid;
     uint32     flags;
+    bool       has_col_subset;
+    uint64     col_bitmap[PG_WARP_COL_BITMAP_WORDS];
 } PgWarpMirrorSlot;
 
 typedef struct PgWarpShmemPartEntry
@@ -303,7 +306,10 @@ pg_warp_shmem_upsert_mirror(
         s->schema_hash = info->schema_hash;
         s->wal_rows = info->wal_rows;
         s->deleted_rows = info->deleted_rows;
+        s->disk_bytes = info->disk_bytes;
         s->synced_fxid = info->synced_fxid;
+        s->has_col_subset = info->has_col_subset;
+        memcpy(s->col_bitmap, info->col_bitmap, sizeof(s->col_bitmap));
         /* A freshly allocated/evicted slot populated by an incremental delta sync
          * cannot assert ALL_ASCII because only the delta rows were inspected. */
         s->flags = advance_synced_only ? (info->flags & ~PG_WARP_FLAG_ALL_ASCII) : info->flags;
@@ -369,6 +375,13 @@ pg_warp_shmem_upsert_mirror(
     s->schema_hash = info->schema_hash;
     s->wal_rows = info->wal_rows;
     s->deleted_rows = info->deleted_rows;
+    if (info->disk_bytes > 0 || !advance_synced_only)
+        s->disk_bytes = info->disk_bytes;
+    if (!advance_synced_only)
+    {
+        s->has_col_subset = info->has_col_subset;
+        memcpy(s->col_bitmap, info->col_bitmap, sizeof(s->col_bitmap));
+    }
 
     if (info->synced_fxid > s->synced_fxid)
         s->synced_fxid = info->synced_fxid;
@@ -444,12 +457,37 @@ pg_warp_shmem_lookup_mirror(Oid dbid, Oid relid, PgWarpMirrorInfo *out)
     out->schema_hash = s->schema_hash;
     out->wal_rows = s->wal_rows;
     out->deleted_rows = s->deleted_rows;
+    out->disk_bytes = s->disk_bytes;
     out->synced_fxid = s->synced_fxid;
     out->flags = s->flags;
+    out->has_col_subset = s->has_col_subset;
+    memcpy(out->col_bitmap, s->col_bitmap, sizeof(out->col_bitmap));
     out->needs_full_resync = (s->flags & PG_WARP_FLAG_NEEDS_FULL_RESYNC) != 0;
 
     LWLockRelease(g_shmem->lock);
     return true;
+}
+
+int64
+pg_warp_shmem_total_disk_bytes(Oid dbid, Oid exclude_relid)
+{
+    if (!g_shmem || !OidIsValid(dbid))
+        return 0;
+
+    int64 total = 0;
+    LWLockAcquire(g_shmem->lock, LW_SHARED);
+    for (int i = 0; i < PG_WARP_MAX_MIRRORS; i++)
+    {
+        const PgWarpMirrorSlot *s = &g_shmem->slots[i];
+        if (!s->in_use || s->tombstone || s->dbid != dbid)
+            continue;
+        if (OidIsValid(exclude_relid) && s->relid == exclude_relid)
+            continue;
+        if (s->disk_bytes > 0)
+            total += s->disk_bytes;
+    }
+    LWLockRelease(g_shmem->lock);
+    return total;
 }
 
 static Oid

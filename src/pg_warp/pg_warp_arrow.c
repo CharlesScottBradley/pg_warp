@@ -2190,6 +2190,8 @@ pg_warp_arrow_batch_has_non_ascii(const PgWarpArrowBatchBuilder *b)
 bool
 pg_warp_arrow_scan_relation_snapshot(
     Relation            rel,
+    const int          *att_indices,
+    int                 n_att_indices,
     Snapshot            snap,
     struct ArrowSchema *out_schema,
     struct ArrowArray  *out_array,
@@ -2210,7 +2212,7 @@ pg_warp_arrow_scan_relation_snapshot(
     }
 
     PgWarpArrowBatchBuilder *b = pg_warp_arrow_batch_create(
-        tupdesc, NULL, 0, NULL, est_rows, err_buf, err_sz);
+        tupdesc, att_indices, n_att_indices, NULL, est_rows, err_buf, err_sz);
     if (!b)
         return false;
 
@@ -2320,6 +2322,8 @@ pg_warp_arrow_scan_partitioned_snapshot(
     Relation            parent_rel,
     const Oid          *leaves,
     int                 n_leaves,
+    const int          *att_indices,
+    int                 n_att_indices,
     Snapshot            snap,
     struct ArrowSchema *out_schema,
     struct ArrowArray  *out_array,
@@ -2358,7 +2362,7 @@ pg_warp_arrow_scan_partitioned_snapshot(
     }
 
     PgWarpArrowBatchBuilder *b = pg_warp_arrow_batch_create(
-        parent_desc, NULL, 0, NULL, est_rows, err_buf, err_sz);
+        parent_desc, att_indices, n_att_indices, NULL, est_rows, err_buf, err_sz);
     if (!b)
         return false;
 
@@ -2400,7 +2404,7 @@ pg_warp_arrow_scan_relation(
     size_t              err_sz)
 {
     return pg_warp_arrow_scan_relation_snapshot(
-        rel, GetActiveSnapshot(), out_schema, out_array, out_rows, NULL, err_buf, err_sz);
+        rel, NULL, 0, GetActiveSnapshot(), out_schema, out_array, out_rows, NULL, err_buf, err_sz);
 }
 
 /* Build a zero-extraction 1-column int32 Arrow table of length n_rows (for COUNT(*) over hybrid tables) */

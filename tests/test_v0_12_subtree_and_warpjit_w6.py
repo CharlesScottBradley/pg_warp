@@ -203,7 +203,7 @@ def run_subtree_pushdown_tests(build_dir: Path) -> int:
         ver = pg.query_rows("SELECT extversion FROM pg_extension WHERE extname = 'pg_warp';")[0]
         assert ver == "0.12.0", f"Expected 0.12.0, got {ver}"
         st = json.loads(pg.query_rows("SELECT warp.status()::text;")[0])
-        assert st["version"] == "0.12.0", st
+        assert st["version"] == "0.13.0", st
 
         # 2. Build mirrored fact/dim tables + PL/pgSQL UDFs + RLS table
         pg.psql(

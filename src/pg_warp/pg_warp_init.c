@@ -10,6 +10,7 @@
 #include "pg_warp_internal.h"
 
 #include "access/xact.h"
+#include "access/xlog.h"
 #include "catalog/objectaccess.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_extension.h"
@@ -32,6 +33,8 @@ bool   pg_warp_guc_accelerate = false;
 double pg_warp_guc_min_cost = 100.0;
 bool   pg_warp_guc_allow_cpp_udf = false;
 bool   pg_warp_guc_allow_local_io = false;
+bool   pg_warp_guc_allow_remote_io = false;
+double pg_warp_guc_max_mirror_disk_gb = 0.0;
 bool   pg_warp_guc_zygote = true;
 int    pg_warp_guc_zygote_cache_size = 512;
 int    pg_warp_guc_threads = 0;
@@ -304,6 +307,32 @@ _PG_init(void)
         &pg_warp_guc_allow_local_io,
         false,
         PGC_SUSET,
+        0,
+        NULL,
+        NULL,
+        NULL);
+
+    DefineCustomBoolVariable(
+        "pg_warp.allow_remote_io",
+        "Allow superuser WarpDB lakehouse queries to access remote S3/R2/GCS/HTTP/Iceberg-REST URIs.",
+        NULL,
+        &pg_warp_guc_allow_remote_io,
+        false,
+        PGC_SUSET,
+        0,
+        NULL,
+        NULL,
+        NULL);
+
+    DefineCustomRealVariable(
+        "pg_warp.max_mirror_disk_gb",
+        "Maximum total on-disk columnar mirror budget per database in GB (0 = unlimited).",
+        NULL,
+        &pg_warp_guc_max_mirror_disk_gb,
+        0.0,
+        0.0,
+        1e6,
+        PGC_SIGHUP,
         0,
         NULL,
         NULL,
@@ -672,17 +701,23 @@ pg_warp_status(PG_FUNCTION_ARGS)
     Datum            res;
 
     Oid              pgvec_oid = pg_warp_get_pgvector_oid();
+    int64            mirror_disk_bytes = pg_warp_total_mirror_disk_bytes(InvalidOid);
+    bool             in_recovery = RecoveryInProgress();
 
     initStringInfo(&buf);
     appendStringInfo(&buf,
-        "{\"version\":\"0.12.0\","
+        "{\"version\":\"0.13.0\","
         "\"libwarpdb_available\":%s,"
         "\"warpdb_abi_version\":%u,"
         "\"warpdb_capabilities\":%llu,"
         "\"cuda_jit_capable\":%s,"
         "\"ptx_socket_capable\":%s,"
         "\"ivfpq_ann_capable\":%s,"
+        "\"spill_v2_capable\":%s,"
+        "\"cloud_write_capable\":%s,"
+        "\"iceberg_rest_capable\":%s,"
         "\"pgvector_oid\":%u,"
+        "\"in_recovery\":%s,"
         "\"zygote_socket_active\":%s,"
         "\"shmem_active\":%s,"
         "\"logical_wal_available\":%s,"
@@ -695,7 +730,11 @@ pg_warp_status(PG_FUNCTION_ARGS)
         (api && api->available && (api->capabilities & WARPDB_CAP_CUDA_JIT) != 0ULL) ? "true" : "false",
         (api && api->available && (api->capabilities & WARPDB_CAP_PTX_SOCKET) != 0ULL) ? "true" : "false",
         (api && api->available && (api->capabilities & WARPDB_CAP_IVFPQ_ANN) != 0ULL) ? "true" : "false",
+        (api && api->available && (api->capabilities & WARPDB_CAP_SPILL_V2) != 0ULL) ? "true" : "false",
+        (api && api->available && (api->capabilities & WARPDB_CAP_CLOUD_WRITE) != 0ULL) ? "true" : "false",
+        (api && api->available && (api->capabilities & WARPDB_CAP_ICEBERG_REST) != 0ULL) ? "true" : "false",
         (unsigned) pgvec_oid,
+        in_recovery ? "true" : "false",
         zygote_ok ? "true" : "false",
         shmem_ok ? "true" : "false",
         logical_ok ? "true" : "false",
@@ -719,6 +758,9 @@ pg_warp_status(PG_FUNCTION_ARGS)
         "\"max_concurrent_queries\":%d,"
         "\"allow_cpp_udf\":%s,"
         "\"allow_local_io\":%s,"
+        "\"allow_remote_io\":%s,"
+        "\"max_mirror_disk_gb\":%.6f,"
+        "\"mirror_disk_bytes\":%lld,"
         "\"threads\":%d,"
         "\"gpu\":",
         pg_warp_guc_max_staleness_ms,
@@ -730,6 +772,9 @@ pg_warp_status(PG_FUNCTION_ARGS)
         pg_warp_guc_max_concurrent_queries,
         pg_warp_guc_allow_cpp_udf ? "true" : "false",
         pg_warp_guc_allow_local_io ? "true" : "false",
+        pg_warp_guc_allow_remote_io ? "true" : "false",
+        pg_warp_guc_max_mirror_disk_gb,
+        (long long) mirror_disk_bytes,
         pg_warp_guc_threads);
     pg_warp_append_json_str(&buf, (pg_warp_guc_gpu && pg_warp_guc_gpu[0]) ? pg_warp_guc_gpu : "auto");
     appendStringInfo(&buf,

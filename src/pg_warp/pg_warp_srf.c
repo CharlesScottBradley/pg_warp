@@ -391,8 +391,8 @@ pg_warp_stats_srf(PG_FUNCTION_ARGS)
 {
     ReturnSetInfo      *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
     PgWarpStatsSnapshot snap;
-    Datum               values[9];
-    bool                nulls[9];
+    Datum               values[10];
+    bool                nulls[10];
 
     InitMaterializedSRF(fcinfo, 0);
     pg_warp_stats_snapshot(&snap);
@@ -408,6 +408,8 @@ pg_warp_stats_srf(PG_FUNCTION_ARGS)
     values[7] = Int64GetDatum((int64) snap.total_spilled_bytes);
     if (rsinfo->setDesc->natts >= 9)
         values[8] = Int64GetDatum((int64) snap.gpu_queries);
+    if (rsinfo->setDesc->natts >= 10)
+        values[9] = Int64GetDatum(pg_warp_total_mirror_disk_bytes(InvalidOid));
 
     tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
     return (Datum) 0;
@@ -474,15 +476,23 @@ path_equals_or_inside(const char *path, const char *root)
     return (path[rlen] == '\0' || path[rlen] == '/');
 }
 
-static void
-validate_lakehouse_path(const char *path, bool is_write, const char *fn_name)
+static bool
+is_allowed_remote_uri(const char *path)
 {
-    if (!pg_warp_guc_allow_local_io)
-        ereport(ERROR,
-                (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-                 errmsg("permission denied: pg_warp.allow_local_io is off"),
-                 errhint("Set pg_warp.allow_local_io = on as superuser to call warp.%s().", fn_name)));
+    if (!path)
+        return false;
+    return strncmp(path, "s3://", 5) == 0 ||
+           strncmp(path, "r2://", 5) == 0 ||
+           strncmp(path, "gs://", 5) == 0 ||
+           strncmp(path, "http://", 7) == 0 ||
+           strncmp(path, "https://", 8) == 0 ||
+           strncmp(path, "rest+http://", 12) == 0 ||
+           strncmp(path, "rest+https://", 13) == 0;
+}
 
+static void
+validate_lakehouse_path_ex(const char *path, bool is_write, bool allow_dir_target, const char *fn_name)
+{
     if (!path || path[0] == '\0')
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -503,9 +513,36 @@ validate_lakehouse_path(const char *path, bool is_write, const char *fn_name)
     }
 
     if (strstr(path, "://") != NULL)
+    {
+        if (!is_allowed_remote_uri(path))
+            ereport(ERROR,
+                    (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                     errmsg("pg_warp: remote URI scheme is not permitted in warp.%s()", fn_name)));
+        if (!pg_warp_guc_allow_remote_io)
+            ereport(ERROR,
+                    (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                     errmsg("permission denied: pg_warp.allow_remote_io is off"),
+                     errhint("Set pg_warp.allow_remote_io = on as superuser to access remote URIs in warp.%s().", fn_name)));
+        const char *after = strstr(path, "://") + 3;
+        if (!after[0] || isspace((unsigned char) after[0]))
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                     errmsg("pg_warp: invalid remote URI in warp.%s()", fn_name)));
+        for (const unsigned char *p = (const unsigned char *) path; *p; p++)
+        {
+            if (isspace(*p))
+                ereport(ERROR,
+                        (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                         errmsg("pg_warp: whitespace is forbidden in remote URI in warp.%s()", fn_name)));
+        }
+        return;
+    }
+
+    if (!pg_warp_guc_allow_local_io)
         ereport(ERROR,
                 (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-                 errmsg("pg_warp: remote URIs are not permitted in warp.%s()", fn_name)));
+                 errmsg("permission denied: pg_warp.allow_local_io is off"),
+                 errhint("Set pg_warp.allow_local_io = on as superuser to call warp.%s().", fn_name)));
 
     if (strstr(path, "//") != NULL)
         ereport(ERROR,
@@ -534,7 +571,7 @@ validate_lakehouse_path(const char *path, bool is_write, const char *fn_name)
                     (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                      errmsg("pg_warp: write path must not end with '/' in warp.%s()", fn_name)));
 
-        /* Reject existing non-regular write targets (symlinks, FIFOs, dirs, sockets, devices) */
+        /* Reject existing symlinks and unexpected file kinds */
         struct stat st;
         if (lstat(path, &st) == 0)
         {
@@ -542,10 +579,19 @@ validate_lakehouse_path(const char *path, bool is_write, const char *fn_name)
                 ereport(ERROR,
                         (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
                          errmsg("pg_warp: refusing to overwrite symbolic link in warp.%s()", fn_name)));
-            if (!S_ISREG(st.st_mode))
+            if (allow_dir_target)
+            {
+                if (!S_ISDIR(st.st_mode))
+                    ereport(ERROR,
+                            (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                             errmsg("pg_warp: target path must be a directory in warp.%s()", fn_name)));
+            }
+            else if (!S_ISREG(st.st_mode))
+            {
                 ereport(ERROR,
                         (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
                          errmsg("pg_warp: refusing to write to non-regular file target in warp.%s()", fn_name)));
+            }
         }
         else if (errno != ENOENT)
         {
@@ -601,6 +647,12 @@ validate_lakehouse_path(const char *path, bool is_write, const char *fn_name)
                     (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
                      errmsg("pg_warp: refusing to follow symbolic link in warp.%s()", fn_name)));
     }
+}
+
+static void
+validate_lakehouse_path(const char *path, bool is_write, const char *fn_name)
+{
+    validate_lakehouse_path_ex(path, is_write, false, fn_name);
 }
 
 /*
@@ -873,4 +925,161 @@ pg_warp_export_parquet(PG_FUNCTION_ARGS)
     }
 
     PG_RETURN_INT64((int64) exported_rows);
+}
+
+PG_FUNCTION_INFO_V1(pg_warp_export_iceberg);
+Datum
+pg_warp_export_iceberg(PG_FUNCTION_ARGS)
+{
+    require_superuser_for_warpdb_sql("export_iceberg");
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
+        ereport(ERROR,
+                (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                 errmsg("pg_warp: query_sql and table_uri must not be NULL in warp.export_iceberg()")));
+
+    char *query_sql = text_to_cstring(PG_GETARG_TEXT_PP(0));
+    char *table_uri = text_to_cstring(PG_GETARG_TEXT_PP(1));
+    validate_lakehouse_path_ex(table_uri, true, true, "export_iceberg");
+
+    size_t qlen = strlen(query_sql);
+    while (qlen > 0 && isspace((unsigned char) query_sql[qlen - 1]))
+        query_sql[--qlen] = '\0';
+    if (qlen > 0 && query_sql[qlen - 1] == ';')
+    {
+        query_sql[--qlen] = '\0';
+        while (qlen > 0 && isspace((unsigned char) query_sql[qlen - 1]))
+            query_sql[--qlen] = '\0';
+    }
+    if (qlen == 0)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("pg_warp: query_sql must not be empty in warp.export_iceberg()")));
+
+    validate_export_select_sql(query_sql);
+
+    const WarpdbApi  *api = pg_warp_get_warpdb_api();
+    warpdb_session_t *sess = pg_warp_get_session(true);
+    if (!api || !api->export_iceberg_fn)
+    {
+        pfree(query_sql);
+        pfree(table_uri);
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("pg_warp: warp.export_iceberg() requires WarpDB v2.9.0+ (warpdb_export_iceberg C ABI)")));
+    }
+
+    pg_warp_sync_all_fresh_mirrors_in_session(sess);
+
+    int64_t snap_id = 0;
+    int32_t rc = pg_warp_execute_cancellable_export_iceberg(sess, query_sql, table_uri, &snap_id);
+    pfree(query_sql);
+    pfree(table_uri);
+
+    if (rc != 0)
+    {
+        ereport(ERROR,
+                (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
+                 errmsg("pg_warp: warp.export_iceberg() failed: %s",
+                        api->last_error_fn ? api->last_error_fn() : "unknown")));
+    }
+
+    PG_RETURN_INT64((int64) snap_id);
+}
+
+PG_FUNCTION_INFO_V1(pg_warp_create_secret);
+Datum
+pg_warp_create_secret(PG_FUNCTION_ARGS)
+{
+    require_superuser_for_warpdb_sql("create_secret");
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
+        ereport(ERROR,
+                (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                 errmsg("pg_warp: name, type, and options must not be NULL in warp.create_secret()")));
+
+    char *name = text_to_cstring(PG_GETARG_TEXT_PP(0));
+    char *type = text_to_cstring(PG_GETARG_TEXT_PP(1));
+    char *opts_json = DatumGetCString(DirectFunctionCall1(jsonb_out, PG_GETARG_DATUM(2)));
+
+    if (!pg_warp_valid_mirror_name(name))
+    {
+        pfree(name);
+        pfree(type);
+        pfree(opts_json);
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("pg_warp: invalid secret name (must start with ASCII letter and use [A-Za-z0-9_])")));
+    }
+
+    if (strcmp(type, "s3") != 0 && strcmp(type, "r2") != 0 &&
+        strcmp(type, "gcs") != 0 && strcmp(type, "http") != 0 &&
+        strcmp(type, "iceberg_rest") != 0)
+    {
+        pfree(name);
+        pfree(type);
+        pfree(opts_json);
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("pg_warp: secret type must be one of: s3, r2, gcs, http, iceberg_rest")));
+    }
+
+    const WarpdbApi  *api = pg_warp_get_warpdb_api();
+    warpdb_session_t *sess = pg_warp_get_session(true);
+    if (!api || !api->set_secret_fn)
+    {
+        pfree(name);
+        pfree(type);
+        pfree(opts_json);
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("pg_warp: warp.create_secret() requires WarpDB v2.9.0+ (warpdb_set_secret C ABI)")));
+    }
+
+    int32_t rc = api->set_secret_fn(sess, name, type, opts_json);
+    /* Scrub serialized secret options from backend memory promptly */
+    memset(opts_json, 0, strlen(opts_json));
+    pfree(name);
+    pfree(type);
+    pfree(opts_json);
+
+    if (rc != 0)
+    {
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("pg_warp: warp.create_secret() failed: %s",
+                        api->last_error_fn ? api->last_error_fn() : "unknown")));
+    }
+
+    PG_RETURN_BOOL(true);
+}
+
+PG_FUNCTION_INFO_V1(pg_warp_drop_secret);
+Datum
+pg_warp_drop_secret(PG_FUNCTION_ARGS)
+{
+    require_superuser_for_warpdb_sql("drop_secret");
+    if (PG_ARGISNULL(0))
+        PG_RETURN_BOOL(false);
+
+    char *name = text_to_cstring(PG_GETARG_TEXT_PP(0));
+    if (!pg_warp_valid_mirror_name(name))
+    {
+        pfree(name);
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("pg_warp: invalid secret name in warp.drop_secret()")));
+    }
+
+    const WarpdbApi  *api = pg_warp_get_warpdb_api();
+    warpdb_session_t *sess = pg_warp_get_session(true);
+    if (!api || !api->drop_secret_fn)
+    {
+        pfree(name);
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("pg_warp: warp.drop_secret() requires WarpDB v2.9.0+ (warpdb_drop_secret C ABI)")));
+    }
+
+    int32_t rc = api->drop_secret_fn(sess, name);
+    pfree(name);
+    PG_RETURN_BOOL(rc == 0);
 }

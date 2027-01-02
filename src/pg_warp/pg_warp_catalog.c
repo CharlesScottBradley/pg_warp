@@ -20,6 +20,7 @@
 #include "access/transam.h"
 #include "access/xact.h"
 #include "access/xlog.h"
+#include "access/xlogrecovery.h"
 #include "catalog/namespace.h"
 #include "catalog/partition.h"
 #include "catalog/pg_authid.h"
@@ -58,6 +59,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/file.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -983,6 +985,58 @@ pg_warp_execute_cancellable_export(
     return rc;
 }
 
+int32_t
+pg_warp_execute_cancellable_export_iceberg(
+    warpdb_session_t *sess,
+    const char       *select_sql,
+    const char       *table_uri,
+    int64_t          *out_snapshot_id)
+{
+    const WarpdbApi *api = pg_warp_get_warpdb_api();
+    if (!sess || !api || !api->export_iceberg_fn)
+        return -1;
+
+    CHECK_FOR_INTERRUPTS();
+    pg_warp_ensure_cancel_watcher();
+
+    bool             watching = (g_cancel_thread_started && g_cancel_thread_pid == getpid() && api->cancel_fn != NULL);
+    volatile int32_t rc = -1;
+
+    if (watching)
+    {
+        pthread_mutex_lock(&g_cancel_mu);
+        g_cancel_sess = sess;
+        g_cancel_sent = false;
+        g_cancel_active = true;
+        pthread_cond_signal(&g_cancel_cv);
+        pthread_mutex_unlock(&g_cancel_mu);
+    }
+
+    PG_TRY();
+    {
+        rc = api->export_iceberg_fn(sess, select_sql, table_uri, out_snapshot_id);
+    }
+    PG_FINALLY();
+    {
+        if (watching)
+        {
+            pthread_mutex_lock(&g_cancel_mu);
+            g_cancel_active = false;
+            g_cancel_sess = NULL;
+            g_cancel_sent = false;
+            while (g_cancel_in_flight)
+                pthread_cond_wait(&g_cancel_done_cv, &g_cancel_mu);
+            pthread_mutex_unlock(&g_cancel_mu);
+        }
+    }
+    PG_END_TRY();
+
+    if (QueryCancelPending || ProcDiePending)
+        CHECK_FOR_INTERRUPTS();
+
+    return rc;
+}
+
 /* -------------------------------------------------------------------------
  * Optional runtime-dlopen libwarpdb loader & role/DB-isolated session
  * ------------------------------------------------------------------------- */
@@ -1022,6 +1076,14 @@ try_dlopen_warpdb(const char *path)
         dlsym(h, "warpdb_set_udf_policy");
     tmp.set_allow_local_io_fn = (int32_t (*)(warpdb_session_t *, int32_t))
         dlsym(h, "warpdb_set_allow_local_io");
+    tmp.set_allow_remote_io_fn = (int32_t (*)(warpdb_session_t *, int32_t))
+        dlsym(h, "warpdb_set_allow_remote_io");
+    tmp.get_allow_remote_io_fn = (int32_t (*)(warpdb_session_t *))
+        dlsym(h, "warpdb_get_allow_remote_io");
+    tmp.set_secret_fn = (int32_t (*)(warpdb_session_t *, const char *, const char *, const char *))
+        dlsym(h, "warpdb_set_secret");
+    tmp.drop_secret_fn = (int32_t (*)(warpdb_session_t *, const char *))
+        dlsym(h, "warpdb_drop_secret");
     tmp.set_memory_limit_fn = (int32_t (*)(warpdb_session_t *, uint64_t))
         dlsym(h, "warpdb_set_memory_limit");
     tmp.set_temp_dir_fn = (int32_t (*)(warpdb_session_t *, const char *))
@@ -1054,6 +1116,8 @@ try_dlopen_warpdb(const char *path)
         dlsym(h, "warpdb_execute");
     tmp.export_parquet_fn = (int32_t (*)(warpdb_session_t *, const char *, const char *, int64_t *))
         dlsym(h, "warpdb_export_parquet");
+    tmp.export_iceberg_fn = (int32_t (*)(warpdb_session_t *, const char *, const char *, int64_t *))
+        dlsym(h, "warpdb_export_iceberg");
     tmp.export_arrow_fn = (int32_t (*)(warpdb_result_t *, struct ArrowSchema *, struct ArrowArray *))
         dlsym(h, "warpdb_result_export_arrow");
     tmp.stats_json_fn = (const char *(*)(warpdb_result_t *))
@@ -1210,6 +1274,16 @@ enforce_session_policies(const WarpdbApi *api, warpdb_session_t *sess)
     if (api->set_allow_local_io_fn(sess, allow_io) != 0)
         ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
                         errmsg("pg_warp: failed to enforce WarpDB local I/O policy")));
+
+    /* Separate remote HTTP/S3/R2/GCS/Iceberg-REST policy (superuser-only, fail-closed) */
+    int allow_remote = (pg_warp_guc_allow_remote_io && superuser()) ? 1 : 0;
+    if (allow_remote && !api->set_allow_remote_io_fn)
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("pg_warp: pg_warp.allow_remote_io requires WarpDB v2.9.0+ (warpdb_set_allow_remote_io)")));
+    if (api->set_allow_remote_io_fn && api->set_allow_remote_io_fn(sess, allow_remote) != 0)
+        ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
+                        errmsg("pg_warp: failed to enforce WarpDB remote I/O policy")));
 
     const char *udf_pol = (pg_warp_guc_allow_cpp_udf && superuser()) ? "checked" : "off";
     if (api->set_udf_policy_fn(sess, udf_pol) != 0)
@@ -1667,6 +1741,432 @@ pg_warp_remove_db_dir(Oid dbid)
 }
 
 /* -------------------------------------------------------------------------
+ * Mirror disk-usage accounting, WAL LSN helper, and standby local state JSON
+ * ------------------------------------------------------------------------- */
+XLogRecPtr
+pg_warp_current_wal_lsn(void)
+{
+    return RecoveryInProgress() ? GetXLogReplayRecPtr(NULL) : GetXLogInsertRecPtr();
+}
+
+static int64
+dir_disk_bytes_fd_recursive(int parent_fd, const char *name, int depth)
+{
+    if (depth > 16)
+        return 0;
+
+    int dfd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dfd < 0)
+        return 0;
+
+    DIR *d = fdopendir(dfd);
+    if (!d)
+    {
+        close(dfd);
+        return 0;
+    }
+
+    int64          total = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL)
+    {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+            continue;
+        struct stat st;
+        if (fstatat(dfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode))
+            total += dir_disk_bytes_fd_recursive(dfd, ent->d_name, depth + 1);
+        else if (S_ISREG(st.st_mode) && st.st_size > 0)
+            total += (int64) st.st_size;
+    }
+
+    closedir(d);
+    return total;
+}
+
+int64
+pg_warp_dir_disk_bytes(const char *dir_path)
+{
+    if (!dir_path || !dir_path[0])
+        return 0;
+
+    const char *slash = strrchr(dir_path, '/');
+    if (!slash || slash == dir_path || !slash[1])
+        return 0;
+
+    size_t plen = (size_t) (slash - dir_path);
+    if (plen >= MAXPGPATH)
+        return 0;
+    char parent[MAXPGPATH];
+    memcpy(parent, dir_path, plen);
+    parent[plen] = '\0';
+
+    int pfd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (pfd < 0)
+        return 0;
+    int64 bytes = dir_disk_bytes_fd_recursive(pfd, slash + 1, 0);
+    close(pfd);
+    return bytes;
+}
+
+int64
+pg_warp_total_mirror_disk_bytes(Oid exclude_relid)
+{
+    if (pg_warp_shmem_available())
+        return pg_warp_shmem_total_disk_bytes(MyDatabaseId, exclude_relid);
+
+    Oid mirrors_oid = pg_warp_mirrors_table_oid();
+    if (!OidIsValid(mirrors_oid) || get_attnum(mirrors_oid, "disk_bytes") == InvalidAttrNumber)
+        return 0;
+
+    volatile int64 total = 0;
+    PgWarpSecCtx   sc;
+    pg_warp_sec_ctx_push(&sc);
+    PG_TRY();
+    {
+        if (SPI_connect() == SPI_OK_CONNECT)
+        {
+            int rc;
+            if (OidIsValid(exclude_relid))
+            {
+                Oid   at[1] = {OIDOID};
+                Datum av[1] = {ObjectIdGetDatum(exclude_relid)};
+                rc = SPI_execute_with_args(
+                    "SELECT COALESCE(SUM(disk_bytes), 0)::bigint FROM warp.mirrors WHERE relid <> $1",
+                    1, at, av, NULL, true, 1);
+            }
+            else
+            {
+                rc = SPI_execute(
+                    "SELECT COALESCE(SUM(disk_bytes), 0)::bigint FROM warp.mirrors",
+                    true, 1);
+            }
+            if (rc == SPI_OK_SELECT && SPI_processed == 1)
+            {
+                bool isnull = false;
+                total = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+            }
+            SPI_finish();
+        }
+    }
+    PG_FINALLY();
+    {
+        pg_warp_sec_ctx_pop(&sc);
+    }
+    PG_END_TRY();
+    return total;
+}
+
+/*
+ * Standby-local mirror state file: $PGDATA/pg_warpdb/db_<dboid>/standby_state.json
+ * Format: JSON array of flat objects (one per line) so read-replicas persist
+ * local mirror paths, synced LSNs, row counts, and disk bytes without writing
+ * to the read-only primary catalog.
+ */
+typedef struct StandbyStateEntry
+{
+    Oid        relid;
+    char       mirror_name[128];
+    char       dir_path[MAXPGPATH];
+    XLogRecPtr synced_lsn;
+    int64      row_count;
+    int64      schema_hash;
+    int64      disk_bytes;
+    int64      synced_at_us;
+    uint32     flags;
+} StandbyStateEntry;
+
+static bool
+standby_state_paths(char *json_path, size_t jsz, char *lock_path, size_t lsz)
+{
+    char db_dir[MAXPGPATH];
+    char cache_dir[MAXPGPATH];
+    if (!pg_warp_ensure_db_dir(db_dir, sizeof(db_dir), cache_dir, sizeof(cache_dir)))
+        return false;
+    int n1 = snprintf(json_path, jsz, "%s/standby_state.json", db_dir);
+    int n2 = snprintf(lock_path, lsz, "%s/.standby_state.lock", db_dir);
+    return (n1 > 0 && (size_t) n1 < jsz && n2 > 0 && (size_t) n2 < lsz);
+}
+
+static bool
+json_extract_u64_field(const char *obj, const char *key, uint64 *out)
+{
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\":", key);
+    const char *p = strstr(obj, pat);
+    if (!p)
+        return false;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (!isdigit((unsigned char) *p) && *p != '-')
+        return false;
+    char *end = NULL;
+    if (*p == '-')
+    {
+        long long sv = strtoll(p, &end, 10);
+        if (end == p)
+            return false;
+        *out = (uint64) sv;
+        return true;
+    }
+    unsigned long long uv = strtoull(p, &end, 10);
+    if (end == p)
+        return false;
+    *out = (uint64) uv;
+    return true;
+}
+
+static bool
+json_extract_str_field(const char *obj, const char *key, char *out, size_t out_sz)
+{
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+    const char *p = strstr(obj, pat);
+    if (!p)
+        return false;
+    p += strlen(pat);
+    size_t w = 0;
+    while (*p && *p != '"')
+    {
+        char ch = *p++;
+        if (ch == '\\' && *p)
+            ch = *p++;
+        if (w + 1 < out_sz)
+            out[w++] = ch;
+    }
+    if (*p != '"')
+        return false;
+    out[w] = '\0';
+    return true;
+}
+
+static int
+standby_read_entries_unlocked(const char *json_path, StandbyStateEntry *entries, int max_entries)
+{
+    FILE *fp = fopen(json_path, "r");
+    if (!fp)
+        return 0;
+
+    int  n = 0;
+    char line[4096];
+    while (n < max_entries && fgets(line, sizeof(line), fp) != NULL)
+    {
+        const char *lb = strchr(line, '{');
+        if (!lb)
+            continue;
+        StandbyStateEntry e;
+        memset(&e, 0, sizeof(e));
+        uint64 v = 0;
+        if (!json_extract_u64_field(lb, "relid", &v) || v == 0)
+            continue;
+        e.relid = (Oid) v;
+        (void) json_extract_str_field(lb, "mirror_name", e.mirror_name, sizeof(e.mirror_name));
+        (void) json_extract_str_field(lb, "dir_path", e.dir_path, sizeof(e.dir_path));
+        if (json_extract_u64_field(lb, "synced_lsn", &v))
+            e.synced_lsn = (XLogRecPtr) v;
+        if (json_extract_u64_field(lb, "row_count", &v))
+            e.row_count = (int64) v;
+        if (json_extract_u64_field(lb, "schema_hash", &v))
+            e.schema_hash = (int64) v;
+        if (json_extract_u64_field(lb, "disk_bytes", &v))
+            e.disk_bytes = (int64) v;
+        if (json_extract_u64_field(lb, "synced_at_us", &v))
+            e.synced_at_us = (int64) v;
+        if (json_extract_u64_field(lb, "flags", &v))
+            e.flags = (uint32) v;
+        entries[n++] = e;
+    }
+    fclose(fp);
+    return n;
+}
+
+static bool
+standby_write_entries_unlocked(const char *json_path, const StandbyStateEntry *entries, int n)
+{
+    char tmp_path[MAXPGPATH];
+    int  tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", json_path, (int) getpid());
+    if (tn <= 0 || (size_t) tn >= sizeof(tmp_path))
+        return false;
+
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        return false;
+    FILE *fp = fdopen(fd, "w");
+    if (!fp)
+    {
+        close(fd);
+        unlink(tmp_path);
+        return false;
+    }
+
+    fputs("[\n", fp);
+    for (int i = 0; i < n; i++)
+    {
+        StringInfoData row;
+        initStringInfo(&row);
+        appendStringInfo(&row, "  {\"relid\":%u,\"mirror_name\":", (unsigned) entries[i].relid);
+        pg_warp_append_json_str(&row, entries[i].mirror_name);
+        appendStringInfoString(&row, ",\"dir_path\":");
+        pg_warp_append_json_str(&row, entries[i].dir_path);
+        appendStringInfo(&row,
+                         ",\"synced_lsn\":%llu,\"row_count\":%lld,\"schema_hash\":%lld,"
+                         "\"disk_bytes\":%lld,\"synced_at_us\":%lld,\"flags\":%u}%s\n",
+                         (unsigned long long) entries[i].synced_lsn,
+                         (long long) entries[i].row_count,
+                         (long long) entries[i].schema_hash,
+                         (long long) entries[i].disk_bytes,
+                         (long long) entries[i].synced_at_us,
+                         (unsigned) entries[i].flags,
+                         (i + 1 < n) ? "," : "");
+        fputs(row.data, fp);
+        pfree(row.data);
+    }
+    fputs("]\n", fp);
+
+    bool ok = (fflush(fp) == 0 && fsync(fileno(fp)) == 0);
+    if (fclose(fp) != 0)
+        ok = false;
+    if (!ok || rename(tmp_path, json_path) != 0)
+    {
+        unlink(tmp_path);
+        return false;
+    }
+    return true;
+}
+
+bool
+pg_warp_standby_load_mirror(Oid relid, PgWarpMirrorInfo *io_mi)
+{
+    char json_path[MAXPGPATH];
+    char lock_path[MAXPGPATH];
+    if (!io_mi || !OidIsValid(relid) || !standby_state_paths(json_path, sizeof(json_path), lock_path, sizeof(lock_path)))
+        return false;
+
+    int lfd = open(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
+    if (lfd >= 0)
+        (void) flock(lfd, LOCK_SH);
+
+    StandbyStateEntry *entries = (StandbyStateEntry *) palloc0(sizeof(StandbyStateEntry) * PG_WARP_MAX_MIRRORS);
+    int                n = standby_read_entries_unlocked(json_path, entries, PG_WARP_MAX_MIRRORS);
+    bool               found = false;
+
+    for (int i = 0; i < n; i++)
+    {
+        if (entries[i].relid == relid)
+        {
+            snprintf(io_mi->dir_path, sizeof(io_mi->dir_path), "%s", entries[i].dir_path);
+            io_mi->synced_lsn = entries[i].synced_lsn;
+            io_mi->row_count = entries[i].row_count;
+            io_mi->schema_hash = entries[i].schema_hash;
+            io_mi->disk_bytes = entries[i].disk_bytes;
+            io_mi->synced_at_us = entries[i].synced_at_us;
+            io_mi->flags = entries[i].flags;
+            found = true;
+            break;
+        }
+    }
+
+    pfree(entries);
+    if (lfd >= 0)
+    {
+        (void) flock(lfd, LOCK_UN);
+        close(lfd);
+    }
+    return found;
+}
+
+bool
+pg_warp_standby_save_mirror(const PgWarpMirrorInfo *mi)
+{
+    char json_path[MAXPGPATH];
+    char lock_path[MAXPGPATH];
+    if (!mi || !OidIsValid(mi->relid) || !standby_state_paths(json_path, sizeof(json_path), lock_path, sizeof(lock_path)))
+        return false;
+
+    int lfd = open(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
+    if (lfd >= 0)
+        (void) flock(lfd, LOCK_EX);
+
+    StandbyStateEntry *entries = (StandbyStateEntry *) palloc0(sizeof(StandbyStateEntry) * PG_WARP_MAX_MIRRORS);
+    int                n = standby_read_entries_unlocked(json_path, entries, PG_WARP_MAX_MIRRORS);
+    int                idx = -1;
+    for (int i = 0; i < n; i++)
+    {
+        if (entries[i].relid == mi->relid)
+        {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0 && n < PG_WARP_MAX_MIRRORS)
+        idx = n++;
+
+    bool ok = false;
+    if (idx >= 0)
+    {
+        memset(&entries[idx], 0, sizeof(entries[idx]));
+        entries[idx].relid = mi->relid;
+        snprintf(entries[idx].mirror_name, sizeof(entries[idx].mirror_name), "%s", mi->mirror_name);
+        snprintf(entries[idx].dir_path, sizeof(entries[idx].dir_path), "%s", mi->dir_path);
+        entries[idx].synced_lsn = mi->synced_lsn;
+        entries[idx].row_count = mi->row_count;
+        entries[idx].schema_hash = mi->schema_hash;
+        entries[idx].disk_bytes = mi->disk_bytes;
+        entries[idx].synced_at_us = mi->synced_at_us;
+        entries[idx].flags = mi->flags;
+        ok = standby_write_entries_unlocked(json_path, entries, n);
+    }
+
+    pfree(entries);
+    if (lfd >= 0)
+    {
+        (void) flock(lfd, LOCK_UN);
+        close(lfd);
+    }
+    return ok;
+}
+
+void
+pg_warp_standby_remove_mirror(Oid relid)
+{
+    char json_path[MAXPGPATH];
+    char lock_path[MAXPGPATH];
+    if (!OidIsValid(relid) || !standby_state_paths(json_path, sizeof(json_path), lock_path, sizeof(lock_path)))
+        return;
+
+    int lfd = open(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
+    if (lfd >= 0)
+        (void) flock(lfd, LOCK_EX);
+
+    StandbyStateEntry *entries = (StandbyStateEntry *) palloc0(sizeof(StandbyStateEntry) * PG_WARP_MAX_MIRRORS);
+    int                n = standby_read_entries_unlocked(json_path, entries, PG_WARP_MAX_MIRRORS);
+    int                dst = 0;
+    bool               changed = false;
+    for (int i = 0; i < n; i++)
+    {
+        if (entries[i].relid == relid)
+        {
+            if (entries[i].dir_path[0])
+                pg_warp_remove_mirror_dir(entries[i].dir_path);
+            changed = true;
+            continue;
+        }
+        entries[dst++] = entries[i];
+    }
+    if (changed)
+        (void) standby_write_entries_unlocked(json_path, entries, dst);
+
+    pfree(entries);
+    if (lfd >= 0)
+    {
+        (void) flock(lfd, LOCK_UN);
+        close(lfd);
+    }
+}
+
+/* -------------------------------------------------------------------------
  * Schema fingerprint (64-bit FNV-1a) and primary-key extraction
  * ------------------------------------------------------------------------- */
 static uint64
@@ -2089,6 +2589,29 @@ pg_warp_check_mirror_fresh_for_snapshot(const PgWarpMirrorInfo *mi, Oid relid)
     if (IsolationIsSerializable())
         return false;
 
+    /* 4b. Physical hot standby: verify local mirror directory exists and compare against replay LSN */
+    if (RecoveryInProgress())
+    {
+        struct stat st;
+        if (!mi->dir_path[0] || stat(mi->dir_path, &st) != 0 || !S_ISDIR(st.st_mode))
+            return false;
+        if (mi->synced_lsn == InvalidXLogRecPtr)
+            return false;
+
+        XLogRecPtr replay_lsn = GetXLogReplayRecPtr(NULL);
+        if (mi->synced_lsn >= replay_lsn)
+            return true;
+
+        if (pg_warp_guc_sync_mode && strcmp(pg_warp_guc_sync_mode, "bounded") == 0 &&
+            pg_warp_guc_max_staleness_ms > 0 && mi->synced_at_us > 0)
+        {
+            int64 age_us = (int64) GetCurrentTimestamp() - mi->synced_at_us;
+            if (age_us >= 0 && age_us <= (int64) pg_warp_guc_max_staleness_ms * 1000LL)
+                return true;
+        }
+        return false;
+    }
+
     uint64 ref_next_fxid = U64FromFullTransactionId(ReadNextFullTransactionId());
 
     /* 5. REPEATABLE READ: verify mirror has zero commits at or past our snapshot's xmin */
@@ -2166,6 +2689,9 @@ lookup_mirror_from_catalog(Oid relid, PgWarpMirrorInfo *out, bool hydrate_shmem)
     PgWarpSecCtx  sc;
     pg_warp_sec_ctx_push(&sc);
 
+    bool has_v013_cols = (get_attnum(mirrors_oid, "columns") != InvalidAttrNumber &&
+                          get_attnum(mirrors_oid, "disk_bytes") != InvalidAttrNumber);
+
     PG_TRY();
     {
         if (SPI_connect() == SPI_OK_CONNECT)
@@ -2174,12 +2700,21 @@ lookup_mirror_from_catalog(Oid relid, PgWarpMirrorInfo *out, bool hydrate_shmem)
             Datum values[1] = {ObjectIdGetDatum(relid)};
 
             int rc = SPI_execute_with_args(
-                "SELECT mirror_name, dir_path, synced_epoch, dirty_epoch, row_count, "
-                "       COALESCE(schema_hash, 0), COALESCE(needs_full_resync, false), "
-                "       COALESCE(wal_rows, 0), COALESCE(deleted_rows, 0), "
-                "       COALESCE(synced_lsn, '0/0'::pg_lsn), "
-                "       synced_at, COALESCE(sync_mode, 'full') "
-                "FROM warp.mirrors WHERE relid = $1",
+                has_v013_cols
+                    ? "SELECT mirror_name, dir_path, synced_epoch, dirty_epoch, row_count, "
+                      "       COALESCE(schema_hash, 0), COALESCE(needs_full_resync, false), "
+                      "       COALESCE(wal_rows, 0), COALESCE(deleted_rows, 0), "
+                      "       COALESCE(synced_lsn, '0/0'::pg_lsn), "
+                      "       synced_at, COALESCE(sync_mode, 'full'), "
+                      "       COALESCE(disk_bytes, 0), columns "
+                      "FROM warp.mirrors WHERE relid = $1"
+                    : "SELECT mirror_name, dir_path, synced_epoch, dirty_epoch, row_count, "
+                      "       COALESCE(schema_hash, 0), COALESCE(needs_full_resync, false), "
+                      "       COALESCE(wal_rows, 0), COALESCE(deleted_rows, 0), "
+                      "       COALESCE(synced_lsn, '0/0'::pg_lsn), "
+                      "       synced_at, COALESCE(sync_mode, 'full'), "
+                      "       0::bigint, NULL::text[] "
+                      "FROM warp.mirrors WHERE relid = $1",
                 1, argtypes, values, NULL, true, 1);
 
             if (rc == SPI_OK_SELECT && SPI_processed == 1)
@@ -2201,9 +2736,12 @@ lookup_mirror_from_catalog(Oid relid, PgWarpMirrorInfo *out, bool hydrate_shmem)
                 TimestampTz sat = DatumGetTimestampTz(SPI_getbinval(tup, desc, 11, &isnull));
                 bool       sat_null = isnull;
                 char      *smode = SPI_getvalue(tup, desc, 12);
+                int64      dbytes = DatumGetInt64(SPI_getbinval(tup, desc, 13, &isnull));
+                bool       cols_null = false;
+                Datum      cols_datum = SPI_getbinval(tup, desc, 14, &cols_null);
 
                 bool has_pending_deltas = false;
-                if (pg_warp_delta_table_exists())
+                if (!RecoveryInProgress() && pg_warp_delta_table_exists())
                 {
                     int drc = SPI_execute_with_args(
                         "SELECT 1 FROM warp.mirror_delta_pks WHERE relid = $1 LIMIT 1",
@@ -2225,13 +2763,57 @@ lookup_mirror_from_catalog(Oid relid, PgWarpMirrorInfo *out, bool hydrate_shmem)
                     out->schema_hash = shash;
                     out->wal_rows = wrows;
                     out->deleted_rows = drows;
+                    out->disk_bytes = dbytes;
                     out->synced_lsn = slsn;
                     out->synced_at_us = sat_null ? 0 : (int64) sat;
                     out->needs_full_resync = nfull;
                     out->flags = (nfull ? PG_WARP_FLAG_NEEDS_FULL_RESYNC : 0) |
                                  ((smode && strcmp(smode, "logical") == 0) ? PG_WARP_FLAG_LOGICAL : 0);
-                    /* Conservative 64-bit XID boundary on cold hydrate from catalog */
-                    out->synced_fxid = U64FromFullTransactionId(ReadNextFullTransactionId());
+
+                    if (!cols_null)
+                    {
+                        ArrayType *arr = DatumGetArrayTypeP(cols_datum);
+                        Datum     *elems = NULL;
+                        bool      *enulls = NULL;
+                        int        nelems = 0;
+                        deconstruct_array(arr, TEXTOID, -1, false, TYPALIGN_INT, &elems, &enulls, &nelems);
+                        if (nelems > 0)
+                        {
+                            out->has_col_subset = true;
+                            for (int ci = 0; ci < nelems; ci++)
+                            {
+                                if (enulls[ci])
+                                    continue;
+                                char      *cn = TextDatumGetCString(elems[ci]);
+                                AttrNumber an = get_attnum(relid, cn);
+                                if (an > 0)
+                                    pg_warp_col_bitmap_set(out->col_bitmap, an);
+                                pfree(cn);
+                            }
+                        }
+                        if (elems)
+                            pfree(elems);
+                        if (enulls)
+                            pfree(enulls);
+                    }
+
+                    if (RecoveryInProgress())
+                    {
+                        /* On a physical standby, overlay local standby_state.json instead of
+                         * using the primary's dir_path/synced_lsn. */
+                        out->dir_path[0] = '\0';
+                        out->synced_lsn = InvalidXLogRecPtr;
+                        out->disk_bytes = 0;
+                        out->synced_at_us = 0;
+                        out->needs_full_resync = false;
+                        out->flags = 0;
+                        (void) pg_warp_standby_load_mirror(relid, out);
+                    }
+                    else
+                    {
+                        /* Conservative 64-bit XID boundary on cold hydrate from catalog */
+                        out->synced_fxid = U64FromFullTransactionId(ReadNextFullTransactionId());
+                    }
                     found = true;
 
                     if (hydrate_shmem && !pg_warp_tx_has_pending_publish(relid) && pg_warp_shmem_available())
@@ -3242,6 +3824,34 @@ pg_warp_sync_table(PG_FUNCTION_ARGS)
     char *mirror_name_opt = (!PG_ARGISNULL(1)) ? text_to_cstring(PG_GETARG_TEXT_PP(1)) : NULL;
     bool  force_full = (PG_NARGS() >= 3 && !PG_ARGISNULL(2)) ? PG_GETARG_BOOL(2) : false;
 
+    const char **req_cols = NULL;
+    int          n_req_cols = 0;
+    bool         has_req_cols = (PG_NARGS() >= 4 && !PG_ARGISNULL(3));
+    if (has_req_cols)
+    {
+        ArrayType *arr = PG_GETARG_ARRAYTYPE_P(3);
+        Datum     *elems = NULL;
+        bool      *enulls = NULL;
+        int        nelems = 0;
+        deconstruct_array(arr, TEXTOID, -1, false, TYPALIGN_INT, &elems, &enulls, &nelems);
+        if (nelems > 0)
+        {
+            req_cols = (const char **) palloc0((size_t) nelems * sizeof(char *));
+            for (int i = 0; i < nelems; i++)
+            {
+                if (enulls[i])
+                    ereport(ERROR,
+                            (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                             errmsg("pg_warp: columns array must not contain NULL elements")));
+                req_cols[n_req_cols++] = TextDatumGetCString(elems[i]);
+            }
+        }
+        if (elems)
+            pfree(elems);
+        if (enulls)
+            pfree(enulls);
+    }
+
     char   out_mirror[128];
     char   out_dir[MAXPGPATH];
     char   out_mode[32];
@@ -3251,6 +3861,7 @@ pg_warp_sync_table(PG_FUNCTION_ARGS)
 
     if (!pg_warp_sync_mirror_internal(
             relid, mirror_name_opt, force_full,
+            req_cols, n_req_cols, has_req_cols,
             out_mirror, sizeof(out_mirror),
             out_dir, sizeof(out_dir),
             &rows_applied, &total_rows, &sync_ms,

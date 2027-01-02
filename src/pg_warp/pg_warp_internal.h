@@ -45,6 +45,26 @@
 #define PG_WARP_MAX_SYNC_WORKERS    32
 #define PG_WARP_MAX_PART_LEAVES     4096
 #define PG_WARP_MAX_CONCURRENT_SLOTS 256
+#define PG_WARP_COL_BITMAP_WORDS    26  /* 26 * 64 = 1664 bits >= MaxTupleAttributeNumber (1600) */
+
+static inline void
+pg_warp_col_bitmap_set(uint64 *bm, AttrNumber attnum)
+{
+    if (attnum >= 1 && attnum <= PG_WARP_COL_BITMAP_WORDS * 64)
+    {
+        unsigned bit = (unsigned) (attnum - 1);
+        bm[bit >> 6] |= (1ULL << (bit & 63U));
+    }
+}
+
+static inline bool
+pg_warp_col_bitmap_test(const uint64 *bm, AttrNumber attnum)
+{
+    if (attnum < 1 || attnum > PG_WARP_COL_BITMAP_WORDS * 64)
+        return false;
+    unsigned bit = (unsigned) (attnum - 1);
+    return ((bm[bit >> 6] >> (bit & 63U)) & 1ULL) != 0ULL;
+}
 
 /* Advisory lock namespaces (always acquired in ascending order: SLOT -> MIRROR) */
 #define PG_WARP_LOCK_SLOT_NS        0x57415250
@@ -63,6 +83,8 @@ extern bool   pg_warp_guc_accelerate;
 extern double pg_warp_guc_min_cost;
 extern bool   pg_warp_guc_allow_cpp_udf;
 extern bool   pg_warp_guc_allow_local_io;
+extern bool   pg_warp_guc_allow_remote_io;
+extern double pg_warp_guc_max_mirror_disk_gb;
 extern bool   pg_warp_guc_zygote;
 extern int    pg_warp_guc_zygote_cache_size;
 extern int    pg_warp_guc_threads;
@@ -164,6 +186,10 @@ typedef struct WarpdbApi
     int32_t           (*cancel_fn)(warpdb_session_t *);
     int32_t           (*set_udf_policy_fn)(warpdb_session_t *, const char *);
     int32_t           (*set_allow_local_io_fn)(warpdb_session_t *, int32_t);
+    int32_t           (*set_allow_remote_io_fn)(warpdb_session_t *, int32_t);
+    int32_t           (*get_allow_remote_io_fn)(warpdb_session_t *);
+    int32_t           (*set_secret_fn)(warpdb_session_t *, const char *, const char *, const char *);
+    int32_t           (*drop_secret_fn)(warpdb_session_t *, const char *);
     int32_t           (*set_memory_limit_fn)(warpdb_session_t *, uint64_t);
     int32_t           (*set_temp_dir_fn)(warpdb_session_t *, const char *);
     int32_t           (*set_warpcc_paths_fn)(warpdb_session_t *, const char *, const char *);
@@ -180,6 +206,7 @@ typedef struct WarpdbApi
     int32_t           (*register_udaf_fn)(warpdb_session_t *, const char *, const char *, const char *, const char *, const char *);
     warpdb_result_t  *(*execute_fn)(warpdb_session_t *, const char *, const char *);
     int32_t           (*export_parquet_fn)(warpdb_session_t *, const char *, const char *, int64_t *);
+    int32_t           (*export_iceberg_fn)(warpdb_session_t *, const char *, const char *, int64_t *);
     int32_t           (*export_arrow_fn)(warpdb_result_t *, struct ArrowSchema *, struct ArrowArray *);
     const char       *(*stats_json_fn)(warpdb_result_t *);
     int64_t           (*num_rows_fn)(warpdb_result_t *);
@@ -205,12 +232,15 @@ typedef struct PgWarpMirrorInfo
     int64         schema_hash;
     int64         wal_rows;
     int64         deleted_rows;
+    int64         disk_bytes;
     int64         synced_at_us;
     XLogRecPtr    synced_lsn;
     XLogRecPtr    overlap_end_lsn;
     XLogRecPtr    last_dml_lsn;
     uint64        synced_fxid;       /* 64-bit FullTransactionId boundary */
     uint32        flags;
+    bool          has_col_subset;
+    uint64        col_bitmap[PG_WARP_COL_BITMAP_WORDS];
     bool          needs_full_resync;
     bool          is_fresh;
 } PgWarpMirrorInfo;
@@ -275,6 +305,7 @@ bool pg_warp_shmem_lookup_mirror(Oid dbid, Oid relid, PgWarpMirrorInfo *out);
 bool pg_warp_shmem_is_mirrored(Oid dbid, Oid relid);
 void pg_warp_shmem_remove_mirror(Oid dbid, Oid relid);
 void pg_warp_shmem_clear_database(Oid dbid);
+int64 pg_warp_shmem_total_disk_bytes(Oid dbid, Oid exclude_relid);
 bool pg_warp_shmem_set_partition_leaves(Oid dbid, Oid parent_relid, const Oid *leaves, int n_leaves);
 void pg_warp_shmem_remove_partition_parent(Oid dbid, Oid parent_relid);
 Oid  pg_warp_shmem_resolve_mirror_relid(Oid dbid, Oid relid);
@@ -318,10 +349,17 @@ uint64_t pg_warp_warpdb_capabilities(void);
 warpdb_session_t *pg_warp_get_session(bool require_available);
 warpdb_result_t *pg_warp_execute_cancellable(warpdb_session_t *sess, const char *sql, const char *opts_json);
 int32_t pg_warp_execute_cancellable_export(warpdb_session_t *sess, const char *select_sql, const char *out_path, int64_t *out_rows);
+int32_t pg_warp_execute_cancellable_export_iceberg(warpdb_session_t *sess, const char *select_sql, const char *table_uri, int64_t *out_snapshot_id);
 void pg_warp_invalidate_session_temp_dir(void);
 void pg_warp_close_backend_session(void);
 Oid pg_warp_resolve_mirror_relid(Oid relid);
 bool pg_warp_ensure_db_dir(char *db_dir, size_t db_sz, char *cache_dir, size_t cache_sz);
+int64 pg_warp_dir_disk_bytes(const char *dir_path);
+int64 pg_warp_total_mirror_disk_bytes(Oid exclude_relid);
+XLogRecPtr pg_warp_current_wal_lsn(void);
+bool pg_warp_standby_load_mirror(Oid relid, PgWarpMirrorInfo *io_mi);
+bool pg_warp_standby_save_mirror(const PgWarpMirrorInfo *mi);
+void pg_warp_standby_remove_mirror(Oid relid);
 void pg_warp_remove_mirror_dir(const char *dir_path);
 void pg_warp_remove_db_dir(Oid dbid);
 
@@ -401,6 +439,8 @@ bool pg_warp_arrow_scan_relation(
 
 bool pg_warp_arrow_scan_relation_snapshot(
     Relation            rel,
+    const int          *att_indices,
+    int                 n_att_indices,
     Snapshot            snap,
     struct ArrowSchema *out_schema,
     struct ArrowArray  *out_array,
@@ -413,6 +453,8 @@ bool pg_warp_arrow_scan_partitioned_snapshot(
     Relation            parent_rel,
     const Oid          *leaves,
     int                 n_leaves,
+    const int          *att_indices,
+    int                 n_att_indices,
     Snapshot            snap,
     struct ArrowSchema *out_schema,
     struct ArrowArray  *out_array,
@@ -488,18 +530,21 @@ void pg_warp_register_boot_sync_worker(void);
 bool pg_warp_launch_dynamic_sync_worker(Oid dbid);
 PGDLLEXPORT void pg_warp_sync_worker_main(Datum main_arg);
 bool pg_warp_sync_mirror_internal(
-    Oid         relid,
-    const char *mirror_name_opt,
-    bool        force_full_resync,
-    char       *out_mirror_name,
-    size_t      out_mirror_sz,
-    char       *out_dir_path,
-    size_t      out_dir_sz,
-    int64      *out_rows_applied,
-    int64      *out_total_rows,
-    double     *out_sync_ms,
-    char       *out_mode,
-    size_t      out_mode_sz);
+    Oid                 relid,
+    const char         *mirror_name_opt,
+    bool                force_full_resync,
+    const char *const  *req_columns,
+    int                 n_req_columns,
+    bool                has_req_columns,
+    char               *out_mirror_name,
+    size_t              out_mirror_sz,
+    char               *out_dir_path,
+    size_t              out_dir_sz,
+    int64              *out_rows_applied,
+    int64              *out_total_rows,
+    double             *out_sync_ms,
+    char               *out_mode,
+    size_t              out_mode_sz);
 int64 pg_warp_sync_catchup_db(Oid target_relid, int timeout_ms);
 
 /* pg_warp_deparse.c */
