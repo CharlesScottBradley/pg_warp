@@ -1101,6 +1101,8 @@ try_dlopen_warpdb(const char *path)
         dlsym(h, "warpdb_set_warpcc_ptx_socket");
     tmp.set_ann_nprobe_fn = (int32_t (*)(warpdb_session_t *, int32_t))
         dlsym(h, "warpdb_set_ann_nprobe");
+    tmp.set_ann_rerank_k_fn = (int32_t (*)(warpdb_session_t *, int32_t))
+        dlsym(h, "warpdb_set_ann_rerank_k");
     tmp.default_backend_fn = (const char *(*)(warpdb_session_t *))
         dlsym(h, "warpdb_default_backend");
     tmp.register_table_fn = (int32_t (*)(warpdb_session_t *, const char *, const char *))
@@ -1337,6 +1339,13 @@ enforce_session_policies(const WarpdbApi *api, warpdb_session_t *sess)
         if (api->set_ann_nprobe_fn(sess, pg_warp_guc_ann_nprobe) != 0)
             ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
                             errmsg("pg_warp: failed to configure WarpDB ann_nprobe")));
+    }
+
+    if (api->set_ann_rerank_k_fn)
+    {
+        if (api->set_ann_rerank_k_fn(sess, pg_warp_guc_ann_rerank_k) != 0)
+            ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
+                            errmsg("pg_warp: failed to configure WarpDB ann_rerank_k")));
     }
 
     if (api->set_warpcc_ptx_socket_fn)

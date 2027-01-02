@@ -311,7 +311,7 @@ def test_upgrade_selective_and_budgets() -> None:
         assert pg.query_rows("SELECT extversion FROM pg_extension WHERE extname = 'pg_warp';") == ["0.13.0"]
 
         st = json.loads(pg.query_rows("SELECT warp.status()::text;")[0])
-        assert st["version"] == "1.0.0", st
+        assert st["version"] == "1.1.0", st
         assert st["spill_v2_capable"] is True, st
         assert st["cloud_write_capable"] is True, st
         assert st["iceberg_rest_capable"] is True, st

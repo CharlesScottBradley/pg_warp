@@ -1624,10 +1624,29 @@ warp_add_subtree_custom_path(
     cpath->path.pathkeys = NIL;
 
     /* Discount columnar execution cost relative to native PG baseline while
-     * keeping startup_cost modest so PG picks WarpDB over SeqScan/HashJoin/HashAgg. */
+     * keeping startup_cost modest so PG picks WarpDB over SeqScan/HashJoin/HashAgg.
+     * For standalone base-relation scans (PG_WARP_SUBTREE_REL), account for the
+     * non-parallel Arrow-to-PG tuple materialization boundary and compare against
+     * rel->partial_pathlist so low-selectivity wide scans do not strip PostgreSQL
+     * parallelism from an outer unpushed HashAgg or Sort. */
     double discounted_total = best_native->total_cost * 0.15;
     if (discounted_total >= best_native->total_cost)
         discounted_total = best_native->total_cost * 0.5;
+    if (kind == PG_WARP_SUBTREE_REL)
+    {
+        double est_rows = (best_native->rows > 0.0) ? best_native->rows : 1.0;
+        int    est_width = (rel && rel->reltarget && rel->reltarget->width > 0)
+                               ? rel->reltarget->width
+                               : 16;
+        discounted_total += est_rows * (0.012 + 0.0004 * (double) est_width);
+        if (rel && rel->partial_pathlist != NIL && rel->tuples > 10000.0 &&
+            est_rows > rel->tuples * 0.25)
+        {
+            Path *best_partial = (Path *) linitial(rel->partial_pathlist);
+            if (best_partial && discounted_total < best_partial->total_cost * 1.10)
+                discounted_total = best_partial->total_cost * 1.10;
+        }
+    }
     cpath->path.startup_cost = discounted_total * 0.10;
     cpath->path.total_cost = discounted_total;
 

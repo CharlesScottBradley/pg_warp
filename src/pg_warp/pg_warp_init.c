@@ -64,6 +64,7 @@ bool   pg_warp_guc_log_declines = false;
 char  *pg_warp_guc_gpu = NULL;
 int    pg_warp_guc_gpu_memory_limit_mb = 0;
 int    pg_warp_guc_ann_nprobe = 16;
+int    pg_warp_guc_ann_rerank_k = 0;
 
 planner_hook_type pg_warp_prev_planner_hook = NULL;
 int               pg_warp_internal_spi_depth = 0;
@@ -623,6 +624,20 @@ _PG_init(void)
         NULL,
         NULL);
 
+    DefineCustomIntVariable(
+        "pg_warp.ann_rerank_k",
+        "Exact FP32 rerank candidate pool size for IVF-PQ ANN search (0 = adaptive auto default).",
+        NULL,
+        &pg_warp_guc_ann_rerank_k,
+        0,
+        0,
+        65536,
+        PGC_USERSET,
+        0,
+        NULL,
+        NULL,
+        NULL);
+
     /* PGC_POSTMASTER variables and shmem/worker hooks may only be registered during
      * shared_preload_libraries startup; dynamic CREATE EXTENSION skips them cleanly. */
     if (process_shared_preload_libraries_in_progress)
@@ -741,7 +756,7 @@ pg_warp_status(PG_FUNCTION_ARGS)
 
     initStringInfo(&buf);
     appendStringInfo(&buf,
-        "{\"version\":\"1.0.0\","
+        "{\"version\":\"1.1.0\","
         "\"libwarpdb_available\":%s,"
         "\"warpdb_abi_version\":%u,"
         "\"warpdb_capabilities\":%llu,"
@@ -751,6 +766,7 @@ pg_warp_status(PG_FUNCTION_ARGS)
         "\"spill_v2_capable\":%s,"
         "\"cloud_write_capable\":%s,"
         "\"iceberg_rest_capable\":%s,"
+        "\"fast_regex_capable\":%s,"
         "\"pgvector_oid\":%u,"
         "\"in_recovery\":%s,"
         "\"zygote_socket_active\":%s,"
@@ -768,6 +784,7 @@ pg_warp_status(PG_FUNCTION_ARGS)
         (api && api->available && (api->capabilities & WARPDB_CAP_SPILL_V2) != 0ULL) ? "true" : "false",
         (api && api->available && (api->capabilities & WARPDB_CAP_CLOUD_WRITE) != 0ULL) ? "true" : "false",
         (api && api->available && (api->capabilities & WARPDB_CAP_ICEBERG_REST) != 0ULL) ? "true" : "false",
+        (api && api->available && (api->capabilities & WARPDB_CAP_FAST_REGEX) != 0ULL) ? "true" : "false",
         (unsigned) pgvec_oid,
         in_recovery ? "true" : "false",
         zygote_ok ? "true" : "false",
@@ -815,9 +832,11 @@ pg_warp_status(PG_FUNCTION_ARGS)
     appendStringInfo(&buf,
         ",\"gpu_memory_limit_mb\":%d,"
         "\"ann_nprobe\":%d,"
+        "\"ann_rerank_k\":%d,"
         "\"backend\":",
         pg_warp_guc_gpu_memory_limit_mb,
-        pg_warp_guc_ann_nprobe);
+        pg_warp_guc_ann_nprobe,
+        pg_warp_guc_ann_rerank_k);
     pg_warp_append_json_str(&buf, (pg_warp_guc_backend && pg_warp_guc_backend[0]) ? pg_warp_guc_backend : "default");
     appendStringInfoChar(&buf, '}');
 

@@ -113,6 +113,7 @@ extern bool   pg_warp_guc_log_declines;
 extern char  *pg_warp_guc_gpu;
 extern int    pg_warp_guc_gpu_memory_limit_mb;
 extern int    pg_warp_guc_ann_nprobe;
+extern int    pg_warp_guc_ann_rerank_k;
 
 extern planner_hook_type pg_warp_prev_planner_hook;
 extern int               pg_warp_internal_spi_depth;
@@ -200,6 +201,7 @@ typedef struct WarpdbApi
     int32_t           (*set_warpcc_cuda_paths_fn)(warpdb_session_t *, const char *, const char *);
     int32_t           (*set_warpcc_ptx_socket_fn)(warpdb_session_t *, const char *);
     int32_t           (*set_ann_nprobe_fn)(warpdb_session_t *, int32_t);
+    int32_t           (*set_ann_rerank_k_fn)(warpdb_session_t *, int32_t);
     const char       *(*default_backend_fn)(warpdb_session_t *);
     int32_t           (*register_table_fn)(warpdb_session_t *, const char *, const char *);
     int32_t           (*register_arrow_fn)(warpdb_session_t *, const char *, struct ArrowSchema *, struct ArrowArray *);

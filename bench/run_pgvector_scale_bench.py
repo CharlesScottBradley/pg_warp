@@ -77,7 +77,7 @@ def generate_and_load_vectors(pg: EphemeralPG, tbl: str, n_rows: int, dim: int, 
         for start in range(0, n_rows, chunk):
             cnt = min(chunk, n_rows - start)
             cids = rng.integers(0, n_centers, size=cnt)
-            vecs = centers[cids] + 0.25 * rng.standard_normal((cnt, dim), dtype=np.float32)
+            vecs = centers[cids] + 0.12 * rng.standard_normal((cnt, dim), dtype=np.float32)
             norms = np.linalg.norm(vecs, axis=1, keepdims=True)
             vecs /= np.maximum(norms, 1e-6)
             buf = np.empty(cnt, dtype=row_dtype)
@@ -125,7 +125,7 @@ def main() -> int:
     ap.add_argument("--dim", type=int, default=128)
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--version", default="1.0.0")
+    ap.add_argument("--version", default="1.1.0")
     args = ap.parse_args()
 
     scales = [int(s.strip()) for s in args.scales.split(",") if s.strip()]
@@ -140,7 +140,7 @@ def main() -> int:
     centers0 = rng_c.standard_normal((32, args.dim), dtype=np.float32)
     centers0 /= np.linalg.norm(centers0, axis=1, keepdims=True)
     rng = np.random.default_rng(999)
-    qv = centers0[0] + 0.25 * rng.standard_normal(args.dim, dtype=np.float32)
+    qv = centers0[0] + 0.12 * rng.standard_normal(args.dim, dtype=np.float32)
     qv /= np.linalg.norm(qv)
     q_lit = "'[" + ",".join(f"{x:.6f}" for x in qv.tolist()) + "]'::vector"
 
@@ -225,7 +225,7 @@ def main() -> int:
 
                 # 4. pg_warp IVF-PQ ANN index (CPU & GPU)
                 nlist = min(1024, max(64, int(math.sqrt(n))))
-                m_pq = 16 if args.dim % 16 == 0 else 8
+                m_pq = 32 if (args.dim >= 64 and args.dim % 32 == 0) else (16 if args.dim % 16 == 0 else 8)
                 t_i0 = time.perf_counter()
                 pg.psql(f"SELECT warp.create_ann_index('{tbl}', 'emb', {nlist}, {m_pq}, 'cosine');")
                 ivf_build_s = round(time.perf_counter() - t_i0, 2)

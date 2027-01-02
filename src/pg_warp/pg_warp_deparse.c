@@ -2549,6 +2549,97 @@ is_re2_safe_regex_pattern(const char *s, size_t len)
     return true;
 }
 
+/* Count capturing groups '(' (excluding escaped '\(', char classes '[...]', and '(?:')
+ * in an already-validated RE2-safe regex pattern. */
+static int
+count_re2_capture_groups(const char *s, size_t len)
+{
+    int  groups = 0;
+    bool in_class = false;
+
+    for (size_t i = 0; i < len; i++)
+    {
+        unsigned char c = (unsigned char) s[i];
+        if (c == '\\')
+        {
+            if (i + 1 < len)
+                i++;
+            continue;
+        }
+        if (in_class)
+        {
+            if (c == ']')
+                in_class = false;
+            continue;
+        }
+        if (c == '[')
+        {
+            in_class = true;
+            continue;
+        }
+        if (c == '(')
+        {
+            if (i + 1 < len && s[i + 1] == '?')
+                continue;
+            groups++;
+        }
+    }
+    return groups;
+}
+
+/* Losslessly translate a PostgreSQL regexp_replace replacement string to WarpDB
+ * ECMAScript/PikeVM replacement syntax:
+ *   '\\'     -> '\'
+ *   '\&'     -> '$&'
+ *   '\1..\9' -> '$1..$9' (only when <= num_groups; else decline)
+ *   '$'      -> '$$'
+ * Unknown backslash escapes or trailing '\' fail closed (return false). */
+static bool
+translate_pg_regex_replacement(const char *rptr, size_t rlen, int num_groups,
+                               StringInfo out)
+{
+    for (size_t i = 0; i < rlen; i++)
+    {
+        unsigned char c = (unsigned char) rptr[i];
+        if (c == '\0')
+            return false;
+        if (c == '$')
+        {
+            appendStringInfoString(out, "$$");
+            continue;
+        }
+        if (c == '\\')
+        {
+            if (i + 1 >= rlen)
+                return false;
+            unsigned char nx = (unsigned char) rptr[++i];
+            if (nx == '\\')
+            {
+                appendStringInfoChar(out, '\\');
+            }
+            else if (nx == '&')
+            {
+                appendStringInfoString(out, "$&");
+            }
+            else if (nx >= '1' && nx <= '9')
+            {
+                int g = (int) (nx - '0');
+                if (g > num_groups)
+                    return false;
+                appendStringInfoChar(out, '$');
+                appendStringInfoChar(out, (char) nx);
+            }
+            else
+            {
+                return false;
+            }
+            continue;
+        }
+        appendStringInfoChar(out, (char) c);
+    }
+    return true;
+}
+
 static bool
 pgvector_const_info(Const *c, uint16_t *out_dim, bool *out_nonzero)
 {
@@ -3733,6 +3824,119 @@ deparse_funcexpr(DeparseCtx *ctx, DeparseScope *scope, FuncExpr *fn)
         if (!deparse_const_impl(ctx, pc, false))
             return false;
         if (ci_flag)
+            appendStringInfoString(&ctx->sql, ", 'i'");
+        appendStringInfoChar(&ctx->sql, ')');
+        return true;
+    }
+
+    /* REGEXP_REPLACE(s, pat, repl[, flags]) gated on WARPDB_CAP_FAST_REGEX
+     * with RE2-safe constant pattern and lossless PG -> WarpDB replacement translation */
+    if (strcmp(fname, "regexp_replace") == 0 && (nargs == 3 || nargs == 4) &&
+        fn->funcresulttype == TEXTOID &&
+        pg_warp_has_cap(WARPDB_CAP_FAST_REGEX))
+    {
+        Node *sarg = (Node *) linitial(fn->args);
+        Node *parg = (Node *) lsecond(fn->args);
+        Node *rarg = (Node *) lthird(fn->args);
+        if (!is_string_type(exprType(sarg)) || exprType(sarg) == BPCHAROID ||
+            !is_string_type(exprType(parg)) || !is_string_type(exprType(rarg)) ||
+            !collation_ok_for_eq(fn->inputcollid))
+            return false;
+
+        Const *pc = IsA(parg, Const) ? (Const *) parg : try_fold_immutable_const(parg);
+        Const *rc = IsA(rarg, Const) ? (Const *) rarg : try_fold_immutable_const(rarg);
+        if (!pc || pc->constisnull || !is_string_type(pc->consttype) ||
+            !rc || rc->constisnull || !is_string_type(rc->consttype))
+            return false;
+
+        text  *pt = DatumGetTextPP(pc->constvalue);
+        char  *pp = VARDATA_ANY(pt);
+        size_t pl = (size_t) VARSIZE_ANY_EXHDR(pt);
+        bool   safe_rx = is_re2_safe_regex_pattern(pp, pl);
+        bool   pat_ascii = bytes_are_pure_ascii(pp, pl);
+        int    num_groups = safe_rx ? count_re2_capture_groups(pp, pl) : 0;
+        if ((Pointer) pt != DatumGetPointer(pc->constvalue))
+            pfree(pt);
+        if (!safe_rx || num_groups > 9)
+            return false;
+
+        bool global_flag = false;
+        bool ci_flag = false;
+        if (nargs == 4)
+        {
+            Node *farg = (Node *) lfourth(fn->args);
+            if (!is_string_type(exprType(farg)))
+                return false;
+            Const *fc = IsA(farg, Const) ? (Const *) farg : try_fold_immutable_const(farg);
+            if (!fc || fc->constisnull || !is_string_type(fc->consttype))
+                return false;
+            text  *ft = DatumGetTextPP(fc->constvalue);
+            char  *fp = VARDATA_ANY(ft);
+            size_t fl = (size_t) VARSIZE_ANY_EXHDR(ft);
+            bool   ok_flags = true;
+            for (size_t k = 0; k < fl; k++)
+            {
+                if (fp[k] == 'g')
+                    global_flag = true;
+                else if (fp[k] == 'i')
+                    ci_flag = true;
+                else if (fp[k] == 'c')
+                    ci_flag = false;
+                else
+                    ok_flags = false;
+            }
+            if ((Pointer) ft != DatumGetPointer(fc->constvalue))
+                pfree(ft);
+            if (!ok_flags)
+                return false;
+        }
+
+        if (ci_flag)
+        {
+            ctx->used_ascii_only_string_op = true;
+            if (!pat_ascii || !ctx->all_mirrors_ascii || !expr_is_provably_ascii(ctx, scope, sarg, 0))
+                return false;
+        }
+        else if (GetDatabaseEncoding() != PG_UTF8)
+        {
+            ctx->used_ascii_only_string_op = true;
+            if (!pat_ascii || !ctx->all_mirrors_ascii || !expr_is_provably_ascii(ctx, scope, sarg, 0))
+                return false;
+        }
+
+        text *rt = DatumGetTextPP(rc->constvalue);
+        StringInfoData repl_buf;
+        initStringInfo(&repl_buf);
+        bool repl_ok = translate_pg_regex_replacement(
+            VARDATA_ANY(rt), (size_t) VARSIZE_ANY_EXHDR(rt), num_groups, &repl_buf);
+        if ((Pointer) rt != DatumGetPointer(rc->constvalue))
+            pfree(rt);
+        if (!repl_ok)
+        {
+            pfree(repl_buf.data);
+            return false;
+        }
+
+        appendStringInfoString(&ctx->sql, "regexp_replace(");
+        if (!deparse_expr(ctx, scope, sarg, false))
+        {
+            pfree(repl_buf.data);
+            return false;
+        }
+        appendStringInfoString(&ctx->sql, ", ");
+        if (!deparse_const_impl(ctx, pc, false))
+        {
+            pfree(repl_buf.data);
+            return false;
+        }
+        appendStringInfoString(&ctx->sql, ", ");
+        append_sql_string(&ctx->sql, repl_buf.data, (size_t) repl_buf.len);
+        pfree(repl_buf.data);
+        if (global_flag && ci_flag)
+            appendStringInfoString(&ctx->sql, ", 'gi'");
+        else if (global_flag)
+            appendStringInfoString(&ctx->sql, ", 'g'");
+        else if (ci_flag)
             appendStringInfoString(&ctx->sql, ", 'i'");
         appendStringInfoChar(&ctx->sql, ')');
         return true;

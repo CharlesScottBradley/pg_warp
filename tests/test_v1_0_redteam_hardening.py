@@ -77,7 +77,7 @@ def main() -> int:
         pg.psql("ALTER EXTENSION pg_warp UPDATE TO '1.0.0';")
         assert pg.query_rows("SELECT extversion FROM pg_extension WHERE extname = 'pg_warp';") == ["1.0.0"]
         st = json.loads(pg.query_rows("SELECT warp.status();")[0])
-        assert st["version"] == "1.0.0", st
+        assert st["version"] == "1.1.0", st
         print("  PASS: 0.13.0 -> 1.0.0 upgrade & status")
 
         # Setup base tables + PL/pgSQL uncertified UDF

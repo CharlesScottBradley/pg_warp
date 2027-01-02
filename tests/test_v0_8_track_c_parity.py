@@ -177,7 +177,7 @@ def main() -> None:
         # 1. Capability handshake & ABI v2 preservation
         # ------------------------------------------------------------------
         st = json.loads(pg.query_rows("SELECT warp.status();")[0])
-        assert st["version"] == "1.0.0", st
+        assert st["version"] == "1.1.0", st
         assert st["warpdb_abi_version"] == 2, st
         assert (int(st["warpdb_capabilities"]) & 0x7F) == 0x7F, st
         print(f"  [PASS] Section 1: warpdb_capabilities={st['warpdb_capabilities']} (ABI v{st['warpdb_abi_version']})")
