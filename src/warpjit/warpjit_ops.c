@@ -30,7 +30,8 @@ warpjit_locale_str_is_strict_c_posix(const char *loc)
     if (strcmp(loc, "C") == 0 || strcmp(loc, "POSIX") == 0)
         return true;
 #ifdef __GLIBC__
-    if (strcmp(loc, "C.UTF-8") == 0 || strcmp(loc, "C.utf8") == 0)
+    if (GetDatabaseEncoding() == PG_UTF8 &&
+        (strcmp(loc, "C.UTF-8") == 0 || strcmp(loc, "C.utf8") == 0))
         return true;
 #endif
     return false;
@@ -403,7 +404,8 @@ warpjit_op_can_inline_func(Oid fn_oid, int nargs, Oid collation)
             case F_TEXTNLIKE:
             {
                 int enc = GetDatabaseEncoding();
-                return (enc == PG_UTF8 || enc == PG_SQL_ASCII);
+                return (enc == PG_UTF8 || enc == PG_SQL_ASCII) &&
+                       warpjit_collation_is_deterministic(collation);
             }
             case F_TEXT_LT:
             case F_TEXT_LE:

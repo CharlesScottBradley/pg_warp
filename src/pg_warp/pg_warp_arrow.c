@@ -531,6 +531,7 @@ typedef struct ColBuilder
     bool     has_out_fn;
     bool     not_null;
     bool     has_non_ascii;
+    bool     has_zero_norm_vec;
     bool     soft_fail_unsupported;
     bool     unsupported_hit;
 
@@ -1428,6 +1429,24 @@ col_builder_append(ColBuilder *c, int64_t row_idx, Datum val, bool isnull)
                                        (unsigned) dim, (int) c->vec_dim)));
             }
 
+            /* Detect zero-norm vectors so cosine <=> pushdown declines when PG returns NaN */
+            if (!c->has_zero_norm_vec)
+            {
+                bool any_nz = false;
+                for (uint16_t k = 0; k < dim; k++)
+                {
+                    float fv = 0.0f;
+                    memcpy(&fv, vp + 4U + (size_t) k * sizeof(float), sizeof(float));
+                    if (fv != 0.0f)
+                    {
+                        any_nz = true;
+                        break;
+                    }
+                }
+                if (!any_nz)
+                    c->has_zero_norm_vec = true;
+            }
+
             size_t fbytes = (size_t) dim * sizeof(float);
             bool   ok = bv_push(&c->child_data, vp + 4, fbytes);
             if (detoasted)
@@ -1489,8 +1508,10 @@ col_builder_finalize(
         case CK_LIST_UTF8:   strcpy(fmt_buf, "+l"); break;
         case CK_FIXED_F32_LIST:
         {
-            int32 fdim = (c->vec_dim > 0) ? c->vec_dim : 1;
-            snprintf(fmt_buf, sizeof(fmt_buf), "+w:%d", (int) fdim);
+            if (c->vec_dim > 0)
+                snprintf(fmt_buf, sizeof(fmt_buf), "+w:%d", (int) c->vec_dim);
+            else
+                strcpy(fmt_buf, "+l"); /* All-NULL untyped vector column: avoid fake +w:1 */
             break;
         }
     }
@@ -1646,6 +1667,77 @@ col_builder_finalize(
         ca->null_count = c->child_nulls;
         ca->offset = 0;
         ca->n_buffers = cap->n_buffers;
+        ca->buffers = cap->buffers;
+        ca->release = release_owned_array;
+        ca->private_data = cap;
+
+        sp->n_children = 1;
+        sp->children[0] = cs;
+        ap->n_children = 1;
+        ap->children[0] = ca;
+    }
+    else if (c->kind == CK_FIXED_F32_LIST && c->vec_dim == 0)
+    {
+        /* All-NULL untyped pgvector column: emit standard variable-length Arrow list "+l"
+         * with zero child elements and all-zero int32 offsets so schema isn't falsely +w:1. */
+        int32_t *zoffs = (int32_t *) calloc((size_t) n_rows + 1U, sizeof(int32_t));
+        struct ArrowSchema *cs = (struct ArrowSchema *) calloc(1, sizeof(struct ArrowSchema));
+        struct ArrowArray  *ca = (struct ArrowArray *) calloc(1, sizeof(struct ArrowArray));
+        OwnedSchemaPriv    *csp = (OwnedSchemaPriv *) calloc(1, sizeof(OwnedSchemaPriv));
+        OwnedArrayPriv     *cap = (OwnedArrayPriv *) calloc(1, sizeof(OwnedArrayPriv));
+        void               *cd_ptr = calloc(1, sizeof(float));
+
+        ap->buffers = (const void **) calloc(2, sizeof(void *));
+        ap->owned_bufs = (void **) calloc(2, sizeof(void *));
+        sp->children = (struct ArrowSchema **) calloc(1, sizeof(struct ArrowSchema *));
+        ap->children = (struct ArrowArray **) calloc(1, sizeof(struct ArrowArray *));
+        if (csp)
+        {
+            csp->format = strdup("f");
+            csp->name = strdup("item");
+        }
+        if (cap)
+        {
+            cap->buffers = (const void **) calloc(2, sizeof(void *));
+            cap->owned_bufs = (void **) calloc(2, sizeof(void *));
+        }
+        if (!zoffs || !cs || !ca || !csp || !cap || !cd_ptr || !ap->buffers || !ap->owned_bufs ||
+            !sp->children || !ap->children || !csp->format || !csp->name ||
+            !cap->buffers || !cap->owned_bufs)
+        {
+            free(zoffs);
+            free(cd_ptr);
+            if (csp) { free(csp->format); free(csp->name); free(csp); }
+            if (cap) { free(cap->buffers); free(cap->owned_bufs); free(cap); }
+            free(cs);
+            free(ca);
+            if (valid_ptr) c->valid.data = (uint8_t *) valid_ptr;
+            goto fail;
+        }
+        ap->n_buffers = 2;
+        ap->buffers[0] = valid_ptr;
+        ap->buffers[1] = zoffs;
+        ap->owned_bufs[0] = valid_ptr;
+        ap->owned_bufs[1] = zoffs;
+        ap->n_owned_bufs = 2;
+
+        cs->format = csp->format;
+        cs->name = csp->name;
+        cs->flags = 0;
+        cs->release = release_owned_schema;
+        cs->private_data = csp;
+
+        cap->n_buffers = 2;
+        cap->buffers[0] = NULL;
+        cap->buffers[1] = cd_ptr;
+        cap->owned_bufs[0] = NULL;
+        cap->owned_bufs[1] = cd_ptr;
+        cap->n_owned_bufs = 2;
+
+        ca->length = 0;
+        ca->null_count = 0;
+        ca->offset = 0;
+        ca->n_buffers = 2;
         ca->buffers = cap->buffers;
         ca->release = release_owned_array;
         ca->private_data = cap;
@@ -2044,6 +2136,27 @@ pg_warp_arrow_batch_unsupported_hit(const PgWarpArrowBatchBuilder *b)
     return b ? b->unsupported_hit : false;
 }
 
+static bool g_last_scan_zero_norm_vec = false;
+
+bool
+pg_warp_arrow_batch_has_zero_norm_vec(const PgWarpArrowBatchBuilder *b)
+{
+    if (!b)
+        return false;
+    for (int c = 0; c < b->n_cols; c++)
+    {
+        if (b->cols[c].has_zero_norm_vec)
+            return true;
+    }
+    return false;
+}
+
+bool
+pg_warp_arrow_last_scan_had_zero_norm_vec(void)
+{
+    return g_last_scan_zero_norm_vec;
+}
+
 bool
 pg_warp_arrow_batch_finalize(
     PgWarpArrowBatchBuilder *b,
@@ -2053,6 +2166,8 @@ pg_warp_arrow_batch_finalize(
 {
     if (!b || b->finalized)
         return false;
+
+    g_last_scan_zero_norm_vec = pg_warp_arrow_batch_has_zero_norm_vec(b);
 
     memset(out_schema, 0, sizeof(*out_schema));
     memset(out_array, 0, sizeof(*out_array));

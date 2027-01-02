@@ -164,7 +164,7 @@ def run_tests() -> None:
         assert ver == "0.11.0", f"Expected 0.11.0, got {ver}"
 
         st = json.loads(pg.query_rows("SELECT warp.status()::text;")[0])
-        assert st["version"] == "0.13.0", st
+        assert st["version"] == "1.0.0", st
         assert st["warpdb_abi_version"] == 2, st
         assert (st["warpdb_capabilities"] & 0x1FFFF) == 0x1FFFF, st
         assert st["ptx_socket_capable"] is True, st

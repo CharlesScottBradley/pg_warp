@@ -1139,7 +1139,7 @@ warpjit_emit_runtime_preamble(WarpJitBuf *b)
         "                       __builtin_isnan(sx) || __builtin_isinf(sx) ||\n"
         "                       __builtin_isnan(sxx) || __builtin_isinf(sxx), 0)) return 0;\n"
         "  if (n == 0.0) {\n"
-        "    tv[0] = 1.0; tv[1] = sx + val; tv[2] = 0.0; return 1;\n"
+        "    tv[0] = 1.0; tv[1] = sx + val; return 1;\n"
         "  }\n"
         "  double n1 = n + 1.0;\n"
         "  double sx1 = sx + val;\n"

@@ -585,6 +585,22 @@ validate_lakehouse_path_ex(const char *path, bool is_write, bool allow_dir_targe
                     ereport(ERROR,
                             (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
                              errmsg("pg_warp: target path must be a directory in warp.%s()", fn_name)));
+                /* Reject symlinked data/ or metadata/ subdirectories inside target dir */
+                static const char *const kSubs[2] = {"data", "metadata"};
+                for (int si = 0; si < 2; si++)
+                {
+                    char subp[PATH_MAX];
+                    int  sn = snprintf(subp, sizeof(subp), "%s/%s", path, kSubs[si]);
+                    if (sn > 0 && (size_t) sn < sizeof(subp))
+                    {
+                        struct stat sst;
+                        if (lstat(subp, &sst) == 0 && (S_ISLNK(sst.st_mode) || !S_ISDIR(sst.st_mode)))
+                            ereport(ERROR,
+                                    (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                                     errmsg("pg_warp: refusing to write through symlinked subdirectory '%s' in warp.%s()",
+                                            kSubs[si], fn_name)));
+                    }
+                }
             }
             else if (!S_ISREG(st.st_mode))
             {
@@ -630,12 +646,27 @@ validate_lakehouse_path_ex(const char *path, bool is_write, bool allow_dir_targe
         if (DataDir && DataDir[0])
         {
             char real_data[PATH_MAX];
-            if (realpath(DataDir, real_data) != NULL &&
-                path_equals_or_inside(real_parent, real_data))
+            if (realpath(DataDir, real_data) != NULL)
             {
-                ereport(ERROR,
-                        (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-                         errmsg("pg_warp: refusing to write inside PostgreSQL data directory in warp.%s()", fn_name)));
+                if (path_equals_or_inside(real_parent, real_data))
+                {
+                    ereport(ERROR,
+                            (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                             errmsg("pg_warp: refusing to write inside PostgreSQL data directory in warp.%s()", fn_name)));
+                }
+                /* Also check resolved target itself (blocks export_iceberg(..., '$PGDATA')) */
+                const char *base_name = slash ? (slash + 1) : path;
+                char        real_target[PATH_MAX];
+                int         tn = (strcmp(real_parent, "/") == 0)
+                                     ? snprintf(real_target, sizeof(real_target), "/%s", base_name)
+                                     : snprintf(real_target, sizeof(real_target), "%s/%s", real_parent, base_name);
+                if (tn > 0 && (size_t) tn < sizeof(real_target) &&
+                    path_equals_or_inside(real_target, real_data))
+                {
+                    ereport(ERROR,
+                            (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                             errmsg("pg_warp: refusing to write inside PostgreSQL data directory in warp.%s()", fn_name)));
+                }
             }
         }
     }
@@ -1010,16 +1041,16 @@ pg_warp_create_secret(PG_FUNCTION_ARGS)
                  errmsg("pg_warp: invalid secret name (must start with ASCII letter and use [A-Za-z0-9_])")));
     }
 
-    if (strcmp(type, "s3") != 0 && strcmp(type, "r2") != 0 &&
-        strcmp(type, "gcs") != 0 && strcmp(type, "http") != 0 &&
-        strcmp(type, "iceberg_rest") != 0)
+    if (pg_strcasecmp(type, "s3") != 0 && pg_strcasecmp(type, "r2") != 0 &&
+        pg_strcasecmp(type, "gcs") != 0 && pg_strcasecmp(type, "hf") != 0 &&
+        pg_strcasecmp(type, "http") != 0 && pg_strcasecmp(type, "iceberg_rest") != 0)
     {
         pfree(name);
         pfree(type);
         pfree(opts_json);
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                 errmsg("pg_warp: secret type must be one of: s3, r2, gcs, http, iceberg_rest")));
+                 errmsg("pg_warp: secret type must be one of: s3, r2, gcs, hf, http, iceberg_rest")));
     }
 
     const WarpdbApi  *api = pg_warp_get_warpdb_api();

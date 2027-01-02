@@ -28,6 +28,7 @@
 #include "catalog/pg_index.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_enum.h"
+#include "catalog/pg_language_d.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "catalog/pg_type_d.h"
@@ -1344,7 +1345,9 @@ enforce_session_policies(const WarpdbApi *api, warpdb_session_t *sess)
         sock_path[0] = '\0';
         if (pg_warp_guc_zygote && DataDir && DataDir[0] && pg_warp_zygote_socket_exists())
         {
-            int sn = snprintf(sock_path, sizeof(sock_path), "%s/%s", DataDir, PG_WARP_ZYGOTE_SOCK_NAME);
+            /* Use relative ./pg_warp_jit.sock (UNIX sun_path <= 104B) since PG backends
+             * run with cwd == DataDir. */
+            int sn = snprintf(sock_path, sizeof(sock_path), "./%s", PG_WARP_ZYGOTE_SOCK_NAME);
             if (sn <= 0 || (size_t) sn >= sizeof(sock_path))
                 sock_path[0] = '\0';
         }
@@ -1814,7 +1817,11 @@ int64
 pg_warp_total_mirror_disk_bytes(Oid exclude_relid)
 {
     if (pg_warp_shmem_available())
+    {
+        if (pg_warp_internal_spi_depth == 0)
+            pg_warp_hydrate_all_mirrors_in_shmem();
         return pg_warp_shmem_total_disk_bytes(MyDatabaseId, exclude_relid);
+    }
 
     Oid mirrors_oid = pg_warp_mirrors_table_oid();
     if (!OidIsValid(mirrors_oid) || get_attnum(mirrors_oid, "disk_bytes") == InvalidAttrNumber)
@@ -1932,7 +1939,21 @@ json_extract_str_field(const char *obj, const char *key, char *out, size_t out_s
     {
         char ch = *p++;
         if (ch == '\\' && *p)
-            ch = *p++;
+        {
+            char esc = *p++;
+            switch (esc)
+            {
+                case '"':  ch = '"'; break;
+                case '\\': ch = '\\'; break;
+                case '/':  ch = '/'; break;
+                case 'b':  ch = '\b'; break;
+                case 'f':  ch = '\f'; break;
+                case 'n':  ch = '\n'; break;
+                case 'r':  ch = '\r'; break;
+                case 't':  ch = '\t'; break;
+                default:   ch = esc; break;
+            }
+        }
         if (w + 1 < out_sz)
             out[w++] = ch;
     }
@@ -1949,35 +1970,45 @@ standby_read_entries_unlocked(const char *json_path, StandbyStateEntry *entries,
     if (!fp)
         return 0;
 
-    int  n = 0;
-    char line[4096];
-    while (n < max_entries && fgets(line, sizeof(line), fp) != NULL)
+    int            n = 0;
+    StringInfoData line;
+    initStringInfo(&line);
+    char           chunk[4096];
+    while (n < max_entries && fgets(chunk, sizeof(chunk), fp) != NULL)
     {
-        const char *lb = strchr(line, '{');
-        if (!lb)
+        appendStringInfoString(&line, chunk);
+        if (line.len > 0 && line.data[line.len - 1] != '\n' && !feof(fp))
             continue;
-        StandbyStateEntry e;
-        memset(&e, 0, sizeof(e));
-        uint64 v = 0;
-        if (!json_extract_u64_field(lb, "relid", &v) || v == 0)
-            continue;
-        e.relid = (Oid) v;
-        (void) json_extract_str_field(lb, "mirror_name", e.mirror_name, sizeof(e.mirror_name));
-        (void) json_extract_str_field(lb, "dir_path", e.dir_path, sizeof(e.dir_path));
-        if (json_extract_u64_field(lb, "synced_lsn", &v))
-            e.synced_lsn = (XLogRecPtr) v;
-        if (json_extract_u64_field(lb, "row_count", &v))
-            e.row_count = (int64) v;
-        if (json_extract_u64_field(lb, "schema_hash", &v))
-            e.schema_hash = (int64) v;
-        if (json_extract_u64_field(lb, "disk_bytes", &v))
-            e.disk_bytes = (int64) v;
-        if (json_extract_u64_field(lb, "synced_at_us", &v))
-            e.synced_at_us = (int64) v;
-        if (json_extract_u64_field(lb, "flags", &v))
-            e.flags = (uint32) v;
-        entries[n++] = e;
+
+        const char *lb = strchr(line.data, '{');
+        if (lb)
+        {
+            StandbyStateEntry e;
+            memset(&e, 0, sizeof(e));
+            uint64 v = 0;
+            if (json_extract_u64_field(lb, "relid", &v) && v != 0)
+            {
+                e.relid = (Oid) v;
+                (void) json_extract_str_field(lb, "mirror_name", e.mirror_name, sizeof(e.mirror_name));
+                (void) json_extract_str_field(lb, "dir_path", e.dir_path, sizeof(e.dir_path));
+                if (json_extract_u64_field(lb, "synced_lsn", &v))
+                    e.synced_lsn = (XLogRecPtr) v;
+                if (json_extract_u64_field(lb, "row_count", &v))
+                    e.row_count = (int64) v;
+                if (json_extract_u64_field(lb, "schema_hash", &v))
+                    e.schema_hash = (int64) v;
+                if (json_extract_u64_field(lb, "disk_bytes", &v))
+                    e.disk_bytes = (int64) v;
+                if (json_extract_u64_field(lb, "synced_at_us", &v))
+                    e.synced_at_us = (int64) v;
+                if (json_extract_u64_field(lb, "flags", &v))
+                    e.flags = (uint32) v;
+                entries[n++] = e;
+            }
+        }
+        resetStringInfo(&line);
     }
+    pfree(line.data);
     fclose(fp);
     return n;
 }
@@ -2166,6 +2197,89 @@ pg_warp_standby_remove_mirror(Oid relid)
     }
 }
 
+void
+pg_warp_standby_reconcile_mirrors(const Oid *live_relids, uint64 n_live)
+{
+    char json_path[MAXPGPATH];
+    char lock_path[MAXPGPATH];
+    if (!standby_state_paths(json_path, sizeof(json_path), lock_path, sizeof(lock_path)))
+        return;
+
+    int lfd = open(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
+    if (lfd >= 0)
+        (void) flock(lfd, LOCK_EX);
+
+    StandbyStateEntry *entries = (StandbyStateEntry *) palloc0(sizeof(StandbyStateEntry) * PG_WARP_MAX_MIRRORS);
+    int                n = standby_read_entries_unlocked(json_path, entries, PG_WARP_MAX_MIRRORS);
+    int                dst = 0;
+    bool               changed = false;
+    for (int i = 0; i < n; i++)
+    {
+        bool still_live = false;
+        for (uint64 k = 0; k < n_live; k++)
+        {
+            if (live_relids && live_relids[k] == entries[i].relid)
+            {
+                still_live = true;
+                break;
+            }
+        }
+        if (!still_live)
+        {
+            if (entries[i].dir_path[0])
+                pg_warp_remove_mirror_dir(entries[i].dir_path);
+            if (pg_warp_shmem_available())
+                pg_warp_shmem_remove_mirror(MyDatabaseId, entries[i].relid);
+            changed = true;
+            continue;
+        }
+        entries[dst++] = entries[i];
+    }
+    if (changed)
+        (void) standby_write_entries_unlocked(json_path, entries, dst);
+
+    pfree(entries);
+    if (lfd >= 0)
+    {
+        (void) flock(lfd, LOCK_UN);
+        close(lfd);
+    }
+}
+
+void
+pg_warp_standby_cleanup_on_promotion(void)
+{
+    char json_path[MAXPGPATH];
+    char lock_path[MAXPGPATH];
+    if (!standby_state_paths(json_path, sizeof(json_path), lock_path, sizeof(lock_path)))
+        return;
+    struct stat st;
+    if (stat(json_path, &st) != 0)
+        return;
+
+    int lfd = open(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
+    if (lfd >= 0)
+        (void) flock(lfd, LOCK_EX);
+
+    StandbyStateEntry *entries = (StandbyStateEntry *) palloc0(sizeof(StandbyStateEntry) * PG_WARP_MAX_MIRRORS);
+    int                n = standby_read_entries_unlocked(json_path, entries, PG_WARP_MAX_MIRRORS);
+    for (int i = 0; i < n; i++)
+    {
+        if (entries[i].dir_path[0])
+            pg_warp_remove_mirror_dir(entries[i].dir_path);
+        if (pg_warp_shmem_available())
+            pg_warp_shmem_mark_full_resync(MyDatabaseId, entries[i].relid);
+    }
+    pfree(entries);
+    (void) unlink(json_path);
+
+    if (lfd >= 0)
+    {
+        (void) flock(lfd, LOCK_UN);
+        close(lfd);
+    }
+}
+
 /* -------------------------------------------------------------------------
  * Schema fingerprint (64-bit FNV-1a) and primary-key extraction
  * ------------------------------------------------------------------------- */
@@ -2220,10 +2334,12 @@ verify_pgvector_type_oid(Oid candidate)
     HeapTuple ptup = SearchSysCache1(PROCOID, ObjectIdGetDatum(in_oid));
     if (!HeapTupleIsValid(ptup))
         return false;
-    bool  isnull = false;
-    Datum src_d = SysCacheGetAttr(PROCOID, ptup, Anum_pg_proc_prosrc, &isnull);
-    bool  ok = false;
-    if (!isnull)
+    Form_pg_proc pform = (Form_pg_proc) GETSTRUCT(ptup);
+    bool         is_c = (pform->prolang == ClanguageId);
+    bool         isnull = false;
+    Datum        src_d = SysCacheGetAttr(PROCOID, ptup, Anum_pg_proc_prosrc, &isnull);
+    bool         ok = false;
+    if (is_c && !isnull)
     {
         char *psrc = TextDatumGetCString(src_d);
         ok = (strcmp(psrc, "vector_in") == 0);
@@ -2239,9 +2355,10 @@ pg_warp_get_pgvector_oid(void)
     if (!g_pgvector_cb_registered)
     {
         CacheRegisterSyscacheCallback(TYPEOID, pg_warp_pgvector_type_inval_cb, (Datum) 0);
+        CacheRegisterSyscacheCallback(PROCOID, pg_warp_pgvector_type_inval_cb, (Datum) 0);
         g_pgvector_cb_registered = true;
     }
-    if (g_pgvector_oid_checked)
+    if (g_pgvector_oid_checked && OidIsValid(g_pgvector_oid))
         return g_pgvector_oid;
 
     Oid found = InvalidOid;
@@ -2263,8 +2380,11 @@ pg_warp_get_pgvector_oid(void)
         }
     }
 
-    g_pgvector_oid = found;
-    g_pgvector_oid_checked = true;
+    if (OidIsValid(found))
+    {
+        g_pgvector_oid = found;
+        g_pgvector_oid_checked = true;
+    }
     return found;
 }
 
@@ -2611,6 +2731,10 @@ pg_warp_check_mirror_fresh_for_snapshot(const PgWarpMirrorInfo *mi, Oid relid)
         }
         return false;
     }
+
+    /* Post-promotion safety: never serve a mirror built in standby mode as fresh on a primary */
+    if ((mi->flags & PG_WARP_FLAG_STANDBY) != 0)
+        return false;
 
     uint64 ref_next_fxid = U64FromFullTransactionId(ReadNextFullTransactionId());
 
@@ -4021,6 +4145,15 @@ pg_warp_create_ann_index(PG_FUNCTION_ARGS)
         ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                         errmsg("pg_warp: IVF-PQ ANN index requires WarpDB v2.8.0+ (WARPDB_CAP_IVFPQ_ANN)")));
 
+    /* Serialize ANN index creation against concurrent sync/drop via PG_WARP_LOCK_MIRROR_NS */
+    if (SPI_connect() == SPI_OK_CONNECT)
+    {
+        Oid   lt[2] = {INT4OID, INT4OID};
+        Datum lv[2] = {Int32GetDatum(PG_WARP_LOCK_MIRROR_NS), Int32GetDatum((int32) relid)};
+        (void) SPI_execute_with_args("SELECT pg_advisory_xact_lock($1, $2)", 2, lt, lv, NULL, false, 1);
+        SPI_finish();
+    }
+
     PgWarpMirrorInfo mi;
     if (!pg_warp_lookup_mirror(relid, &mi) || !mi.dir_path[0])
         ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -4057,6 +4190,12 @@ pg_warp_create_ann_index(PG_FUNCTION_ARGS)
                         errmsg("pg_warp: create_ann_index failed: %s",
                                api->last_error_fn ? api->last_error_fn() : "unknown")));
     api->result_free_fn(res);
+    if (pg_warp_shmem_available())
+    {
+        mi.synced_epoch++;
+        (void) pg_warp_shmem_upsert_mirror(MyDatabaseId, &mi, true, false);
+        pg_warp_shmem_broadcast_sync();
+    }
     PG_RETURN_TEXT_P(cstring_to_text(idx_name));
 }
 
@@ -4085,6 +4224,14 @@ pg_warp_drop_ann_index(PG_FUNCTION_ARGS)
     if (!api || !api->available || (api->capabilities & WARPDB_CAP_IVFPQ_ANN) == 0ULL)
         ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                         errmsg("pg_warp: IVF-PQ ANN index requires WarpDB v2.8.0+ (WARPDB_CAP_IVFPQ_ANN)")));
+
+    if (SPI_connect() == SPI_OK_CONNECT)
+    {
+        Oid   lt[2] = {INT4OID, INT4OID};
+        Datum lv[2] = {Int32GetDatum(PG_WARP_LOCK_MIRROR_NS), Int32GetDatum((int32) relid)};
+        (void) SPI_execute_with_args("SELECT pg_advisory_xact_lock($1, $2)", 2, lt, lv, NULL, false, 1);
+        SPI_finish();
+    }
 
     PgWarpMirrorInfo mi;
     if (!pg_warp_lookup_mirror(relid, &mi) || !mi.dir_path[0])
@@ -4115,5 +4262,11 @@ pg_warp_drop_ann_index(PG_FUNCTION_ARGS)
                         errmsg("pg_warp: drop_ann_index failed: %s",
                                api->last_error_fn ? api->last_error_fn() : "unknown")));
     api->result_free_fn(res);
+    if (pg_warp_shmem_available())
+    {
+        mi.synced_epoch++;
+        (void) pg_warp_shmem_upsert_mirror(MyDatabaseId, &mi, true, false);
+        pg_warp_shmem_broadcast_sync();
+    }
     PG_RETURN_BOOL(true);
 }

@@ -75,6 +75,8 @@ pg_warp_col_bitmap_test(const uint64 *bm, AttrNumber attnum)
 #define PG_WARP_FLAG_LOGICAL           (1U << 1)
 #define PG_WARP_FLAG_HAS_PREPARED_2PC  (1U << 2)
 #define PG_WARP_FLAG_ALL_ASCII         (1U << 3)
+#define PG_WARP_FLAG_HAS_ZERO_NORM_VEC (1U << 4)
+#define PG_WARP_FLAG_STANDBY           (1U << 5)
 
 /* -------------------------------------------------------------------------
  * GUCs (defined in pg_warp_init.c)
@@ -360,6 +362,8 @@ XLogRecPtr pg_warp_current_wal_lsn(void);
 bool pg_warp_standby_load_mirror(Oid relid, PgWarpMirrorInfo *io_mi);
 bool pg_warp_standby_save_mirror(const PgWarpMirrorInfo *mi);
 void pg_warp_standby_remove_mirror(Oid relid);
+void pg_warp_standby_reconcile_mirrors(const Oid *live_relids, uint64 n_live);
+void pg_warp_standby_cleanup_on_promotion(void);
 void pg_warp_remove_mirror_dir(const char *dir_path);
 void pg_warp_remove_db_dir(Oid dbid);
 
@@ -420,6 +424,8 @@ bool pg_warp_arrow_batch_append_tuple(
     TupleDesc                tupdesc);
 int64 pg_warp_arrow_batch_num_rows(const PgWarpArrowBatchBuilder *b);
 bool  pg_warp_arrow_batch_has_non_ascii(const PgWarpArrowBatchBuilder *b);
+bool  pg_warp_arrow_batch_has_zero_norm_vec(const PgWarpArrowBatchBuilder *b);
+bool  pg_warp_arrow_last_scan_had_zero_norm_vec(void);
 void  pg_warp_arrow_batch_set_soft_fail(PgWarpArrowBatchBuilder *b, bool soft_fail);
 bool  pg_warp_arrow_batch_unsupported_hit(const PgWarpArrowBatchBuilder *b);
 bool pg_warp_arrow_batch_finalize(

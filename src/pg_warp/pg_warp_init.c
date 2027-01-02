@@ -18,6 +18,7 @@
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "storage/ipc.h"
+#include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/jsonb.h"
@@ -67,7 +68,38 @@ int    pg_warp_guc_ann_nprobe = 16;
 planner_hook_type pg_warp_prev_planner_hook = NULL;
 int               pg_warp_internal_spi_depth = 0;
 static object_access_hook_type pg_warp_prev_object_access_hook = NULL;
+static ProcessUtility_hook_type pg_warp_prev_utility_hook = NULL;
 static pid_t                   g_exit_hooks_pid = 0;
+
+static void
+pg_warp_utility_hook(
+    PlannedStmt             *pstmt,
+    const char              *queryString,
+    bool                     readOnlyTree,
+    ProcessUtilityContext    context,
+    ParamListInfo            params,
+    QueryEnvironment        *queryEnv,
+    DestReceiver            *dest,
+    QueryCompletion         *qc)
+{
+    Node *parsetree = pstmt ? pstmt->utilityStmt : NULL;
+    bool  is_discard = (parsetree != NULL && IsA(parsetree, DiscardStmt));
+
+    if (pg_warp_prev_utility_hook)
+        pg_warp_prev_utility_hook(pstmt, queryString, readOnlyTree, context,
+                                  params, queryEnv, dest, qc);
+    else
+        standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
+                                params, queryEnv, dest, qc);
+
+    /* Pooler hygiene: DISCARD ALL / PLANS / TEMP wipes session WarpDB secrets & temp state */
+    if (is_discard)
+    {
+        DiscardStmt *ds = (DiscardStmt *) parsetree;
+        if (ds->target == DISCARD_ALL || ds->target == DISCARD_PLANS || ds->target == DISCARD_TEMP)
+            pg_warp_close_backend_session();
+    }
+}
 
 extern void pg_warp_install_shmem_hooks(void);
 
@@ -675,6 +707,9 @@ _PG_init(void)
     pg_warp_prev_object_access_hook = object_access_hook;
     object_access_hook = pg_warp_object_access_hook;
 
+    pg_warp_prev_utility_hook = ProcessUtility_hook;
+    ProcessUtility_hook = pg_warp_utility_hook;
+
     RegisterXactCallback(pg_warp_xact_callback, NULL);
     RegisterSubXactCallback(pg_warp_subxact_callback, NULL);
     /* Backend exit hooks are registered lazily per backend PID via
@@ -706,7 +741,7 @@ pg_warp_status(PG_FUNCTION_ARGS)
 
     initStringInfo(&buf);
     appendStringInfo(&buf,
-        "{\"version\":\"0.13.0\","
+        "{\"version\":\"1.0.0\","
         "\"libwarpdb_available\":%s,"
         "\"warpdb_abi_version\":%u,"
         "\"warpdb_capabilities\":%llu,"

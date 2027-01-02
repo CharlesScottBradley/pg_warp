@@ -39,6 +39,7 @@
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
 #include "optimizer/restrictinfo.h"
+#include "optimizer/tlist.h"
 #include "parser/parsetree.h"
 #include "pgtime.h"
 #include "utils/builtins.h"
@@ -83,7 +84,9 @@ struct WarpDBScanState
     MemoryContext        row_cxt;
     PgWarpTzReq          tz_req;
     PgWarpSubtreeKind    pushdown_kind;
-    bool                 decomposed_target;
+    Oid                  planned_current_user;
+    Oid                  planned_session_user;
+    int                  eflags;
     warpdb_result_t     *result;
     struct ArrowSchema   arrow_schema;
     struct ArrowArray    arrow_array;
@@ -449,7 +452,7 @@ build_warp_options_json(ParamListInfo pinfo, int n_params, const char *in_sql,
                         goto fail;
                     int64_t ts = (int64_t) pts + PG_WARP_EPOCH_USECS_OFFSET;
                     appendStringInfo(&buf, "{\"__warp_type__\":\"%s\",\"v\":%lld}",
-                                     prm->ptype == TIMESTAMPTZOID ? "timestamptz" : "timestamp",
+                                     base_ptype == TIMESTAMPTZOID ? "timestamptz" : "timestamp",
                                      (long long) ts);
                     break;
                 }
@@ -626,7 +629,7 @@ warp_activate_fallback(WarpDBScanState *ws)
     if (!ws->fallback_ps)
     {
         Plan *fb_plan = (Plan *) linitial(cscan->custom_plans);
-        ws->fallback_ps = ExecInitNode(fb_plan, estate, 0);
+        ws->fallback_ps = ExecInitNode(fb_plan, estate, ws->eflags);
     }
     else
     {
@@ -646,14 +649,22 @@ warp_execute_now(WarpDBScanState *ws)
 
     warp_release_result(ws);
     if (ws->row_cxt)
-    {
-        MemoryContextDelete(ws->row_cxt);
-        ws->row_cxt = NULL;
-    }
+        MemoryContextReset(ws->row_cxt);
     ws->use_fallback = false;
     ws->stats_backend[0] = '\0';
     ws->stats_exec_ms = 0.0;
     ws->stats_compile_ms = 0.0;
+
+    /* Fall back cleanly if CURRENT_USER or SESSION_USER changed after plan preparation */
+    if ((OidIsValid(ws->planned_current_user) && GetUserId() != ws->planned_current_user) ||
+        (OidIsValid(ws->planned_session_user) && GetSessionUserId() != ws->planned_session_user))
+    {
+        pg_warp_record_decline(PG_WARP_DECLINE_UNSUPPORTED_SQL,
+                               "role or session user changed after plan preparation");
+        if (warp_activate_fallback(ws))
+            return;
+        ereport(ERROR, (errmsg("pg_warp: role-change fallback unavailable")));
+    }
 
     /* Fall back cleanly if pg_warp.accelerate was turned off after plan preparation */
     if (!pg_warp_guc_accelerate)
@@ -952,9 +963,13 @@ warp_begin_custom_scan(CustomScanState *node, EState *estate, int eflags)
     ws->pushdown_kind = (list_length(cscan->custom_private) >= 7)
                             ? (PgWarpSubtreeKind) intVal(list_nth(cscan->custom_private, 6))
                             : PG_WARP_SUBTREE_WHOLE_QUERY;
-    ws->decomposed_target = (list_length(cscan->custom_private) >= 8)
-                                ? (intVal(list_nth(cscan->custom_private, 7)) != 0)
-                                : false;
+    ws->planned_current_user = (list_length(cscan->custom_private) >= 8)
+                                   ? (Oid) intVal(list_nth(cscan->custom_private, 7))
+                                   : InvalidOid;
+    ws->planned_session_user = (list_length(cscan->custom_private) >= 9)
+                                   ? (Oid) intVal(list_nth(cscan->custom_private, 8))
+                                   : InvalidOid;
+    ws->eflags = eflags;
     ws->row_cxt = NULL;
     ws->hybrid_entries = NULL;
     ws->n_hybrid = 0;
@@ -1075,22 +1090,7 @@ warp_exec_custom_scan(CustomScanState *node)
     {
         if (!ws->fallback_ps)
             return ExecClearTuple(node->ss.ss_ScanTupleSlot);
-        /* Fallback plan already evaluates all base/join/having quals once.
-         * If an outer projection was folded into CustomScan's targetlist on top
-         * of an un-decomposed reltarget, apply ps_ProjInfo over fb_slot. When
-         * decomposed_target is true, fb_plan already evaluated rel->reltarget
-         * directly so returning fb_slot avoids double-evaluating outer UDFs. */
-        TupleTableSlot *fb_slot = ExecProcNode(ws->fallback_ps);
-        if (TupIsNull(fb_slot))
-            return fb_slot;
-        if (node->ss.ps.ps_ProjInfo && !ws->decomposed_target)
-        {
-            ExprContext *econtext = node->ss.ps.ps_ExprContext;
-            ResetExprContext(econtext);
-            econtext->ecxt_scantuple = fb_slot;
-            return ExecProject(node->ss.ps.ps_ProjInfo);
-        }
-        return fb_slot;
+        return ExecProcNode(ws->fallback_ps);
     }
 
     /* Fast path for whole-query CustomScan with no leftover quals or projection */
@@ -1136,7 +1136,11 @@ warp_rescan_custom_scan(CustomScanState *node)
     if (ws->use_fallback)
     {
         if (ws->fallback_ps)
+        {
+            if (node->ss.ps.chgParam != NULL)
+                UpdateChangedParamSet(ws->fallback_ps, node->ss.ps.chgParam);
             ExecReScan(ws->fallback_ps);
+        }
         return;
     }
 
@@ -1345,13 +1349,20 @@ find_cheapest_native_path(const RelOptInfo *rel)
     foreach(lc, rel->pathlist)
     {
         Path *p = (Path *) lfirst(lc);
-        if (is_warp_custom_path(p) || p->param_info != NULL)
+        if (IsA(p, CustomPath) || p->param_info != NULL)
             continue;
         if (!best || p->total_cost < best->total_cost)
             best = p;
     }
     return best;
 }
+
+static pg_noinline bool warp_try_deparse_relopt_safe(
+    PlannerInfo *root, RelOptInfo *rel, PgWarpSubtreeKind kind,
+    PgWarpJoinNode *jnode, List *target_exprs, List *candidate_quals,
+    List *extra_tlist, bool allow_leftover, List **out_scan_exprs,
+    List **out_pushed_quals, List **out_leftover_quals,
+    bool *out_decomposed_target, PgWarpDeparsedQuery *out);
 
 static PgWarpJoinNode *
 find_warp_join_node_for_rel(PlannerInfo *root, RelOptInfo *rel, bool require_no_leftover)
@@ -1417,9 +1428,9 @@ find_warp_join_node_for_rel(PlannerInfo *root, RelOptInfo *rel, bool require_no_
                     List               *pushed = NIL;
                     List               *leftover = NIL;
                     PgWarpDeparsedQuery tmp_dep;
-                    if (!pg_warp_deparse_relopt(root, rel, PG_WARP_SUBTREE_REL, bn,
-                                                NIL, cand_quals, NIL, !require_no_leftover,
-                                                NULL, &pushed, &leftover, NULL, &tmp_dep))
+                    if (!warp_try_deparse_relopt_safe(root, rel, PG_WARP_SUBTREE_REL, bn,
+                                                      NIL, cand_quals, NIL, !require_no_leftover,
+                                                      NULL, &pushed, &leftover, NULL, &tmp_dep))
                         return NULL;
                     pg_warp_free_deparsed(&tmp_dep);
                     bn->base_quals = pushed;
@@ -1481,6 +1492,28 @@ warp_plan_custom_path(PlannerInfo *root, RelOptInfo *rel,
         resno++;
     }
 
+    /* Ensure fallback Plan emits the exact targetlist expected by cscan's parent,
+     * wrapping fb_plan in a Result node if tlist differs from fb_plan->targetlist. */
+    List *fb_plans = custom_plans;
+    if (fb_plans != NIL)
+    {
+        Plan *fb_plan = (Plan *) linitial(fb_plans);
+        if (fb_plan && !tlist_same_exprs(fb_plan->targetlist, tlist))
+        {
+            Result *res = makeNode(Result);
+            res->plan.startup_cost = fb_plan->startup_cost;
+            res->plan.total_cost = fb_plan->total_cost;
+            res->plan.plan_rows = fb_plan->plan_rows;
+            res->plan.plan_width = fb_plan->plan_width;
+            res->plan.targetlist = (List *) copyObject(tlist);
+            res->plan.qual = NIL;
+            res->plan.lefttree = fb_plan;
+            res->plan.righttree = NULL;
+            res->resconstantqual = NULL;
+            fb_plans = list_make1(res);
+        }
+    }
+
     CustomScan *cscan = makeNode(CustomScan);
     cscan->scan.plan.startup_cost = best_path->path.startup_cost;
     cscan->scan.plan.total_cost = best_path->path.total_cost;
@@ -1492,7 +1525,7 @@ warp_plan_custom_path(PlannerInfo *root, RelOptInfo *rel,
     cscan->scan.plan.righttree = NULL;
     cscan->scan.scanrelid = 0;
     cscan->flags = 0;
-    cscan->custom_plans = custom_plans;
+    cscan->custom_plans = fb_plans;
     cscan->custom_exprs = NIL;
     cscan->custom_scan_tlist = scan_tlist;
     cscan->custom_relids = rel->relids ? bms_copy(rel->relids) : bms_copy(info->input_relids);
@@ -1507,7 +1540,8 @@ warp_plan_custom_path(PlannerInfo *root, RelOptInfo *rel,
         hybrid_specs);
     cscan->custom_private = lappend(cscan->custom_private, makeInteger((int) info->dep.tz_req));
     cscan->custom_private = lappend(cscan->custom_private, makeInteger((int) info->kind));
-    cscan->custom_private = lappend(cscan->custom_private, makeInteger(info->decomposed_target ? 1 : 0));
+    cscan->custom_private = lappend(cscan->custom_private, makeInteger((int) GetUserId()));
+    cscan->custom_private = lappend(cscan->custom_private, makeInteger((int) GetSessionUserId()));
 
     g_subtree_had_pushdown = true;
     foreach(lc, info->dep.dep_rel_oids)
@@ -1549,7 +1583,6 @@ clone_path_shell(const Path *p)
         case T_ProjectionPath:      sz = sizeof(ProjectionPath); break;
         case T_MaterialPath:        sz = sizeof(MaterialPath); break;
         case T_MemoizePath:         sz = sizeof(MemoizePath); break;
-        case T_CustomPath:          sz = sizeof(CustomPath); break;
         default:                    return NULL;
     }
 
@@ -1807,17 +1840,26 @@ pg_warp_set_join_pathlist_hook(PlannerInfo *root, RelOptInfo *joinrel,
         foreach(lc, extra->restrictlist)
         {
             RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
-            if (rinfo->pseudoconstant)
-            {
-                pseudo_quals = lappend(pseudo_quals, rinfo->clause);
-                continue;
-            }
             if (jointype == JOIN_LEFT)
             {
-                if (RINFO_IS_PUSHED_DOWN(rinfo, joinrel->relids))
-                    post_quals = lappend(post_quals, rinfo->clause);
-                else
+                if (!RINFO_IS_PUSHED_DOWN(rinfo, joinrel->relids))
+                {
+                    /* LEFT JOIN ON quals (including pseudoconstants like ON ... AND false)
+                     * MUST remain ON quals so unmatched outer rows emit NULL-extended rows. */
                     on_quals = lappend(on_quals, rinfo->clause);
+                }
+                else if (rinfo->pseudoconstant)
+                {
+                    pseudo_quals = lappend(pseudo_quals, rinfo->clause);
+                }
+                else
+                {
+                    post_quals = lappend(post_quals, rinfo->clause);
+                }
+            }
+            else if (rinfo->pseudoconstant)
+            {
+                pseudo_quals = lappend(pseudo_quals, rinfo->clause);
             }
             else
             {
@@ -2006,25 +2048,27 @@ pg_warp_planner_hook(
             if (deparsed_ok)
                 g_in_planner_hook = true;
 
+            volatile bool  had_subtree = false;
+            List *volatile subtree_deps = NIL;
+
             PG_TRY();
             {
                 if (pg_warp_prev_planner_hook)
                     pg_plan = pg_warp_prev_planner_hook(parse, query_string, cursorOptions, boundParams);
                 else
                     pg_plan = standard_planner(parse, query_string, cursorOptions, boundParams);
+                had_subtree = g_subtree_had_pushdown;
+                subtree_deps = g_subtree_dep_oids;
             }
             PG_FINALLY();
             {
                 g_in_planner_hook = false;
                 g_suppress_subtree_hooks = prev_suppress;
                 g_subtree_active = prev_active;
+                g_subtree_had_pushdown = prev_had;
+                g_subtree_dep_oids = prev_deps;
             }
             PG_END_TRY();
-
-            bool  had_subtree = g_subtree_had_pushdown;
-            List *subtree_deps = g_subtree_dep_oids;
-            g_subtree_had_pushdown = prev_had;
-            g_subtree_dep_oids = prev_deps;
 
             if (!pg_plan || !pg_plan->planTree)
             {
@@ -2130,6 +2174,10 @@ pg_warp_planner_hook(
                                                 makeInteger((int) dep.tz_req));
                 cscan->custom_private = lappend(cscan->custom_private,
                                                 makeInteger((int) PG_WARP_SUBTREE_WHOLE_QUERY));
+                cscan->custom_private = lappend(cscan->custom_private,
+                                                makeInteger((int) GetUserId()));
+                cscan->custom_private = lappend(cscan->custom_private,
+                                                makeInteger((int) GetSessionUserId()));
 
                 pg_plan->planTree = (Plan *) cscan;
                 pg_plan->transientPlan = true;

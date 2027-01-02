@@ -86,7 +86,7 @@ def test_gucs_status_stats_and_upgrade() -> None:
         assert pg.query_rows("SELECT extversion FROM pg_extension WHERE extname = 'pg_warp';") == ["0.9.0"]
 
         st = json.loads(_val(pg, "SELECT warp.status()::text;"))
-        assert st["version"] == "0.13.0", st
+        assert st["version"] == "1.0.0", st
         assert st["gpu"] == "auto", st
         assert st["gpu_memory_limit_mb"] == 0, st
         assert st["warpdb_abi_version"] == 2, st

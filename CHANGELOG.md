@@ -2,6 +2,27 @@
 
 All notable changes to `pg_warp` are documented in this file.
 
+## [1.0.0] - 2027-01-02
+
+### Production 1.0.0 Release: Pre-1.0 Adversarial Red-Team Hardening, `WarpDB v2.9.3` Alignment, and Large-Scale Benchmarks
+- **Runtime Alignment (`deps.env`, `pg_warp.control`, `META.json`, `Makefile`, `docker/Dockerfile`, `.github/workflows/ci.yml`, `sql/pg_warp--{0.13.0--1.0.0,1.0.0}.sql`):**
+  - Rolled `deps.env` programmatically to `WARPDB_VERSION="v2.9.3"` with verified SHA-256 digests across `darwin-arm64`, `linux-aarch64`, and `linux-x86_64` (bringing all 19 Wave 5 WarpDB red-team fixes, `WarpAtomicBuf<T>` C++23 spill-mode fix, and Linux `memfd_create` SHM backing eliminating `/dev/shm` container `SIGBUS` on multi-gigabyte tables while preserving `WARPDB_C_ABI_VERSION == 2`, `warpdb_capabilities() == 0xFFFFF`, and zero hard link dependencies).
+- **Standalone `warpjit` Hardening (`src/warpjit/{warpjit_ops,warpjit_host}.c`):**
+  - Gated glibc `C.UTF-8` bytewise ordering on `PG_UTF8`, required deterministic collations on inline `F_TEXTLIKE`/`F_TEXTNLIKE`, and preserved `tv[2]` when `n == 0.0` in `wj_float8_accum_fast`.
+- **Two-Tier Planner, Subtree `CustomPath`, and Session Lifecycle (`src/pg_warp/{pg_warp_planner,pg_warp_init,pg_warp_catalog}.c`):**
+  - Checked `RINFO_IS_PUSHED_DOWN` before `rinfo->pseudoconstant` on `JOIN_LEFT` so `ON ... AND false` stays in `ON` quals.
+  - Replaced `decomposed_target` projection overrides with a native PostgreSQL `Result` wrapper node in `warp_plan_custom_path()`, keeping `ExecProcNode(ws->fallback_ps)` unconditional on fallback.
+  - Replaced `MemoryContextDelete(ws->row_cxt)` with `MemoryContextReset(ws->row_cxt)`, verified `planned_current_user` and `planned_session_user` on cached plans, preserved `ws->eflags` and propagated `UpdateChangedParamSet()` in `warp_rescan_custom_scan()`, restored subtree globals inside `PG_FINALLY()`, skipped `CustomPath` in `find_cheapest_native_path()`, routed `find_warp_join_node_for_rel()` through `warp_try_deparse_relopt_safe()`, and fixed domain `TIMESTAMPTZOID` checks.
+  - Added `ProcessUtility_hook` handling for `DISCARD ALL`, `DISCARD PLANS`, and `DISCARD TEMP` to close the backend WarpDB session and wipe session-scoped HTTP secrets.
+- **Deparser, RLS Security Barriers, Storage, and Hot Standby HA (`src/pg_warp/{pg_warp_deparse,pg_warp_srf,pg_warp_arrow,pg_warp_sync,pg_warp_internal}.*`):**
+  - Unwrapped `getBaseType()` in type and `BPCHAROID` checks, removed `PG_UNICODE_FAST` from `collation_ok_for_unicode_casefold()`, hardened `is_re2_safe_regex_pattern()` with `pg_regcomp()` plus POSIX bracket and nested quantifier rejection, fixed `regexp_like` `'c'` flag reset, tightened `string_agg`/`jsonb_agg`/`DISTINCT ORDER BY`, verified `col_dim`/`ClanguageId`/`PG_WARP_FLAG_HAS_ZERO_NORM_VEC` on `pgvector` operators, gated `setOperations` and `rti_unnest_arg` against RLS, and hardened Tier 2 `pg_warp_deparse_relopt()` with `checkAsUser`, leakproof candidate-qual enforcement on RLS tables, `relopt_agg_scan_walker()`, `gclause` checks, and nested `securityQuals` unwrapping.
+  - Blocked `export_iceberg` targeting `$PGDATA` directly or symlinked `data/`/`metadata/` subdirs, added case-insensitive `create_secret` types plus `'hf'`, switched PTX socket to relative `./pg_warp_jit.sock`, hydrated shared memory and added DB-scoped advisory locking in `check_mirror_disk_budget()`, added dynamic line reading and JSON unescaping in `standby_read_entries_unlocked()`, added `PG_WARP_FLAG_STANDBY` post-promotion invalidation, reconciliation, and per-relid `flock` locking, restored catalog `columns` on cold restart, hardened `pg_warp_get_pgvector_oid()` with `PROCOID` invalidation and `ClanguageId`, serialized `create_ann_index`/`drop_ann_index`, and tracked `has_zero_norm_vec` and untyped all-NULL vector `"+l"` emission in `pg_warp_arrow.c`.
+- **Verification & Locked Large-Scale Benchmarks (`tests/test_v1_0_redteam_hardening.py`, `bench/run_{tpch_scale_bench,clickbench,pgvector_scale_bench}.py`, `results/v1_0_*.json`, `docs/V1_0_VERDICT.md`):**
+  - Verified `17/17` test suites on macOS PG 18.6 and ARM64 Linux Docker PG 16, 17, and 18 + live NVIDIA GB10 GPU + `pgvector` + PG 18 `UBSan` (`0` warnings under `-Wall -Wextra -Werror`, `0` sanitizer findings, `0` hard link dependencies).
+  - Locked TPC-H SF10 (60M rows): `1,164.61 ms` all 22/22 (`47.75x` total / `25.98x` geomean on 18 completed Stock PG queries + 4 Stock PG timeouts >120s) on Apple M5 Max and `2,145.04 ms` all 22/22 (`38.72x` total / `23.45x` geomean) on ARM64 Linux, with `22/22` exact parity under `pg_warp.memory_limit = '4GB'` spilling 5.30 to 5.42 GB to disk.
+  - Locked ClickBench 43Q (2M rows, 105 cols): `43/43` accelerated, `17.89x` geomean on Apple M5 Max (`42/43` wins) and `10.71x` geomean on ARM64 Linux (`41/43` wins).
+  - Locked `pgvector` 100K/1M/10M x 128D shootout on ARM64 Linux + GB10: exact filtered `pg_warp` CPU reaches `0.82 ms` (`9.4x` vs. `pgvector` exact), `1.14 ms` (`29.2x`), and `6.01 ms` (`40.0x`) at `1.000` recall with zero index build; GPU exact reaches `1.57 ms`, `9.11 ms`, and `49.16 ms` unfiltered; IVF-PQ builds 10M vectors in `78.59 s` and queries in `25.51 ms` (`ivfpq-cuda`).
+
 ## [0.13.0] - 2027-01-02
 
 ### Wave 4: `WarpDB v2.9.0` Spill Alignment, Selective Column Mirrors, Mirror Disk Budgets, Physical Hot Standby HA, and Hardened Cloud Remote I/O
