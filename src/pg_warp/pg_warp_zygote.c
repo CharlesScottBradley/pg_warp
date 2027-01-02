@@ -17,6 +17,7 @@
  */
 
 #include "pg_warp_internal.h"
+#include "warpcc_cuda.h"
 #include "warpcc_jit.h"
 #include "warpcc_resolve.h"
 #include "zygote_ipc.h"
@@ -78,6 +79,21 @@ typedef struct ZygoteWarpccApi
     int           (*compile_blob)(WarpccJitCtx *, const char *, size_t, uint8_t **, size_t *, char **);
     void          (*free_fn)(void *);
 } ZygoteWarpccApi;
+
+/* Optional CPU-only CUDA PTX compiler API (libwarpcc_cuda.so; ZERO libcuda!) */
+typedef struct ZygoteCudaApi
+{
+    void            *dl;
+    bool             probed;
+    bool             ok;
+    uint32_t       (*abi_version)(void);
+    void           (*opts_init)(WarpccCudaOpts *);
+    WarpccCudaCtx *(*create)(const WarpccCudaOpts *, char **);
+    void           (*destroy)(WarpccCudaCtx *);
+    int            (*compile_ptx)(WarpccCudaCtx *, const char *, size_t, uint32_t, uint32_t, char **, size_t *, char **);
+    void           (*free_fn)(void *);
+    WarpccCudaCtx   *ctx;
+} ZygoteCudaApi;
 
 /* -------------------------------------------------------------------------
  * O(1) hash + intrusive LRU blob cache keyed by actual source content hash
@@ -396,6 +412,129 @@ zygote_load_libwarpcc(ZygoteWarpccApi *api)
     return false;
 }
 
+#if defined(__linux__)
+static bool
+zygote_try_dlopen_cuda(ZygoteCudaApi *capi, const char *path)
+{
+    if (!path || !path[0])
+        return false;
+    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h)
+        return false;
+
+    uint32_t (*abi_ver)(void) = (uint32_t (*)(void)) dlsym(h, "warpcc_cuda_abi_version");
+    capi->opts_init = (void (*)(WarpccCudaOpts *)) dlsym(h, "warpcc_cuda_opts_init");
+    capi->create = (WarpccCudaCtx *(*)(const WarpccCudaOpts *, char **)) dlsym(h, "warpcc_cuda_create");
+    capi->destroy = (void (*)(WarpccCudaCtx *)) dlsym(h, "warpcc_cuda_destroy");
+    capi->compile_ptx = (int (*)(WarpccCudaCtx *, const char *, size_t, uint32_t, uint32_t, char **, size_t *, char **))
+        dlsym(h, "warpcc_cuda_compile_ptx");
+    capi->free_fn = (void (*)(void *)) dlsym(h, "warpcc_cuda_free");
+    capi->abi_version = abi_ver;
+
+    if (!capi->opts_init || !capi->create || !capi->destroy || !capi->compile_ptx || !capi->free_fn ||
+        !abi_ver || abi_ver() != WARPCC_CUDA_ABI_VERSION)
+    {
+        dlclose(h);
+        capi->dl = NULL;
+        capi->ok = false;
+        return false;
+    }
+    (void) dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+    capi->dl = h;
+    capi->ok = true;
+    return true;
+}
+#endif
+
+static bool
+zygote_ensure_cuda_api(ZygoteCudaApi *capi)
+{
+    if (capi->probed)
+        return capi->ok;
+    capi->probed = true;
+#if defined(__linux__)
+    const char *env_lib = getenv("WARPCC_CUDA_LIB");
+    if (env_lib && env_lib[0] && zygote_try_dlopen_cuda(capi, env_lib))
+        return true;
+
+    char sib_buf[1024];
+    if (pg_warp_sibling_path((const void *) (uintptr_t) zygote_ensure_cuda_api,
+                             "libwarpcc_cuda.so",
+                             sib_buf,
+                             sizeof(sib_buf)) &&
+        zygote_try_dlopen_cuda(capi, sib_buf))
+        return true;
+
+    const char *home = getenv("HOME");
+    if (home && home[0])
+    {
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "%s/.ftlc/lib/libwarpcc_cuda.so", home);
+        if (zygote_try_dlopen_cuda(capi, buf))
+            return true;
+    }
+
+    if (zygote_try_dlopen_cuda(capi, "libwarpcc_cuda.so"))
+        return true;
+
+    if (zygote_try_dlopen_cuda(capi, "/usr/local/lib/libwarpcc_cuda.so"))
+        return true;
+#else
+    (void) capi;
+#endif
+    return false;
+}
+
+static WarpccCudaCtx *
+zygote_get_cuda_ctx(ZygoteCudaApi *capi)
+{
+    if (!zygote_ensure_cuda_api(capi))
+        return NULL;
+
+    if (capi->ctx)
+        return capi->ctx;
+
+    char        bin_buf[1024];
+    const char *ptx_bin = pg_warp_resolve_warpcc_ptx_bin(
+        (const void *) (uintptr_t) zygote_get_cuda_ctx, my_exec_path, bin_buf, sizeof(bin_buf));
+    if (!ptx_bin)
+        return NULL;
+
+    WarpccCudaOpts copts;
+    capi->opts_init(&copts);
+    copts.warpcc_ptx_bin = ptx_bin;
+    copts.opt_level = 3;
+    copts.compile_timeout_ms = 20000;
+    copts.max_workers = 2;
+    copts.allow_host_includes = 0;
+
+    char          *err = NULL;
+    WarpccCudaCtx *cctx = capi->create(&copts, &err);
+    if (!cctx)
+    {
+        elog(LOG, "pg_warp_zygote: warpcc_cuda_create failed: %s", err ? err : "unknown");
+        if (err)
+            capi->free_fn(err);
+        return NULL;
+    }
+
+    capi->ctx = cctx;
+    elog(LOG, "pg_warp_zygote: initialized CPU-only CUDA PTX pool (zero libcuda)");
+    return cctx;
+}
+
+static void
+zygote_destroy_cuda_api(ZygoteCudaApi *capi)
+{
+    if (!capi || !capi->ok || !capi->destroy)
+        return;
+    if (capi->ctx)
+    {
+        capi->destroy(capi->ctx);
+        capi->ctx = NULL;
+    }
+}
+
 static int64_t
 zygote_monotonic_ms(void)
 {
@@ -534,7 +673,102 @@ zygote_verify_peer_uid(int cfd)
 }
 
 static void
-zygote_handle_client(int cfd, ZygoteWarpccApi *api, WarpccJitCtx *ctx_o3, WarpccJitCtx *ctx_o0)
+zygote_handle_ptx_client(int cfd, const PgWarpPtxReqHdr *req, int64_t read_deadline, ZygoteCudaApi *capi)
+{
+    uint32_t op = (req->opt_level >> 16) & 0xFFFFU;
+    uint32_t sm_arch = (req->opt_level >> 8) & 0xFFU;
+    if (req->version != PG_WARP_PTX_VERSION ||
+        op != PG_WARP_PTX_OP_CUDA ||
+        sm_arch < 50U || sm_arch > 199U ||
+        req->src_len == 0 ||
+        req->src_len > PG_WARP_ZYGOTE_MAX_SRC_LEN)
+        return;
+
+    char *src = (char *) malloc((size_t) req->src_len + 1);
+    if (!src)
+        return;
+    if (!zygote_read_all_deadline(cfd, src, req->src_len, read_deadline))
+    {
+        free(src);
+        return;
+    }
+    src[req->src_len] = '\0';
+
+    /* Normalize PTX cache key using op|sm_arch|3 so PTX blobs never collide with CPU WJIT */
+    uint32_t norm_opt = (PG_WARP_PTX_OP_CUDA << 16) | ((sm_arch & 0xFFU) << 8) | 3U;
+    uint64_t src_h1 = 0, src_h2 = 0;
+    zygote_hash_source(src, req->src_len, norm_opt, &src_h1, &src_h2);
+
+    int64_t        write_deadline = zygote_monotonic_ms() + 10000LL;
+    PgWarpPtxRspHdr rsp;
+    memset(&rsp, 0, sizeof(rsp));
+    rsp.magic = PG_WARP_PTX_MAGIC;
+
+    ZygoteBlobEntry *hit = zcache_find(src_h1, src_h2, req->src_len, norm_opt);
+    if (hit)
+    {
+        rsp.status = PG_WARP_ZYGOTE_STATUS_OK;
+        rsp.blob_len = (uint32_t) hit->blob_len;
+        rsp.err_len = 0;
+        (void) zygote_write_all_deadline(cfd, &rsp, sizeof(rsp), write_deadline);
+        (void) zygote_write_all_deadline(cfd, hit->blob, hit->blob_len, write_deadline);
+        free(src);
+        return;
+    }
+
+    WarpccCudaCtx *cctx = zygote_get_cuda_ctx(capi);
+    if (!cctx)
+    {
+        const char *msg = "warpcc-ptx unavailable in pg_warp_zygote";
+        size_t      mlen = strlen(msg);
+        rsp.status = PG_WARP_ZYGOTE_STATUS_INTERNAL_ERR;
+        rsp.blob_len = 0;
+        rsp.err_len = (uint32_t) mlen;
+        (void) zygote_write_all_deadline(cfd, &rsp, sizeof(rsp), write_deadline);
+        (void) zygote_write_all_deadline(cfd, msg, mlen, write_deadline);
+        free(src);
+        return;
+    }
+
+    char  *ptx = NULL;
+    size_t ptx_len = 0;
+    char  *diag = NULL;
+    int    rc = capi->compile_ptx(cctx, src, req->src_len, sm_arch, 0U, &ptx, &ptx_len, &diag);
+    free(src);
+
+    write_deadline = zygote_monotonic_ms() + 10000LL;
+
+    if (rc == 0 && ptx && ptx_len > 0 && ptx_len <= PG_WARP_ZYGOTE_MAX_RSP_LEN)
+    {
+        zcache_put(src_h1, src_h2, req->src_len, norm_opt, (const uint8_t *) ptx, ptx_len);
+        rsp.status = PG_WARP_ZYGOTE_STATUS_OK;
+        rsp.blob_len = (uint32_t) ptx_len;
+        rsp.err_len = 0;
+        (void) zygote_write_all_deadline(cfd, &rsp, sizeof(rsp), write_deadline);
+        (void) zygote_write_all_deadline(cfd, ptx, ptx_len, write_deadline);
+    }
+    else
+    {
+        const char *msg = diag ? diag : "ptx compile failed";
+        size_t      mlen = strlen(msg);
+        if (mlen > 4096)
+            mlen = 4096;
+        rsp.status = (rc != 0) ? PG_WARP_ZYGOTE_STATUS_COMPILE_ERR : PG_WARP_ZYGOTE_STATUS_INTERNAL_ERR;
+        rsp.blob_len = 0;
+        rsp.err_len = (uint32_t) mlen;
+        (void) zygote_write_all_deadline(cfd, &rsp, sizeof(rsp), write_deadline);
+        if (mlen > 0)
+            (void) zygote_write_all_deadline(cfd, msg, mlen, write_deadline);
+    }
+
+    if (ptx)
+        capi->free_fn(ptx);
+    if (diag)
+        capi->free_fn(diag);
+}
+
+static void
+zygote_handle_client(int cfd, ZygoteWarpccApi *api, WarpccJitCtx *ctx_o3, WarpccJitCtx *ctx_o0, ZygoteCudaApi *capi)
 {
     if (!zygote_set_cloexec_nonblock(cfd))
         return;
@@ -545,9 +779,22 @@ zygote_handle_client(int cfd, ZygoteWarpccApi *api, WarpccJitCtx *ctx_o3, Warpcc
     /* Tight 5s total deadline for reading request (blocks slow-loris DoS) */
     int64_t read_deadline = zygote_monotonic_ms() + 5000LL;
 
-    PgWarpZygoteReqHdr req;
-    if (!zygote_read_all_deadline(cfd, &req, sizeof(req), read_deadline))
+    uint8_t raw_hdr[32];
+    if (!zygote_read_all_deadline(cfd, raw_hdr, sizeof(raw_hdr), read_deadline))
         return;
+
+    uint32_t magic = 0;
+    memcpy(&magic, raw_hdr, sizeof(magic));
+    if (magic == PG_WARP_PTX_MAGIC)
+    {
+        PgWarpPtxReqHdr preq;
+        memcpy(&preq, raw_hdr, sizeof(preq));
+        zygote_handle_ptx_client(cfd, &preq, read_deadline, capi);
+        return;
+    }
+
+    PgWarpZygoteReqHdr req;
+    memcpy(&req, raw_hdr, sizeof(req));
     if (req.magic != PG_WARP_ZYGOTE_MAGIC ||
         req.version != PG_WARP_ZYGOTE_VERSION ||
         req.src_len == 0 ||
@@ -805,6 +1052,9 @@ pg_warp_zygote_main(Datum main_arg)
         err = NULL;
     }
 
+    ZygoteCudaApi capi;
+    memset(&capi, 0, sizeof(capi));
+
     elog(LOG, "pg_warp_zygote: listening on PGDATA/%s (mode 0600, peer-UID verified)",
          PG_WARP_ZYGOTE_SOCK_NAME);
 
@@ -838,12 +1088,13 @@ pg_warp_zygote_main(Datum main_arg)
                         continue;
                     break;
                 }
-                zygote_handle_client(cfd, &api, ctx_o3, ctx_o0);
+                zygote_handle_client(cfd, &api, ctx_o3, ctx_o0, &capi);
                 close(cfd);
             }
         }
     }
 
+    zygote_destroy_cuda_api(&capi);
     api.destroy(ctx_o3);
     if (ctx_o0)
         api.destroy(ctx_o0);

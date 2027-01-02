@@ -223,6 +223,12 @@ is_pg_enum_type(Oid typid)
 }
 
 static inline bool
+is_certified_pgvector_type(Oid typid)
+{
+    return pg_warp_warpdb_abi_version() >= 2u && pg_warp_is_pgvector_type(typid);
+}
+
+static inline bool
 is_certified_array_type(Oid typid)
 {
     if (!pg_warp_has_cap(WARPDB_CAP_ARRAY_EXT))
@@ -1306,7 +1312,8 @@ deparse_const_impl(DeparseCtx *ctx, Const *c, bool prefer_midnight_date)
         /* Reject uncertified NULL types (e.g. ENUM, UUID under ABI v1, INTERVAL without Track C) */
         if (c->consttype != UNKNOWNOID &&
             !is_certified_scalar_type(c->consttype, c->consttypmod) &&
-            !is_certified_array_type(c->consttype))
+            !is_certified_array_type(c->consttype) &&
+            !is_certified_pgvector_type(c->consttype))
         {
             deparse_set_decline(ctx, PG_WARP_DECLINE_UNSUPPORTED_TYPE,
                                 "uncertified NULL constant type oid %u", (unsigned) c->consttype);
@@ -1532,6 +1539,52 @@ deparse_const_impl(DeparseCtx *ctx, Const *c, bool prefer_midnight_date)
             return ok;
         }
         default:
+            if (is_certified_pgvector_type(base_typid))
+            {
+                struct varlena *raw_v = PG_DETOAST_DATUM_PACKED(c->constvalue);
+                bool            detoasted = ((Pointer) raw_v != DatumGetPointer(c->constvalue));
+                size_t          raw_sz = (size_t) VARSIZE_ANY_EXHDR(raw_v);
+                const uint8_t  *vp = (const uint8_t *) VARDATA_ANY(raw_v);
+                bool            ok = false;
+
+                if (raw_sz >= 4U)
+                {
+                    uint16_t dim = 0, unused = 0;
+                    memcpy(&dim, vp, sizeof(dim));
+                    memcpy(&unused, vp + 2, sizeof(unused));
+                    if (unused == 0U && dim >= 1U && dim <= 16000U &&
+                        raw_sz == 4U + (size_t) dim * sizeof(float))
+                    {
+                        ok = true;
+                        for (uint16_t k = 0; k < dim; k++)
+                        {
+                            float fv = 0.0f;
+                            memcpy(&fv, vp + 4U + (size_t) k * sizeof(float), sizeof(float));
+                            if (!isfinite(fv))
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok)
+                        {
+                            appendStringInfoChar(&ctx->sql, '[');
+                            for (uint16_t k = 0; k < dim; k++)
+                            {
+                                float fv = 0.0f;
+                                memcpy(&fv, vp + 4U + (size_t) k * sizeof(float), sizeof(float));
+                                if (k > 0)
+                                    appendStringInfoString(&ctx->sql, ", ");
+                                appendStringInfo(&ctx->sql, "%.9g", (double) fv);
+                            }
+                            appendStringInfoChar(&ctx->sql, ']');
+                        }
+                    }
+                }
+                if (detoasted)
+                    pfree(raw_v);
+                return ok;
+            }
             if (get_typtype(base_typid) == TYPTYPE_ENUM)
             {
                 Oid  outoid;
@@ -1558,7 +1611,8 @@ deparse_var(DeparseCtx *ctx, DeparseScope *scope, Var *v)
     }
 
     if (!is_certified_scalar_type(v->vartype, v->vartypmod) &&
-        !is_certified_array_type(v->vartype))
+        !is_certified_array_type(v->vartype) &&
+        !is_certified_pgvector_type(v->vartype))
     {
         deparse_set_decline(ctx, PG_WARP_DECLINE_UNSUPPORTED_TYPE,
                             "uncertified column type oid %u", (unsigned) v->vartype);
@@ -2419,12 +2473,177 @@ is_re2_safe_regex_pattern(const char *s, size_t len)
 }
 
 static bool
+pgvector_const_is_nonzero(Const *c)
+{
+    if (!c || c->constisnull)
+        return false;
+    struct varlena *raw_v = PG_DETOAST_DATUM_PACKED(c->constvalue);
+    bool            detoasted = ((Pointer) raw_v != DatumGetPointer(c->constvalue));
+    size_t          raw_sz = (size_t) VARSIZE_ANY_EXHDR(raw_v);
+    const uint8_t  *vp = (const uint8_t *) VARDATA_ANY(raw_v);
+    bool            nz = false;
+    if (raw_sz >= 4U)
+    {
+        uint16_t dim = 0, unused = 0;
+        memcpy(&dim, vp, sizeof(dim));
+        memcpy(&unused, vp + 2, sizeof(unused));
+        if (unused == 0U && dim >= 1U && dim <= 16000U &&
+            raw_sz == 4U + (size_t) dim * sizeof(float))
+        {
+            for (uint16_t k = 0; k < dim; k++)
+            {
+                float fv = 0.0f;
+                memcpy(&fv, vp + 4U + (size_t) k * sizeof(float), sizeof(float));
+                if (fv != 0.0f)
+                {
+                    nz = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (detoasted)
+        pfree(raw_v);
+    return nz;
+}
+
+static bool
+deparse_pgvector_dist_arg(DeparseCtx *ctx, DeparseScope *scope, Node *arg, bool is_cosine)
+{
+    while (arg && IsA(arg, RelabelType))
+        arg = (Node *) ((RelabelType *) arg)->arg;
+    if (!arg)
+        return false;
+    if (IsA(arg, Var))
+        return deparse_var(ctx, scope, (Var *) arg);
+    if (IsA(arg, Const))
+    {
+        Const *c = (Const *) arg;
+        if (c->constisnull)
+            return false;
+        if (is_cosine && !pgvector_const_is_nonzero(c))
+            return false;
+        return deparse_const_impl(ctx, c, false);
+    }
+    if (IsA(arg, Param))
+    {
+        Param *p = (Param *) arg;
+        if (p->paramkind != PARAM_EXTERN || p->paramid <= 0 ||
+            !is_certified_pgvector_type(p->paramtype))
+            return false;
+        appendStringInfo(&ctx->sql, "$%d", p->paramid);
+        if (p->paramid > ctx->n_params)
+            ctx->n_params = p->paramid;
+        return true;
+    }
+    return false;
+}
+
+static bool
+try_deparse_pgvector_opexpr(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op)
+{
+    if (list_length(op->args) != 2)
+        return false;
+
+    Node *lhs = (Node *) linitial(op->args);
+    Node *rhs = (Node *) lsecond(op->args);
+    if (!is_certified_pgvector_type(exprType(lhs)) ||
+        !is_certified_pgvector_type(exprType(rhs)))
+        return false;
+
+    Oid vec_oid = pg_warp_get_pgvector_oid();
+    if (!OidIsValid(vec_oid))
+        return false;
+
+    HeapTuple otup = SearchSysCache1(OPEROID, ObjectIdGetDatum(op->opno));
+    if (!HeapTupleIsValid(otup))
+        return false;
+    Form_pg_operator of = (Form_pg_operator) GETSTRUCT(otup);
+    Oid              oprleft = of->oprleft;
+    Oid              oprright = of->oprright;
+    Oid              oprcode = of->oprcode;
+    char             opname[NAMEDATALEN];
+    snprintf(opname, sizeof(opname), "%s", NameStr(of->oprname));
+    ReleaseSysCache(otup);
+
+    if (oprleft != vec_oid || oprright != vec_oid || !OidIsValid(oprcode))
+        return false;
+    if (func_volatile(oprcode) != PROVOLATILE_IMMUTABLE)
+        return false;
+
+    HeapTuple ptup = SearchSysCache1(PROCOID, ObjectIdGetDatum(oprcode));
+    if (!HeapTupleIsValid(ptup))
+        return false;
+    bool  isnull = false;
+    Datum src_d = SysCacheGetAttr(PROCOID, ptup, Anum_pg_proc_prosrc, &isnull);
+    int   kind = 0; /* 1 = cosine <=>, 2 = l2 <->, 3 = neg ip <#> */
+    if (!isnull)
+    {
+        char *psrc = TextDatumGetCString(src_d);
+        if (strcmp(opname, "<=>") == 0 &&
+            (strcmp(psrc, "cosine_distance") == 0 || strcmp(psrc, "vector_cosine_distance") == 0))
+            kind = 1;
+        else if (strcmp(opname, "<->") == 0 &&
+                 (strcmp(psrc, "l2_distance") == 0 || strcmp(psrc, "vector_l2_distance") == 0))
+            kind = 2;
+        else if (strcmp(opname, "<#>") == 0 &&
+                 strcmp(psrc, "vector_negative_inner_product") == 0)
+            kind = 3;
+        pfree(psrc);
+    }
+    ReleaseSysCache(ptup);
+
+    if (kind == 0)
+        return false;
+
+    /* Require one side to be a table column (Var) and the other a query vector (Const or Param) */
+    Node *ul = lhs;
+    Node *ur = rhs;
+    while (ul && IsA(ul, RelabelType)) ul = (Node *) ((RelabelType *) ul)->arg;
+    while (ur && IsA(ur, RelabelType)) ur = (Node *) ((RelabelType *) ur)->arg;
+    bool lhs_var = (ul && IsA(ul, Var));
+    bool rhs_var = (ur && IsA(ur, Var));
+    bool lhs_qv  = (ul && (IsA(ul, Const) || IsA(ul, Param)));
+    bool rhs_qv  = (ur && (IsA(ur, Const) || IsA(ur, Param)));
+    if (!((lhs_var && rhs_qv) || (rhs_var && lhs_qv)))
+        return false;
+
+    Node *col_arg = lhs_var ? lhs : rhs;
+    Node *q_arg = lhs_var ? rhs : lhs;
+
+    if (kind == 1)
+        appendStringInfoString(&ctx->sql, "(1.0 - VEC_COSINE(");
+    else if (kind == 2)
+        appendStringInfoString(&ctx->sql, "VEC_L2(");
+    else
+        appendStringInfoString(&ctx->sql, "(-VEC_DOT(");
+
+    if (!deparse_pgvector_dist_arg(ctx, scope, col_arg, kind == 1))
+        return false;
+    appendStringInfoString(&ctx->sql, ", ");
+    if (!deparse_pgvector_dist_arg(ctx, scope, q_arg, kind == 1))
+        return false;
+
+    if (kind == 1 || kind == 3)
+        appendStringInfoString(&ctx->sql, "))");
+    else
+        appendStringInfoChar(&ctx->sql, ')');
+    return true;
+}
+
+static bool
 deparse_opexpr(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op, bool on_and_spine)
 {
     /* Constant-fold pure immutable expressions like DATE '1998-12-01' - INTERVAL '90 days' */
     Const *folded = try_fold_immutable_const((Node *) op);
     if (folded)
         return deparse_const_impl(ctx, folded, false);
+
+    /* Intercept pgvector distance operators (<=>, <->, <#>) before pg_catalog_op filter */
+    if (list_length(op->args) == 2 &&
+        is_certified_pgvector_type(exprType((Node *) linitial(op->args))) &&
+        is_certified_pgvector_type(exprType((Node *) lsecond(op->args))))
+        return try_deparse_pgvector_opexpr(ctx, scope, op);
 
     char opname[NAMEDATALEN];
     Oid  opfunc = InvalidOid;
@@ -4339,7 +4558,8 @@ deparse_expr(DeparseCtx *ctx, DeparseScope *scope, Node *node, bool on_and_spine
         {
             RelabelType *rt = (RelabelType *) node;
             if (!is_certified_scalar_type(rt->resulttype, rt->resulttypmod) &&
-                !is_certified_array_type(rt->resulttype))
+                !is_certified_array_type(rt->resulttype) &&
+                !is_certified_pgvector_type(rt->resulttype))
                 return false;
             return deparse_expr(ctx, scope, (Node *) rt->arg, on_and_spine);
         }

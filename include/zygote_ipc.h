@@ -14,8 +14,11 @@
 
 #include <stdint.h>
 
-#define PG_WARP_ZYGOTE_MAGIC       0x575A5947U /* 'WZYG' */
+#define PG_WARP_ZYGOTE_MAGIC       0x575A5947U /* 'WZYG' (CPU WJIT v1) */
 #define PG_WARP_ZYGOTE_VERSION     1U
+#define PG_WARP_PTX_MAGIC          0x574A4954U /* 'WJIT' (CUDA PTX v2) */
+#define PG_WARP_PTX_VERSION        2U
+#define PG_WARP_PTX_OP_CUDA        1U
 #define PG_WARP_ZYGOTE_SOCK_NAME   "pg_warp_jit.sock"
 #define PG_WARP_ZYGOTE_MAX_SRC_LEN (2U * 1024U * 1024U)
 #define PG_WARP_ZYGOTE_MAX_RSP_LEN (8U * 1024U * 1024U)
@@ -42,7 +45,26 @@ typedef struct PgWarpZygoteRspHdr {
     uint32_t payload_len;
 } PgWarpZygoteRspHdr;
 
+/* v2 CPU-only CUDA PTX IPC wire headers (exact match with WarpDB v2.8.0 client) */
+typedef struct PgWarpPtxReqHdr {
+    uint32_t magic;       /* PG_WARP_PTX_MAGIC ('WJIT') */
+    uint32_t version;     /* PG_WARP_PTX_VERSION (2) */
+    uint32_t src_len;
+    uint32_t opt_level;   /* (PG_WARP_PTX_OP_CUDA << 16) | ((sm_arch & 0xFF) << 8) | (opt & 0xFF) */
+    uint64_t src_hash;
+    uint64_t reserved;
+} PgWarpPtxReqHdr;
+
+typedef struct PgWarpPtxRspHdr {
+    uint32_t magic;       /* PG_WARP_PTX_MAGIC ('WJIT') */
+    uint32_t status;      /* 0 = OK, non-zero = error */
+    uint32_t blob_len;
+    uint32_t err_len;
+} PgWarpPtxRspHdr;
+
 _Static_assert(sizeof(PgWarpZygoteReqHdr) == 32, "PgWarpZygoteReqHdr wire size must be 32 bytes");
 _Static_assert(sizeof(PgWarpZygoteRspHdr) == 16, "PgWarpZygoteRspHdr wire size must be 16 bytes");
+_Static_assert(sizeof(PgWarpPtxReqHdr) == 32, "PgWarpPtxReqHdr wire size must be 32 bytes");
+_Static_assert(sizeof(PgWarpPtxRspHdr) == 16, "PgWarpPtxRspHdr wire size must be 16 bytes");
 
 #endif /* PG_WARP_ZYGOTE_IPC_H */

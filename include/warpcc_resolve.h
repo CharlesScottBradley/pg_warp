@@ -115,4 +115,37 @@ pg_warp_resolve_warpcc_bin(const void *fn_addr, const char *exec_path, char *buf
     return NULL;
 }
 
+static inline const char *
+pg_warp_resolve_warpcc_ptx_bin(const void *fn_addr, const char *exec_path, char *buf, size_t buf_sz)
+{
+    const char *env = getenv("WARPCC_PTX_BIN");
+    if (env && env[0] && access(env, X_OK) == 0)
+        return env;
+
+    if (pg_warp_sibling_path(fn_addr, "../bin/warpcc-ptx", buf, buf_sz) && access(buf, X_OK) == 0)
+        return buf;
+
+    if (pg_warp_sibling_path(fn_addr, "../../bin/warpcc-ptx", buf, buf_sz) && access(buf, X_OK) == 0)
+        return buf;
+
+    if (pg_warp_sibling_path(fn_addr, "warpcc-ptx", buf, buf_sz) && access(buf, X_OK) == 0)
+        return buf;
+
+    if (pg_warp_exec_sibling_path(exec_path, "warpcc-ptx", buf, buf_sz))
+        return buf;
+
+    const char *home = getenv("HOME");
+    if (home && home[0])
+    {
+        int n = snprintf(buf, buf_sz, "%s/.ftlc/bin/warpcc-ptx", home);
+        if (n > 0 && (size_t) n < buf_sz && access(buf, X_OK) == 0)
+            return buf;
+    }
+
+    if (access("/usr/local/bin/warpcc-ptx", X_OK) == 0)
+        return "/usr/local/bin/warpcc-ptx";
+
+    return NULL;
+}
+
 #endif /* PG_WARP_WARPCC_RESOLVE_H */

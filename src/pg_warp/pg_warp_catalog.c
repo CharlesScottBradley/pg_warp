@@ -12,6 +12,7 @@
 
 #include "pg_warp_internal.h"
 #include "warpcc_resolve.h"
+#include "zygote_ipc.h"
 
 #include "access/htup_details.h"
 #include "access/relation.h"
@@ -26,6 +27,8 @@
 #include "catalog/pg_index.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_enum.h"
+#include "catalog/pg_proc.h"
+#include "catalog/pg_type.h"
 #include "catalog/pg_type_d.h"
 #include "commands/event_trigger.h"
 #include "commands/trigger.h"
@@ -1031,6 +1034,10 @@ try_dlopen_warpdb(const char *path)
         dlsym(h, "warpdb_set_gpu_memory_limit");
     tmp.set_warpcc_cuda_paths_fn = (int32_t (*)(warpdb_session_t *, const char *, const char *))
         dlsym(h, "warpdb_set_warpcc_cuda_paths");
+    tmp.set_warpcc_ptx_socket_fn = (int32_t (*)(warpdb_session_t *, const char *))
+        dlsym(h, "warpdb_set_warpcc_ptx_socket");
+    tmp.set_ann_nprobe_fn = (int32_t (*)(warpdb_session_t *, int32_t))
+        dlsym(h, "warpdb_set_ann_nprobe");
     tmp.default_backend_fn = (const char *(*)(warpdb_session_t *))
         dlsym(h, "warpdb_default_backend");
     tmp.register_table_fn = (int32_t (*)(warpdb_session_t *, const char *, const char *))
@@ -1248,6 +1255,26 @@ enforce_session_policies(const WarpdbApi *api, warpdb_session_t *sess)
         if (api->set_gpu_memory_limit_fn(sess, gpu_limit_bytes) != 0)
             ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
                             errmsg("pg_warp: failed to configure WarpDB gpu_memory_limit")));
+    }
+
+    if (api->set_ann_nprobe_fn)
+    {
+        if (api->set_ann_nprobe_fn(sess, pg_warp_guc_ann_nprobe) != 0)
+            ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
+                            errmsg("pg_warp: failed to configure WarpDB ann_nprobe")));
+    }
+
+    if (api->set_warpcc_ptx_socket_fn)
+    {
+        char sock_path[MAXPGPATH];
+        sock_path[0] = '\0';
+        if (pg_warp_guc_zygote && DataDir && DataDir[0] && pg_warp_zygote_socket_exists())
+        {
+            int sn = snprintf(sock_path, sizeof(sock_path), "%s/%s", DataDir, PG_WARP_ZYGOTE_SOCK_NAME);
+            if (sn <= 0 || (size_t) sn >= sizeof(sock_path))
+                sock_path[0] = '\0';
+        }
+        (void) api->set_warpcc_ptx_socket_fn(sess, sock_path);
     }
 
     if (api->set_temp_dir_fn)
@@ -1654,6 +1681,106 @@ fnv1a_bytes(uint64 h, const void *data, size_t len)
     return h;
 }
 
+/* -------------------------------------------------------------------------
+ * Zero-dependency dynamic pgvector OID discovery (with TYPEOID syscache inval)
+ * ------------------------------------------------------------------------- */
+static Oid  g_pgvector_oid = InvalidOid;
+static bool g_pgvector_oid_checked = false;
+static bool g_pgvector_cb_registered = false;
+
+static void
+pg_warp_pgvector_type_inval_cb(Datum arg, int cacheid, uint32 hashvalue)
+{
+    (void) arg;
+    (void) cacheid;
+    (void) hashvalue;
+    g_pgvector_oid = InvalidOid;
+    g_pgvector_oid_checked = false;
+}
+
+static bool
+verify_pgvector_type_oid(Oid candidate)
+{
+    if (!OidIsValid(candidate))
+        return false;
+    HeapTuple ttup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(candidate));
+    if (!HeapTupleIsValid(ttup))
+        return false;
+    Form_pg_type tf = (Form_pg_type) GETSTRUCT(ttup);
+    bool shape_ok = (tf->typtype == TYPTYPE_BASE &&
+                     tf->typlen == -1 &&
+                     !tf->typbyval &&
+                     tf->typalign == TYPALIGN_INT &&
+                     OidIsValid(tf->typinput));
+    Oid  in_oid = tf->typinput;
+    ReleaseSysCache(ttup);
+    if (!shape_ok)
+        return false;
+
+    HeapTuple ptup = SearchSysCache1(PROCOID, ObjectIdGetDatum(in_oid));
+    if (!HeapTupleIsValid(ptup))
+        return false;
+    bool  isnull = false;
+    Datum src_d = SysCacheGetAttr(PROCOID, ptup, Anum_pg_proc_prosrc, &isnull);
+    bool  ok = false;
+    if (!isnull)
+    {
+        char *psrc = TextDatumGetCString(src_d);
+        ok = (strcmp(psrc, "vector_in") == 0);
+        pfree(psrc);
+    }
+    ReleaseSysCache(ptup);
+    return ok;
+}
+
+Oid
+pg_warp_get_pgvector_oid(void)
+{
+    if (!g_pgvector_cb_registered)
+    {
+        CacheRegisterSyscacheCallback(TYPEOID, pg_warp_pgvector_type_inval_cb, (Datum) 0);
+        g_pgvector_cb_registered = true;
+    }
+    if (g_pgvector_oid_checked)
+        return g_pgvector_oid;
+
+    Oid found = InvalidOid;
+    Oid cand = TypenameGetTypid("vector");
+    if (verify_pgvector_type_oid(cand))
+    {
+        found = cand;
+    }
+    else
+    {
+        Oid pub_nsp = get_namespace_oid("public", true);
+        if (OidIsValid(pub_nsp))
+        {
+            Oid pub_cand = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid,
+                                           CStringGetDatum("vector"),
+                                           ObjectIdGetDatum(pub_nsp));
+            if (verify_pgvector_type_oid(pub_cand))
+                found = pub_cand;
+        }
+    }
+
+    g_pgvector_oid = found;
+    g_pgvector_oid_checked = true;
+    return found;
+}
+
+bool
+pg_warp_is_pgvector_type(Oid typid)
+{
+    if (!OidIsValid(typid) || typid < FirstNormalObjectId)
+        return false;
+    Oid vec_oid = pg_warp_get_pgvector_oid();
+    if (!OidIsValid(vec_oid))
+        return false;
+    if (typid == vec_oid)
+        return true;
+    return getBaseType(typid) == vec_oid;
+}
+
 int64
 pg_warp_compute_schema_hash(TupleDesc tupdesc)
 {
@@ -1717,6 +1844,11 @@ pg_warp_compute_schema_hash(TupleDesc tupdesc)
         {
             uint8 iver = ((pg_warp_warpdb_capabilities() & WARPDB_CAP_INTERVAL) != 0ULL) ? 2 : 1;
             h = fnv1a_bytes(h, &iver, sizeof(iver));
+        }
+        else if (pg_warp_is_pgvector_type(base_typid))
+        {
+            uint8 vtag[2] = {0xF1, 1};
+            h = fnv1a_bytes(h, vtag, sizeof(vtag));
         }
         else if (base_typid == BYTEAOID || base_typid == INETOID || base_typid == CIDROID)
         {
@@ -3231,5 +3363,146 @@ pg_warp_drop_mirror(PG_FUNCTION_ARGS)
 
     /* Defer physical disk removal and shmem removal to COMMIT so ROLLBACK preserves mirror */
     pg_warp_tx_queue_drop_mirror(relid, mirror_name, dir_path);
+    PG_RETURN_BOOL(true);
+}
+
+/* -------------------------------------------------------------------------
+ * SQL functions: warp.create_ann_index / warp.drop_ann_index
+ * Builds or drops a zero-dependency .warpdb IVF-PQ ANN index on a mirrored
+ * vector column (persisted inside the mirror's .warpdb directory).
+ * ------------------------------------------------------------------------- */
+PG_FUNCTION_INFO_V1(pg_warp_create_ann_index);
+
+Datum
+pg_warp_create_ann_index(PG_FUNCTION_ARGS)
+{
+    if (!superuser())
+        ereport(ERROR,
+                (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                 errmsg("permission denied: only superusers may call warp.create_ann_index()")));
+
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
+        ereport(ERROR,
+                (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                 errmsg("pg_warp: rel and col arguments to create_ann_index() must not be NULL")));
+
+    Oid   relid = PG_GETARG_OID(0);
+    char *col_name = text_to_cstring(PG_GETARG_TEXT_PP(1));
+    int32 lists = (PG_NARGS() >= 3 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 64;
+    int32 m = (PG_NARGS() >= 4 && !PG_ARGISNULL(3)) ? PG_GETARG_INT32(3) : 16;
+    char *metric = (PG_NARGS() >= 5 && !PG_ARGISNULL(4)) ? text_to_cstring(PG_GETARG_TEXT_PP(4)) : pstrdup("cosine");
+
+    if (!pg_warp_valid_mirror_name(col_name))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("pg_warp: invalid column name \"%s\"", col_name)));
+    if (lists < 1 || lists > 65536)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("pg_warp: lists must be between 1 and 65536")));
+    if (m < 1 || m > 256)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("pg_warp: m must be between 1 and 256")));
+    if (strcmp(metric, "cosine") != 0 && strcmp(metric, "l2") != 0 && strcmp(metric, "ip") != 0)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("pg_warp: metric must be 'cosine', 'l2', or 'ip'")));
+
+    const WarpdbApi *api = pg_warp_get_warpdb_api();
+    if (!api || !api->available || (api->capabilities & WARPDB_CAP_IVFPQ_ANN) == 0ULL)
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                        errmsg("pg_warp: IVF-PQ ANN index requires WarpDB v2.8.0+ (WARPDB_CAP_IVFPQ_ANN)")));
+
+    PgWarpMirrorInfo mi;
+    if (!pg_warp_lookup_mirror(relid, &mi) || !mi.dir_path[0])
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                        errmsg("pg_warp: relation %u is not mirrored; call warp.warpdb_sync() first",
+                               (unsigned) relid)));
+
+    warpdb_session_t *sess = pg_warp_get_session(true);
+    if (!sess)
+        ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
+                        errmsg("pg_warp: failed to open WarpDB session")));
+
+    if (api->register_table_fn(sess, mi.mirror_name, mi.dir_path) != 0)
+        ereport(ERROR, (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
+                        errmsg("pg_warp: failed to register mirror \"%s\": %s",
+                               mi.mirror_name, api->last_error_fn ? api->last_error_fn() : "unknown")));
+
+    char idx_name[256];
+    snprintf(idx_name, sizeof(idx_name), "idx_%s_%s_ivfpq", mi.mirror_name, col_name);
+
+    StringInfoData sql;
+    initStringInfo(&sql);
+    appendStringInfoString(&sql, "CREATE INDEX IF NOT EXISTS ");
+    pg_warp_append_quoted_ident(&sql, idx_name);
+    appendStringInfoString(&sql, " ON ");
+    pg_warp_append_quoted_ident(&sql, mi.mirror_name);
+    appendStringInfoString(&sql, " USING ivfpq (");
+    pg_warp_append_quoted_ident(&sql, col_name);
+    appendStringInfo(&sql, ") WITH (lists = %d, m = %d, metric = '%s')", (int) lists, (int) m, metric);
+
+    warpdb_result_t *res = pg_warp_execute_cancellable(sess, sql.data, "{}");
+    pfree(sql.data);
+    if (!res)
+        ereport(ERROR, (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
+                        errmsg("pg_warp: create_ann_index failed: %s",
+                               api->last_error_fn ? api->last_error_fn() : "unknown")));
+    api->result_free_fn(res);
+    PG_RETURN_TEXT_P(cstring_to_text(idx_name));
+}
+
+PG_FUNCTION_INFO_V1(pg_warp_drop_ann_index);
+
+Datum
+pg_warp_drop_ann_index(PG_FUNCTION_ARGS)
+{
+    if (!superuser())
+        ereport(ERROR,
+                (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                 errmsg("permission denied: only superusers may call warp.drop_ann_index()")));
+
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
+        ereport(ERROR,
+                (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                 errmsg("pg_warp: rel and idx_name arguments to drop_ann_index() must not be NULL")));
+
+    Oid   relid = PG_GETARG_OID(0);
+    char *idx_name = text_to_cstring(PG_GETARG_TEXT_PP(1));
+    if (!pg_warp_valid_mirror_name(idx_name))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("pg_warp: invalid index name \"%s\"", idx_name)));
+
+    const WarpdbApi *api = pg_warp_get_warpdb_api();
+    if (!api || !api->available || (api->capabilities & WARPDB_CAP_IVFPQ_ANN) == 0ULL)
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                        errmsg("pg_warp: IVF-PQ ANN index requires WarpDB v2.8.0+ (WARPDB_CAP_IVFPQ_ANN)")));
+
+    PgWarpMirrorInfo mi;
+    if (!pg_warp_lookup_mirror(relid, &mi) || !mi.dir_path[0])
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                        errmsg("pg_warp: relation %u is not mirrored", (unsigned) relid)));
+
+    warpdb_session_t *sess = pg_warp_get_session(true);
+    if (!sess)
+        ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
+                        errmsg("pg_warp: failed to open WarpDB session")));
+
+    if (api->register_table_fn(sess, mi.mirror_name, mi.dir_path) != 0)
+        ereport(ERROR, (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
+                        errmsg("pg_warp: failed to register mirror \"%s\": %s",
+                               mi.mirror_name, api->last_error_fn ? api->last_error_fn() : "unknown")));
+
+    StringInfoData sql;
+    initStringInfo(&sql);
+    appendStringInfoString(&sql, "DROP INDEX IF EXISTS ");
+    pg_warp_append_quoted_ident(&sql, idx_name);
+    appendStringInfoString(&sql, " ON ");
+    pg_warp_append_quoted_ident(&sql, mi.mirror_name);
+
+    warpdb_result_t *res = pg_warp_execute_cancellable(sess, sql.data, "{}");
+    pfree(sql.data);
+    if (!res)
+        ereport(ERROR, (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
+                        errmsg("pg_warp: drop_ann_index failed: %s",
+                               api->last_error_fn ? api->last_error_fn() : "unknown")));
+    api->result_free_fn(res);
     PG_RETURN_BOOL(true);
 }

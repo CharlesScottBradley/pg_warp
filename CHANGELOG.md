@@ -2,6 +2,24 @@
 
 All notable changes to `pg_warp` are documented in this file.
 
+## [0.11.0] - 2027-01-02
+
+### Wave 2: Zero-Dependency Dynamic `pgvector` Bridge, Native `.warpdb` IVF-PQ ANN Indexes, and Shared CPU-Only `warpcc-ptx` Zygote IPC
+- **Runtime Alignment & Capability Bits 14..16 (`deps.env`, `include/{warpdb_c,warpcc_cuda}.h`, `pg_warp.control`, `META.json`, `Makefile`, `docker/Dockerfile`, `sql/pg_warp--{0.10.0--0.11.0,0.11.0}.sql`):**
+  - Rolled `deps.env` programmatically to `WARPDB_VERSION="v2.8.0"` with verified SHA-256 digests across `darwin-arm64`, `linux-aarch64`, and `linux-x86_64`, preserving `WARPDB_C_ABI_VERSION == 2` and zero hard link dependencies (`otool -L` / `ldd`).
+  - Wired additive `warpdb_capabilities()` bits 14 through 16 (`0x1FFFF`: `WARPDB_CAP_CUDA_PHASE2`, `WARPDB_CAP_IVFPQ_ANN`, `WARPDB_CAP_PTX_SOCKET`) plus optional `dlsym` bindings for `warpdb_set_warpcc_ptx_socket()` and `warpdb_set_ann_nprobe()`.
+- **Zero-Dependency Dynamic `pgvector` Bridge (`src/pg_warp/{pg_warp_catalog.c,pg_warp_arrow.c,pg_warp_deparse.c,pg_warp_planner.c}`):**
+  - Added dynamic `pg_warp_get_pgvector_oid()` via PostgreSQL syscache (`TYPEOID` invalidation + `prosrc == "vector_in"` verification) with zero `pgvector` headers or link dependencies and schema-hash wire versioning.
+  - Added binary Arrow FixedSizeList (`CK_FIXED_F32_LIST`, `"+w:<dim>"`, child `"f"`) export directly from pgvector's varlena layout with symmetric binary varlena readback and strict header/dimension validation.
+  - Deparsed standard `pgvector` distance operators (`<=>` -> `(1.0 - VEC_COSINE(...))`, `<->` -> `VEC_L2(...)`, `<#>` -> `(-VEC_DOT(...))`), filtered joins, and `$1::vector` prepared statements across custom and generic plans while failing closed on `NULL` or zero-vector cosine queries.
+- **Native `.warpdb` IVF-PQ ANN Index Surface (`src/pg_warp/{pg_warp_init.c,pg_warp_catalog.c}`, `sql/pg_warp--0.10.0--0.11.0.sql`):**
+  - Added `warp.create_ann_index()` / `warp.drop_ann_index()` and `pg_warp.ann_nprobe` (`PGC_USERSET`, default `16`, `0` = exact scan), plus `ann_nprobe`, `pgvector_oid`, `ptx_socket_capable`, and `ivfpq_ann_capable` fields in `warp.status()`.
+- **Shared CPU-Only `warpcc-ptx` Zygote IPC (`include/{zygote_ipc,warpcc_resolve}.h`, `src/pg_warp/pg_warp_zygote.c`):**
+  - Extended `pg_warp_zygote` backward-compatibly on `$PGDATA/pg_warp_jit.sock` (`'WZYG'` v1 CPU WJIT unchanged; `'WJIT'` v2 CUDA PTX compiled lazily via `dlopen("libwarpcc_cuda.so")` + sibling `warpcc-ptx` and cached in the shared 128 MiB LRU with zero `libcuda` mapped in postmaster or `pg_warp_zygote`).
+- **Verification & Benchmarks (`tests/test_v0_11_pgvector_and_ptx_zygote.py`, `results/v0_11_pgvector_gpu_linux_a64.json`, `docs/V0_11_VERDICT.md`, `.github/workflows/{ci,release}.yml`):**
+  - Verified `14/14` suites on macOS PG 18.6, ARM64 Linux Docker PG 16, 17, and 18, plus live `postgresql-18-pgvector` + NVIDIA GB10 GPU + PG 18 `UBSan` (`0` warnings, `0` sanitizer findings).
+  - Locked 100K × 128D PostgreSQL 18 `pgvector` benchmark (`results/v0_11_pgvector_gpu_linux_a64.json`): `0.940 ms` CPU WJIT (`11.61x` vs. Stock PG 18 8w), `1.368 ms` GPU exact (`7.98x`), `1.130 ms` IVF-PQ ANN (`9.66x`), and `1.411 ms` GPU filtered dim-join (`6.12x`, exact parity).
+
 ## [0.10.0] - 2027-01-01
 
 ### Wave 1: Production PostgreSQL SQL, Types, Collations, Certified RLS, and `WarpDB v2.7.0` Alignment

@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Charles Scott Bradley
  * Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
  *
- * Internal declarations for the pg_warp PostgreSQL extension (v0.10.0):
+ * Internal declarations for the pg_warp PostgreSQL extension (v0.11.0):
  *   - optional shared pg_warp_zygote BackgroundWorker (libwarpcc)
  *   - shared-memory mirror freshness registry and sync-worker coordination
  *   - native PG 16/17/18 logical decoding plugin + PK-delta incremental sync
@@ -87,6 +87,7 @@ extern int    pg_warp_guc_queue_timeout_ms;
 extern bool   pg_warp_guc_log_declines;
 extern char  *pg_warp_guc_gpu;
 extern int    pg_warp_guc_gpu_memory_limit_mb;
+extern int    pg_warp_guc_ann_nprobe;
 
 extern planner_hook_type pg_warp_prev_planner_hook;
 extern int               pg_warp_internal_spi_depth;
@@ -168,6 +169,8 @@ typedef struct WarpdbApi
     int32_t           (*set_gpu_mode_fn)(warpdb_session_t *, const char *);
     int32_t           (*set_gpu_memory_limit_fn)(warpdb_session_t *, uint64_t);
     int32_t           (*set_warpcc_cuda_paths_fn)(warpdb_session_t *, const char *, const char *);
+    int32_t           (*set_warpcc_ptx_socket_fn)(warpdb_session_t *, const char *);
+    int32_t           (*set_ann_nprobe_fn)(warpdb_session_t *, int32_t);
     const char       *(*default_backend_fn)(warpdb_session_t *);
     int32_t           (*register_table_fn)(warpdb_session_t *, const char *, const char *);
     int32_t           (*register_arrow_fn)(warpdb_session_t *, const char *, struct ArrowSchema *, struct ArrowArray *);
@@ -501,6 +504,10 @@ int64 pg_warp_sync_catchup_db(Oid target_relid, int timeout_ms);
 /* pg_warp_deparse.c */
 bool pg_warp_deparse_query(Query *parse, PgWarpDeparsedQuery *out);
 void pg_warp_free_deparsed(PgWarpDeparsedQuery *d);
+
+/* Dynamic pgvector OID discovery (pg_warp_catalog.c; zero pgvector headers/links) */
+Oid  pg_warp_get_pgvector_oid(void);
+bool pg_warp_is_pgvector_type(Oid typid);
 
 /* pg_warp_planner.c */
 void pg_warp_register_custom_scan(void);

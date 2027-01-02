@@ -167,15 +167,155 @@ extract_json_num(const char *json, const char *key)
     return strtod(p, NULL);
 }
 
+/* Format a validated binary pgvector Datum as a float list literal "[f0, f1, ...]".
+ * Rejects malformed headers, NaN/Inf elements, or all-zero vectors (for cosine safety). */
+static char *
+format_pgvector_param_literal(Datum val, bool require_nonzero)
+{
+    struct varlena *raw_v = PG_DETOAST_DATUM_PACKED(val);
+    bool            detoasted = ((Pointer) raw_v != DatumGetPointer(val));
+    size_t          raw_sz = (size_t) VARSIZE_ANY_EXHDR(raw_v);
+    const uint8_t  *vp = (const uint8_t *) VARDATA_ANY(raw_v);
+    char           *out = NULL;
+
+    if (raw_sz >= 4U)
+    {
+        uint16_t dim = 0, unused = 0;
+        memcpy(&dim, vp, sizeof(dim));
+        memcpy(&unused, vp + 2, sizeof(unused));
+        if (unused == 0U && dim >= 1U && dim <= 16000U &&
+            raw_sz == 4U + (size_t) dim * sizeof(float))
+        {
+            bool ok = true;
+            bool any_nz = false;
+            for (uint16_t k = 0; k < dim; k++)
+            {
+                float fv = 0.0f;
+                memcpy(&fv, vp + 4U + (size_t) k * sizeof(float), sizeof(float));
+                if (!isfinite(fv))
+                {
+                    ok = false;
+                    break;
+                }
+                if (fv != 0.0f)
+                    any_nz = true;
+            }
+            if (ok && (!require_nonzero || any_nz))
+            {
+                StringInfoData sbuf;
+                initStringInfo(&sbuf);
+                appendStringInfoChar(&sbuf, '[');
+                for (uint16_t k = 0; k < dim; k++)
+                {
+                    float fv = 0.0f;
+                    memcpy(&fv, vp + 4U + (size_t) k * sizeof(float), sizeof(float));
+                    if (k > 0)
+                        appendStringInfoString(&sbuf, ", ");
+                    appendStringInfo(&sbuf, "%.9g", (double) fv);
+                }
+                appendStringInfoChar(&sbuf, ']');
+                out = sbuf.data;
+            }
+        }
+    }
+    if (detoasted)
+        pfree(raw_v);
+    return out;
+}
+
+/* Substitute validated pgvector $N parameter tokens outside quoted strings/identifiers. */
+static char *
+substitute_vector_params_in_sql(const char *sql, char **vec_lits, int n_limit)
+{
+    StringInfoData out;
+    initStringInfo(&out);
+    bool in_squote = false;
+    bool in_dquote = false;
+
+    for (const char *p = sql; *p; )
+    {
+        if (in_squote)
+        {
+            appendStringInfoChar(&out, *p);
+            if (*p == '\'' && p[1] == '\'')
+            {
+                appendStringInfoChar(&out, p[1]);
+                p += 2;
+            }
+            else
+            {
+                if (*p == '\'')
+                    in_squote = false;
+                p++;
+            }
+            continue;
+        }
+        if (in_dquote)
+        {
+            appendStringInfoChar(&out, *p);
+            if (*p == '"' && p[1] == '"')
+            {
+                appendStringInfoChar(&out, p[1]);
+                p += 2;
+            }
+            else
+            {
+                if (*p == '"')
+                    in_dquote = false;
+                p++;
+            }
+            continue;
+        }
+        if (*p == '\'')
+        {
+            in_squote = true;
+            appendStringInfoChar(&out, *p++);
+            continue;
+        }
+        if (*p == '"')
+        {
+            in_dquote = true;
+            appendStringInfoChar(&out, *p++);
+            continue;
+        }
+        if (*p == '$' && p[1] >= '1' && p[1] <= '9')
+        {
+            const char *q = p + 1;
+            int         idx = 0;
+            while (*q >= '0' && *q <= '9' && idx <= n_limit)
+            {
+                idx = idx * 10 + (*q - '0');
+                q++;
+            }
+            if (idx >= 1 && idx <= n_limit && vec_lits[idx - 1] != NULL &&
+                !(*q >= '0' && *q <= '9'))
+            {
+                appendStringInfoString(&out, vec_lits[idx - 1]);
+                p = q;
+                continue;
+            }
+        }
+        appendStringInfoChar(&out, *p++);
+    }
+    return out.data;
+}
+
 /* -------------------------------------------------------------------------
- * Serialize validated PG ParamListInfo ($1..$N) into WarpDB options_json.
+ * Serialize validated PG ParamListInfo ($1..$N) into WarpDB options_json,
+ * and expand any bound pgvector $N parameters into validated float literals.
  * Returns false if any runtime parameter has a non-finite value (NaN/Inf/
  * +/-infinity date or timestamp) so execution falls back cleanly to PG.
  * ------------------------------------------------------------------------- */
 static bool
-build_warp_options_json(ParamListInfo pinfo, int n_params, char **out_json)
+build_warp_options_json(ParamListInfo pinfo, int n_params, const char *in_sql,
+                        char **out_json, char **out_sql)
 {
     StringInfoData buf;
+    char         **vec_lits = NULL;
+    int            vec_limit = 0;
+    bool           any_vec = false;
+
+    *out_sql = NULL;
     initStringInfo(&buf);
     appendStringInfoChar(&buf, '{');
 
@@ -201,6 +341,7 @@ build_warp_options_json(ParamListInfo pinfo, int n_params, char **out_json)
         appendStringInfoString(&buf, "\"params\":{");
         int limit = n_params < pinfo->numParams ? n_params : pinfo->numParams;
         int emitted = 0;
+        vec_limit = limit;
         for (int i = 0; i < limit; i++)
         {
             ParamExternData  pbuf;
@@ -212,6 +353,21 @@ build_warp_options_json(ParamListInfo pinfo, int n_params, char **out_json)
 
             if (!prm || !OidIsValid(prm->ptype))
                 continue;
+
+            if (pg_warp_is_pgvector_type(prm->ptype))
+            {
+                if (prm->isnull)
+                    goto fail;
+                bool  need_nz = (in_sql && strstr(in_sql, "VEC_COSINE(") != NULL);
+                char *vlit = format_pgvector_param_literal(prm->value, need_nz);
+                if (!vlit)
+                    goto fail;
+                if (!vec_lits)
+                    vec_lits = (char **) palloc0((size_t) limit * sizeof(char *));
+                vec_lits[i] = vlit;
+                any_vec = true;
+                continue;
+            }
 
             if (emitted++ > 0)
                 appendStringInfoChar(&buf, ',');
@@ -390,12 +546,29 @@ build_warp_options_json(ParamListInfo pinfo, int n_params, char **out_json)
     }
 
     appendStringInfoChar(&buf, '}');
+    if (any_vec && in_sql)
+        *out_sql = substitute_vector_params_in_sql(in_sql, vec_lits, vec_limit);
+    if (vec_lits)
+    {
+        for (int i = 0; i < vec_limit; i++)
+            if (vec_lits[i])
+                pfree(vec_lits[i]);
+        pfree(vec_lits);
+    }
     *out_json = buf.data;
     return true;
 
 fail:
+    if (vec_lits)
+    {
+        for (int i = 0; i < vec_limit; i++)
+            if (vec_lits[i])
+                pfree(vec_lits[i]);
+        pfree(vec_lits);
+    }
     pfree(buf.data);
     *out_json = NULL;
+    *out_sql = NULL;
     return false;
 }
 
@@ -556,7 +729,9 @@ warp_execute_now(WarpDBScanState *ws)
     }
 
     char *opts_json = NULL;
-    if (!build_warp_options_json(estate->es_param_list_info, ws->n_params, &opts_json))
+    char *exec_sql_owned = NULL;
+    if (!build_warp_options_json(estate->es_param_list_info, ws->n_params, ws->warp_sql,
+                                 &opts_json, &exec_sql_owned))
     {
         pg_warp_record_decline(PG_WARP_DECLINE_RUNTIME_PARAM, "non-finite or unsupported bind parameter");
         if (warp_activate_fallback(ws))
@@ -649,7 +824,8 @@ warp_execute_now(WarpDBScanState *ws)
 
         if (!need_fallback_concurrency && !need_fallback_cap && !need_fallback_unsupported)
         {
-            ws->result = pg_warp_execute_cancellable(sess, ws->warp_sql, opts_json);
+            const char *run_sql = exec_sql_owned ? exec_sql_owned : ws->warp_sql;
+            ws->result = pg_warp_execute_cancellable(sess, run_sql, opts_json);
             if (!ws->result)
             {
                 ereport(ERROR,
@@ -681,6 +857,8 @@ warp_execute_now(WarpDBScanState *ws)
             pfree(registered);
         }
         pfree(opts_json);
+        if (exec_sql_owned)
+            pfree(exec_sql_owned);
         if (live_counted)
             pg_warp_stats_dec_active();
         if (qslot >= 0)
@@ -732,7 +910,8 @@ warp_execute_now(WarpDBScanState *ws)
             (uint64) (ws->stats_compile_ms > 0.0 ? ws->stats_compile_ms * 1000.0 : 0.0),
             (uint64) (ws->stats_exec_ms > 0.0 ? ws->stats_exec_ms * 1000.0 : 0.0),
             spilled_bytes,
-            strcmp(ws->stats_backend, "warpcc-cuda") == 0);
+            strcmp(ws->stats_backend, "warpcc-cuda") == 0 ||
+            strcmp(ws->stats_backend, "ivfpq-cuda") == 0);
         ws->cur_row = 0;
         ws->executed = true;
     }

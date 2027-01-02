@@ -1,0 +1,122 @@
+{
+  "version": "0.11.0",
+  "warpdb_version": "2.8.0",
+  "warpcc_version": "0.5.0",
+  "ftlc_base_version": "0.6.1",
+  "platform": {
+    "os": "linux",
+    "arch": "aarch64",
+    "cpu_cores": 20,
+    "postgresql": "18",
+    "gpu": "NVIDIA GB10 (Blackwell sm_121, 48 SMs, unified ATS memory)",
+    "cuda_driver": "libcuda.so.1 (driver-only, zero CUDA Toolkit)",
+    "notes": "Measured inside official postgres:18-trixie container with postgresql-18-pgvector on identical tables."
+  },
+  "benchmarks": {
+    "pgvector_100k_128d_cosine": {
+      "rows": 100000,
+      "dim": 128,
+      "mirror_sync_ms": 257.5,
+      "ivfpq_build_ms": 772.9,
+      "ivfpq_lists": 128,
+      "ivfpq_m": 16,
+      "ivfpq_nprobe": 16,
+      "ivfpq_recall_at_10": 0.5,
+      "stock_pg18_pgvector": {
+        "backend": "pg-native",
+        "cold_ms": 22.071,
+        "warm_median_ms": 10.913,
+        "all_warm_ms": [
+          10.913,
+          11.654,
+          10.318,
+          11.375,
+          10.214
+        ]
+      },
+      "pg_warp_cpu_exact": {
+        "backend": "warpcc-jit",
+        "cold_ms": 20.671,
+        "warm_median_ms": 0.94,
+        "all_warm_ms": [
+          1.212,
+          1.014,
+          0.94,
+          0.931,
+          0.913
+        ]
+      },
+      "pg_warp_gpu_exact": {
+        "backend": "warpcc-cuda",
+        "cold_ms": 372.752,
+        "warm_median_ms": 1.368,
+        "all_warm_ms": [
+          2.238,
+          1.631,
+          1.368,
+          1.259,
+          1.332
+        ]
+      },
+      "pg_warp_ivfpq_ann": {
+        "backend": "ivfpq-cpu",
+        "cold_ms": 5.428,
+        "warm_median_ms": 1.13,
+        "all_warm_ms": [
+          1.283,
+          1.139,
+          1.125,
+          1.13,
+          1.097
+        ]
+      },
+      "speedup_cpu_exact_vs_pg": 11.61,
+      "speedup_gpu_exact_vs_pg": 7.98,
+      "speedup_ivfpq_vs_pg": 9.66
+    },
+    "pgvector_100k_128d_filtered_join": {
+      "rows": 100000,
+      "dim": 128,
+      "stock_pg18_pgvector": {
+        "backend": "pg-native",
+        "cold_ms": 22.687,
+        "warm_median_ms": 8.631,
+        "all_warm_ms": [
+          10.019,
+          10.257,
+          8.538,
+          8.631,
+          8.516
+        ]
+      },
+      "pg_warp_cpu_exact": {
+        "backend": "warpcc-jit",
+        "cold_ms": 22.605,
+        "warm_median_ms": 1.428,
+        "all_warm_ms": [
+          1.898,
+          1.522,
+          1.428,
+          1.419,
+          1.392
+        ]
+      },
+      "pg_warp_gpu_exact": {
+        "backend": "warpcc-cuda",
+        "cold_ms": 335.597,
+        "warm_median_ms": 1.411,
+        "all_warm_ms": [
+          2.181,
+          1.603,
+          1.411,
+          1.381,
+          1.338
+        ]
+      },
+      "fresh_conn_gpu_ms": 273.274,
+      "speedup_cpu_vs_pg": 6.04,
+      "speedup_gpu_vs_pg": 6.12,
+      "parity": "exact"
+    }
+  }
+}

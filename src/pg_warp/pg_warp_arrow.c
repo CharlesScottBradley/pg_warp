@@ -513,7 +513,8 @@ typedef enum ColKind
     CK_LIST_I64,
     CK_LIST_DATE32,
     CK_LIST_UUID,
-    CK_LIST_UTF8
+    CK_LIST_UTF8,
+    CK_FIXED_F32_LIST
 } ColKind;
 
 typedef struct ColBuilder
@@ -521,6 +522,8 @@ typedef struct ColBuilder
     ColKind  kind;
     Oid      pg_typid;
     int32    pg_typmod;
+    int32    vec_dim;
+    int64_t  vec_leading_nulls;
     int      dec_prec;
     int      dec_scale;
     char    *name;
@@ -803,6 +806,19 @@ col_builder_init(ColBuilder *c, Form_pg_attribute att, int64_t est_rows)
             break;
         }
         default:
+            if (pg_warp_is_pgvector_type(base_typid) && pg_warp_warpdb_abi_version() >= 2u)
+            {
+                int32 dim_hint = (base_typmod > 0 && base_typmod <= 16000) ? base_typmod : 0;
+                size_t vec_est = est * (size_t) (dim_hint > 0 ? dim_hint : 16) * sizeof(float);
+                if (vec_est > (64U << 20))
+                    vec_est = (64U << 20);
+                c->kind = CK_FIXED_F32_LIST;
+                c->vec_dim = dim_hint;
+                c->vec_leading_nulls = 0;
+                if (!bv_init(&c->child_data, vec_est > 64U ? vec_est : 64U))
+                    goto fail;
+                break;
+            }
         default_utf8:
         {
             int64_t z = 0;
@@ -1341,6 +1357,86 @@ col_builder_append(ColBuilder *c, int64_t row_idx, Datum val, bool isnull)
             int32_t off = (int32_t) c->child_len;
             return bv_push(&c->offsets, &off, sizeof(off));
         }
+        case CK_FIXED_F32_LIST:
+        {
+            if (isnull)
+            {
+                if (c->vec_dim > 0)
+                {
+                    size_t zbytes = (size_t) c->vec_dim * sizeof(float);
+                    if (!bv_ensure_extra(&c->child_data, zbytes))
+                        return false;
+                    memset(c->child_data.data + c->child_data.len, 0, zbytes);
+                    c->child_data.len += zbytes;
+                    c->child_len += (int64_t) c->vec_dim;
+                }
+                else
+                {
+                    c->vec_leading_nulls++;
+                }
+                return true;
+            }
+
+            struct varlena *raw_v = PG_DETOAST_DATUM_PACKED(val);
+            bool            detoasted = ((Pointer) raw_v != DatumGetPointer(val));
+            size_t          raw_sz = (size_t) VARSIZE_ANY_EXHDR(raw_v);
+            const uint8_t  *vp = (const uint8_t *) VARDATA_ANY(raw_v);
+
+            if (raw_sz < 4U)
+            {
+                if (detoasted) pfree(raw_v);
+                if (c->soft_fail_unsupported) { c->unsupported_hit = true; return false; }
+                ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+                                errmsg("pg_warp: invalid pgvector binary header")));
+            }
+            uint16_t dim = 0, unused = 0;
+            memcpy(&dim, vp, sizeof(dim));
+            memcpy(&unused, vp + 2, sizeof(unused));
+            if (unused != 0U || dim < 1U || dim > 16000U ||
+                raw_sz != 4U + (size_t) dim * sizeof(float))
+            {
+                if (detoasted) pfree(raw_v);
+                if (c->soft_fail_unsupported) { c->unsupported_hit = true; return false; }
+                ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+                                errmsg("pg_warp: invalid pgvector layout (dim=%u, unused=%u, bytes=%zu)",
+                                       (unsigned) dim, (unsigned) unused, raw_sz)));
+            }
+
+            if (c->vec_dim == 0)
+            {
+                c->vec_dim = (int32) dim;
+                if (c->vec_leading_nulls > 0)
+                {
+                    size_t zbytes = (size_t) c->vec_leading_nulls * (size_t) dim * sizeof(float);
+                    if (!bv_ensure_extra(&c->child_data, zbytes))
+                    {
+                        if (detoasted) pfree(raw_v);
+                        return false;
+                    }
+                    memset(c->child_data.data + c->child_data.len, 0, zbytes);
+                    c->child_data.len += zbytes;
+                    c->child_len += c->vec_leading_nulls * (int64_t) dim;
+                    c->vec_leading_nulls = 0;
+                }
+            }
+            else if ((int32) dim != c->vec_dim)
+            {
+                if (detoasted) pfree(raw_v);
+                if (c->soft_fail_unsupported) { c->unsupported_hit = true; return false; }
+                ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
+                                errmsg("pg_warp: mixed pgvector dimensions (%u != %d) not supported in fixed-width mirror",
+                                       (unsigned) dim, (int) c->vec_dim)));
+            }
+
+            size_t fbytes = (size_t) dim * sizeof(float);
+            bool   ok = bv_push(&c->child_data, vp + 4, fbytes);
+            if (detoasted)
+                pfree(raw_v);
+            if (!ok)
+                return false;
+            c->child_len += (int64_t) dim;
+            return true;
+        }
     }
     return true;
 }
@@ -1391,6 +1487,12 @@ col_builder_finalize(
         case CK_LIST_DATE32:
         case CK_LIST_UUID:
         case CK_LIST_UTF8:   strcpy(fmt_buf, "+l"); break;
+        case CK_FIXED_F32_LIST:
+        {
+            int32 fdim = (c->vec_dim > 0) ? c->vec_dim : 1;
+            snprintf(fmt_buf, sizeof(fmt_buf), "+w:%d", (int) fdim);
+            break;
+        }
     }
 
     sp->format = strdup(fmt_buf);
@@ -1544,6 +1646,102 @@ col_builder_finalize(
         ca->null_count = c->child_nulls;
         ca->offset = 0;
         ca->n_buffers = cap->n_buffers;
+        ca->buffers = cap->buffers;
+        ca->release = release_owned_array;
+        ca->private_data = cap;
+
+        sp->n_children = 1;
+        sp->children[0] = cs;
+        ap->n_children = 1;
+        ap->children[0] = ca;
+    }
+    else if (c->kind == CK_FIXED_F32_LIST)
+    {
+        int32 fdim = (c->vec_dim > 0) ? c->vec_dim : 1;
+        if (c->vec_dim == 0 && c->vec_leading_nulls > 0)
+        {
+            size_t zbytes = (size_t) c->vec_leading_nulls * (size_t) fdim * sizeof(float);
+            if (!bv_ensure_extra(&c->child_data, zbytes))
+            {
+                if (valid_ptr)
+                    c->valid.data = (uint8_t *) valid_ptr;
+                goto fail;
+            }
+            memset(c->child_data.data + c->child_data.len, 0, zbytes);
+            c->child_data.len += zbytes;
+            c->child_len += c->vec_leading_nulls * (int64_t) fdim;
+            c->vec_leading_nulls = 0;
+        }
+
+        struct ArrowSchema *cs = (struct ArrowSchema *) calloc(1, sizeof(struct ArrowSchema));
+        struct ArrowArray  *ca = (struct ArrowArray *) calloc(1, sizeof(struct ArrowArray));
+        OwnedSchemaPriv    *csp = (OwnedSchemaPriv *) calloc(1, sizeof(OwnedSchemaPriv));
+        OwnedArrayPriv     *cap = (OwnedArrayPriv *) calloc(1, sizeof(OwnedArrayPriv));
+        void               *cd_ptr = c->child_data.data ? c->child_data.data : calloc(1, sizeof(float));
+
+        ap->buffers = (const void **) calloc(1, sizeof(void *));
+        ap->owned_bufs = (void **) calloc(1, sizeof(void *));
+        sp->children = (struct ArrowSchema **) calloc(1, sizeof(struct ArrowSchema *));
+        ap->children = (struct ArrowArray **) calloc(1, sizeof(struct ArrowArray *));
+        if (csp)
+        {
+            csp->format = strdup("f");
+            csp->name = strdup("item");
+        }
+        if (cap)
+        {
+            cap->buffers = (const void **) calloc(2, sizeof(void *));
+            cap->owned_bufs = (void **) calloc(2, sizeof(void *));
+        }
+
+        if (!cs || !ca || !csp || !cap || !cd_ptr || !ap->buffers || !ap->owned_bufs ||
+            !sp->children || !ap->children || !csp->format || !csp->name ||
+            !cap->buffers || !cap->owned_bufs)
+        {
+            if (cd_ptr != c->child_data.data)
+                free(cd_ptr);
+            if (csp)
+            {
+                free(csp->format);
+                free(csp->name);
+                free(csp);
+            }
+            if (cap)
+            {
+                free(cap->buffers);
+                free(cap->owned_bufs);
+                free(cap);
+            }
+            free(cs);
+            free(ca);
+            if (valid_ptr)
+                c->valid.data = (uint8_t *) valid_ptr;
+            goto fail;
+        }
+
+        ap->n_buffers = 1;
+        ap->buffers[0] = valid_ptr;
+        ap->owned_bufs[0] = valid_ptr;
+        ap->n_owned_bufs = 1;
+
+        cs->format = csp->format;
+        cs->name = csp->name;
+        cs->flags = 0;
+        cs->release = release_owned_schema;
+        cs->private_data = csp;
+
+        c->child_data.data = NULL;
+        cap->n_buffers = 2;
+        cap->buffers[0] = NULL;
+        cap->buffers[1] = cd_ptr;
+        cap->owned_bufs[0] = NULL;
+        cap->owned_bufs[1] = cd_ptr;
+        cap->n_owned_bufs = 2;
+
+        ca->length = c->child_len;
+        ca->null_count = 0;
+        ca->offset = 0;
+        ca->n_buffers = 2;
         ca->buffers = cap->buffers;
         ca->release = release_owned_array;
         ca->private_data = cap;
@@ -3170,6 +3368,58 @@ arrow_cell_to_pg_datum(
         pfree(vals);
         pfree(nulls);
         return PointerGetDatum(arr);
+    }
+
+    /* Binary pgvector readback from Arrow LIST<FLOAT32> (+l) or FixedSizeList (+w:<dim>) */
+    if (pg_warp_is_pgvector_type(target_typid) &&
+        cs->n_children >= 1 && ca->n_children >= 1 &&
+        cs->children && ca->children && cs->children[0] && ca->children[0] &&
+        cs->children[0]->format && strcmp(cs->children[0]->format, "f") == 0 &&
+        ca->children[0]->n_buffers >= 2 && ca->children[0]->buffers[1])
+    {
+        const struct ArrowArray *eca = ca->children[0];
+        int64_t lo = 0, hi = 0;
+        bool    have_span = false;
+
+        if (strcmp(fmt, "+l") == 0 && ca->n_buffers >= 2 && ca->buffers[1])
+        {
+            const int32_t *offs = (const int32_t *) ca->buffers[1];
+            lo = offs[pos];
+            hi = offs[pos + 1];
+            have_span = true;
+        }
+        else if (strncmp(fmt, "+w:", 3) == 0)
+        {
+            int64_t w = strtoll(fmt + 3, NULL, 10);
+            if (w >= 1 && w <= 16000)
+            {
+                lo = pos * w;
+                hi = lo + w;
+                have_span = true;
+            }
+        }
+
+        if (have_span)
+        {
+            int64_t dim = hi - lo;
+            if (dim < 1 || dim > 16000 ||
+                lo < 0 || eca->offset + hi > eca->length ||
+                (target_typmod > 0 && dim != target_typmod))
+                ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+                                errmsg("pg_warp: invalid Arrow vector dimension %lld for pgvector",
+                                       (long long) dim)));
+            size_t   total = VARHDRSZ + 4U + (size_t) dim * sizeof(float);
+            uint8_t *vbuf = (uint8_t *) palloc0(total);
+            uint16_t d16 = (uint16_t) dim;
+            uint16_t u16 = 0;
+            SET_VARSIZE(vbuf, total);
+            memcpy(vbuf + VARHDRSZ, &d16, sizeof(d16));
+            memcpy(vbuf + VARHDRSZ + 2, &u16, sizeof(u16));
+            memcpy(vbuf + VARHDRSZ + 4,
+                   (const float *) eca->buffers[1] + eca->offset + lo,
+                   (size_t) dim * sizeof(float));
+            return PointerGetDatum(vbuf);
+        }
     }
 
     /* Generic text-representation fallback via PostgreSQL type input function */
