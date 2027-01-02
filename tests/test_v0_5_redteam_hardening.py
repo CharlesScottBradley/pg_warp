@@ -567,10 +567,18 @@ def test_suite_4_deparser_semantics_and_fallback(root: Path, libwarpdb: str) -> 
             ("having-without-groupby", "SELECT 1 FROM sem_ascii HAVING false;"),
             ("groupby-distinct", "SELECT id, flag FROM sem_ascii GROUP BY DISTINCT ROLLUP(id, flag), id ORDER BY 1, 2;"),
             ("percentile-cont-null", "SELECT percentile_cont(NULL::float8) WITHIN GROUP (ORDER BY f8) FROM sem_ascii;"),
-            ("correlated-exists-limit", "SELECT a.id FROM sem_ascii a WHERE EXISTS (SELECT 1 FROM sem_ascii b WHERE b.id = a.id LIMIT 1) ORDER BY a.id;"),
+            ("correlated-exists-offset", "SELECT a.id FROM sem_ascii a WHERE EXISTS (SELECT 1 FROM sem_ascii b WHERE b.id = a.id OFFSET 1) ORDER BY a.id;"),
         ]
         for tag, sql in declines:
             assert_declined_with_parity(pg, tag, sql)
+
+        # EXISTS (... LIMIT 1): Tier 1 whole-query deparser declines; on PG 16/17
+        # PostgreSQL reduces the unique-PK semijoin to an INNER JOIN that Tier 2
+        # subtree-join may accelerate with exact parity (PG 18 eliminates the self-join).
+        sql_ex_lim = "SELECT a.id FROM sem_ascii a WHERE EXISTS (SELECT 1 FROM sem_ascii b WHERE b.id = a.id LIMIT 1) ORDER BY a.id;"
+        exp_ex_lim = "\n".join(pg.query_rows("SET pg_warp.accelerate = on; SET pg_warp.min_cost = 0;\nEXPLAIN " + sql_ex_lim))
+        assert "Pushdown: whole-query" not in exp_ex_lim, f"[correlated-exists-limit] Expected Tier 1 decline:\n{exp_ex_lim}"
+        assert pg.query_rows("SET pg_warp.accelerate = off;\n" + sql_ex_lim) == pg.query_rows("SET pg_warp.accelerate = on; SET pg_warp.min_cost = 0;\n" + sql_ex_lim)
 
         assert_declined_with_parity(
             pg, "user-shadow-op-func",
