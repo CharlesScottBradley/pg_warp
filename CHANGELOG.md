@@ -2,6 +2,20 @@
 
 All notable changes to `pg_warp` are documented in this file.
 
+## [0.12.0] - 2027-01-02
+
+### Wave 3: Two-Tier Subtree `CustomPath` Pushdown and Standalone `warpjit` Wave 6
+- **Two-Tier Subtree `CustomPath` Pushdown (`src/pg_warp/{pg_warp_internal.h,pg_warp_init.c,pg_warp_deparse.c,pg_warp_planner.c}`, `sql/pg_warp--{0.11.0--0.12.0,0.12.0}.sql`):**
+  - Flipped `pg_warp_planner_hook()` to run Tier 1 whole-query deparsing first (suppressing subtree path hooks on hit for zero overhead) and activate Tier 2 `set_rel_pathlist_hook`, `set_join_pathlist_hook`, and `create_upper_paths_hook` (`UPPERREL_GROUP_AGG`) only when Tier 1 declines.
+  - Added `pg_warp_deparse_relopt()` reusing `DeparseCtx`/`DeparseScope`/`deparse_expr()`/`certify_*` with zero deparser duplication, inductive `PgWarpJoinNode` multi-way `INNER`/`LEFT` join composition (preserving `RINFO_IS_PUSHED_DOWN` separation), outer target-expression decomposition (`pull_var_clause` into `custom_scan_tlist` so WarpDB executes `GROUP BY` and aggregates beneath outer PL/pgSQL UDFs), leftover `qual`/`HAVING` evaluation via PostgreSQL `ExecScan`, shallow-cloned fallback `Path` shells (`clone_path_shell()`) immune to `add_path()` freeing, `security_barrier` / `constraintDeps` / `groupDistinct` / `proleakproof` RLS guards, and `Pushdown: whole-query | subtree-rel | subtree-join | subtree-agg` in `EXPLAIN`.
+- **Standalone `warpjit` Wave 6 (`src/warpjit/{warpjit_abi.h,warpjit_deform.c,warpjit_host.c,warpjit_ops.c,warpjit_expr.c}`):**
+  - Added inline `HEAP_HASNULL` `t_bits` nullable fixed-width deform and nullable + varlena (`attlen == -1`, 1-byte short and 4-byte varlena) deform with exact TOAST and missing-attribute fallback.
+  - Added pointer-independent inline fast paths for `EEOP_SCALARARRAYOP` (`= ANY`/`= ALL`) and `EEOP_HASHED_SCALARARRAYOP` (`IN`/`NOT IN`) over 1 to 16 element flat non-null arrays (`int2`/`int4`/`date`/`oid`/`int8`/`float4`/`float8`/`text`) with exact 3VL `NULL` and `NaN` parity.
+  - Added inline UTF-8/`SQL_ASCII` `F_TEXTLIKE`/`F_TEXTNLIKE` (exact/prefix/suffix/substring), glibc `C.UTF-8` bytewise ordering, exact Jenkins `lookup3` hashing for `F_HASHINT2`/`F_HASHINT4`/`F_HASHINT8`/`F_HASHOID` and PG 18 `EEOP_HASHDATUM_*`, unified `wj_num_short_addsub_core` (same + opposite sign with `|wa - wb| <= 1`) plus 2x2-digit `wj_num_short_mul_fast`, in-place Youngs-Cramer `wj_float8_accum_fast` (`AVG`/`STDDEV`/`VARIANCE`), and wider register promotion into `EEOP_AGG_PLAIN_TRANS_BYVAL` and `EEOP_HASHDATUM_*`.
+- **Verification & Locked Benchmarks (`tests/test_v0_12_subtree_and_warpjit_w6.py`, `results/v0_12_warpjit_{macos,linux_a64}.json`, `docs/V0_12_VERDICT.md`):**
+  - Verified `15/15` suites on macOS PG 18.6, ARM64 Linux Docker PG 16/17/18 + PG 18 `UBSan` (`0` warnings under `-Wall -Wextra -Werror`, `0` sanitizer findings, zero hard link dependencies).
+  - Locked Wave 6 `warpjit` 5M-row 8-query benchmarks: `8/8` wins over `llvmjit` on ARM64 Linux (`3,495.00 ms` vs. `4,618.80 ms`, `1.32x` overall, `1.52x` on `short_numeric_agg`, `1.45x` on `nullable_text_filter_agg`) and `2.11x` over `jit = off` on Apple Silicon macOS (`1,832.87 ms` vs. `3,864.82 ms`, `2.72x` on `nullable_text_filter_agg`).
+
 ## [0.11.0] - 2027-01-02
 
 ### Wave 2: Zero-Dependency Dynamic `pgvector` Bridge, Native `.warpdb` IVF-PQ ANN Indexes, and Shared CPU-Only `warpcc-ptx` Zygote IPC

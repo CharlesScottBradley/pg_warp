@@ -20,7 +20,7 @@ FROM postgres:${PG_MAJOR}${PG_TAG_SUFFIX} AS builder
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 ARG PG_MAJOR=18
-ARG DIST_VERSION=v0.11.0
+ARG DIST_VERSION=v0.12.0
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential ca-certificates curl \

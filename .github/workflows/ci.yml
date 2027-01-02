@@ -133,6 +133,8 @@ jobs:
           test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.9.0.sql"
           test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.11.0.sql"
           test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.10.0--0.11.0.sql"
+          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.12.0.sql"
+          test -f "${STAGE}${SHAREDIR}/extension/pg_warp--0.11.0--0.12.0.sql"
           make PG_CONFIG="${PG_BIN_DIR}/pg_config" DESTDIR="${STAGE}" uninstall
           test ! -f "${STAGE}${PKGLIB}/pg_warp.${{ matrix.lib_ext }}"
 
@@ -148,7 +150,7 @@ jobs:
             ! otool -L build/warpjit.dylib build/pg_warp.dylib | grep -iE "libwarpdb|libwarpcc|libcuda|libcudart|libnvrtc"
           fi
 
-      - name: Run all 14 test suites (including v0.5-v0.11.0 hardening, features, perf tracks, Track C, GPU, SQL/RLS, & pgvector/PTX zygote)
+      - name: Run all 15 test suites (including v0.5-v0.12.0 hardening, features, perf tracks, Track C, GPU, SQL/RLS, pgvector/PTX, subtree pushdown, & warpjit Wave 6)
         shell: bash
         run: |
           set -euo pipefail
@@ -167,6 +169,7 @@ jobs:
           "$PY" tests/test_v0_9_gpu.py
           "$PY" tests/test_v0_10_sql_rls.py
           "$PY" tests/test_v0_11_pgvector_and_ptx_zygote.py
+          "$PY" tests/test_v0_12_subtree_and_warpjit_w6.py
 
   linux-x86_64-pg18-asan-ubsan:
     name: linux-x86_64-pg18-asan-ubsan
@@ -219,6 +222,7 @@ jobs:
           python3 tests/test_v0_9_gpu.py
           python3 tests/test_v0_10_sql_rls.py
           python3 tests/test_v0_11_pgvector_and_ptx_zygote.py
+          python3 tests/test_v0_12_subtree_and_warpjit_w6.py
 
   bench-linux-x86_64:
     name: bench-linux-x86_64-pg18
@@ -269,14 +273,13 @@ jobs:
           PY=/tmp/pgwarp_venv/bin/python
           mkdir -p bench-out /tmp/tpch_sf1
           "$PY" bench/export_tpch_sf1_data.py --out-dir /tmp/tpch_sf1
-          "$PY" bench/run_warpjit_bench.py --out bench-out/v0_8_0_warpjit_linux_x64.json --version 0.8.0
-          "$PY" bench/run_tpch_22_bench.py --data-dir /tmp/tpch_sf1 --out-json bench-out/v0_8_0_tpch_linux_x64.json --label linux_x86_64 --version 0.8.0
-          "$PY" bench/run_incremental_bench.py --out-json bench-out/v0_8_0_incremental_linux_x64.json --label linux_x86_64 --version 0.8.0
+          "$PY" bench/run_warpjit_bench.py --out bench-out/v0_12_warpjit_linux_x64.json --version 0.12.0
+          "$PY" bench/run_tpch_22_bench.py --data-dir /tmp/tpch_sf1 --out-json bench-out/v0_12_tpch_linux_x64.json --label linux_x86_64 --version 0.12.0
           ls -lh bench-out/
 
       - name: Upload native x86_64 benchmark artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: v0_8_0_bench_linux_x64
-          path: bench-out/v0_8_*_linux_x64.json
+          name: v0_12_bench_linux_x64
+          path: bench-out/v0_12_*_linux_x64.json
           retention-days: 14

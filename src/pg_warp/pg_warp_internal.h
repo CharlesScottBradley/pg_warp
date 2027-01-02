@@ -2,13 +2,14 @@
  * Copyright (c) 2026 Charles Scott Bradley
  * Licensed under the MIT + NO CLAUDE License (MITNC-1.0). See LICENSE.
  *
- * Internal declarations for the pg_warp PostgreSQL extension (v0.11.0):
+ * Internal declarations for the pg_warp PostgreSQL extension (v0.12.0):
  *   - optional shared pg_warp_zygote BackgroundWorker (libwarpcc)
  *   - shared-memory mirror freshness registry and sync-worker coordination
  *   - native PG 16/17/18 logical decoding plugin + PK-delta incremental sync
  *   - optional runtime-dlopen libwarpdb analytical bridge
  *   - bidirectional PG <-> Arrow C Data Interface + reusable batch builder
- *   - PG-certified recursive lexical-scope Query* AST deparser + CustomScan (WarpDB)
+ *   - PG-certified recursive lexical-scope Query* + RelOptInfo subtree deparser
+ *   - Two-Tier Whole-Query + Subtree CustomPath/CustomScan (WarpDB) planner
  */
 
 #ifndef PG_WARP_INTERNAL_H
@@ -502,7 +503,41 @@ bool pg_warp_sync_mirror_internal(
 int64 pg_warp_sync_catchup_db(Oid target_relid, int timeout_ms);
 
 /* pg_warp_deparse.c */
+typedef enum PgWarpSubtreeKind
+{
+    PG_WARP_SUBTREE_WHOLE_QUERY = 0,
+    PG_WARP_SUBTREE_REL = 1,
+    PG_WARP_SUBTREE_JOIN = 2,
+    PG_WARP_SUBTREE_AGG = 3
+} PgWarpSubtreeKind;
+
+typedef struct PgWarpJoinNode
+{
+    bool                   is_base;
+    Index                  rti;        /* 1-based RT index when is_base */
+    JoinType               jointype;   /* JOIN_INNER or JOIN_LEFT when !is_base */
+    struct PgWarpJoinNode *left;
+    struct PgWarpJoinNode *right;
+    List                  *join_quals; /* List of Expr* for ON clause */
+    List                  *base_quals; /* List of Expr* pushed at this node */
+    bool                   has_leftover_quals; /* true if an uncertified qual was deferred */
+} PgWarpJoinNode;
+
 bool pg_warp_deparse_query(Query *parse, PgWarpDeparsedQuery *out);
+bool pg_warp_deparse_relopt(
+    PlannerInfo         *root,
+    RelOptInfo          *rel,
+    PgWarpSubtreeKind    kind,
+    PgWarpJoinNode      *jnode,
+    List                *target_exprs,     /* List of Expr* requested by rel->reltarget */
+    List                *candidate_quals,  /* List of Expr* (base/join quals or HAVING) */
+    List                *extra_tlist,      /* TargetEntry* list for groupClause refs (AGG only) */
+    bool                 allow_leftover,
+    List               **out_scan_exprs,   /* Final SELECT Expr* list (target + leftover vars) */
+    List               **out_pushed_quals, /* Certified pushed Expr* list */
+    List               **out_leftover_quals, /* Uncertified Expr* list evaluated by PG ExecScan */
+    bool                *out_decomposed_target, /* true if target_exprs decomposed into leaf Vars/Aggrefs */
+    PgWarpDeparsedQuery *out);
 void pg_warp_free_deparsed(PgWarpDeparsedQuery *d);
 
 /* Dynamic pgvector OID discovery (pg_warp_catalog.c; zero pgvector headers/links) */
@@ -511,6 +546,7 @@ bool pg_warp_is_pgvector_type(Oid typid);
 
 /* pg_warp_planner.c */
 void pg_warp_register_custom_scan(void);
+void pg_warp_install_path_hooks(void);
 PlannedStmt *pg_warp_planner_hook(
     Query        *parse,
     const char   *query_string,

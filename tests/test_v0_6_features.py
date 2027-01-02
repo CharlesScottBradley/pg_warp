@@ -88,10 +88,11 @@ def test_suite_1_upgrade_hybrid_and_direct_scan(root: Path, libwarpdb: str) -> N
             ALTER EXTENSION pg_warp UPDATE TO '0.9.0';
             ALTER EXTENSION pg_warp UPDATE TO '0.10.0';
             ALTER EXTENSION pg_warp UPDATE TO '0.11.0';
+            ALTER EXTENSION pg_warp UPDATE TO '0.12.0';
         """)
-        assert pg.query_rows("SELECT extversion FROM pg_extension WHERE extname = 'pg_warp';") == ["0.11.0"]
+        assert pg.query_rows("SELECT extversion FROM pg_extension WHERE extname = 'pg_warp';") == ["0.12.0"]
         st = json.loads(pg.query_rows("SELECT warp.status();")[0])
-        assert st["version"] == "0.11.0", f"Unexpected version: {st}"
+        assert st["version"] == "0.12.0", f"Unexpected version: {st}"
         assert st["warpdb_abi_version"] >= 2, f"Expected WarpDB ABI >= 2, got {st}"
 
         # 2. Hybrid mirrored fact + unmirrored lookup table (including an unprojected bytea column!)
@@ -265,7 +266,7 @@ def test_suite_2_types_uuid_jsonb_decimal_date_and_sync(root: Path, libwarpdb: s
                 assert_accel_parity(pg, "jsonb-contains-v08", "SELECT count(*) FROM u_orders WHERE payload @> '{\"env\":\"prod\"}'::jsonb;")
                 assert_accel_parity(pg, "jsonb-arr-v08", "SELECT payload->'meta'->'arr'->>0 FROM u_orders ORDER BY uid;")
                 assert_declined_parity(pg, "jsonb-exists-any-decline", "SELECT count(*) FROM u_orders WHERE payload ?| ARRAY['env', 'other'];")
-                assert_declined_parity(pg, "jsonb-eq-decline", "SELECT count(*) FROM u_orders WHERE payload = payload;")
+                assert_declined_parity(pg, "jsonb-eq-decline", "SELECT count(*) FROM u_orders WHERE payload = '{\"env\":\"prod\"}'::jsonb;")
 
                 # Exact SUM(int8) > INT64_MAX (19_000_000_000_000_000_001)
                 assert_accel_parity(pg, "sum-int8-overflow64", "SELECT sum(big_amt) FROM u_orders;")

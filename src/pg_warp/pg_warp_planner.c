@@ -35,6 +35,11 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/cost.h"
+#include "optimizer/pathnode.h"
+#include "optimizer/paths.h"
+#include "optimizer/restrictinfo.h"
+#include "parser/parsetree.h"
 #include "pgtime.h"
 #include "utils/builtins.h"
 #include "utils/date.h"
@@ -77,6 +82,8 @@ struct WarpDBScanState
 
     MemoryContext        row_cxt;
     PgWarpTzReq          tz_req;
+    PgWarpSubtreeKind    pushdown_kind;
+    bool                 decomposed_target;
     warpdb_result_t     *result;
     struct ArrowSchema   arrow_schema;
     struct ArrowArray    arrow_array;
@@ -942,6 +949,12 @@ warp_begin_custom_scan(CustomScanState *node, EState *estate, int eflags)
     ws->tz_req = (list_length(cscan->custom_private) >= 6)
                      ? (PgWarpTzReq) intVal(list_nth(cscan->custom_private, 5))
                      : PG_WARP_TZ_NONE;
+    ws->pushdown_kind = (list_length(cscan->custom_private) >= 7)
+                            ? (PgWarpSubtreeKind) intVal(list_nth(cscan->custom_private, 6))
+                            : PG_WARP_SUBTREE_WHOLE_QUERY;
+    ws->decomposed_target = (list_length(cscan->custom_private) >= 8)
+                                ? (intVal(list_nth(cscan->custom_private, 7)) != 0)
+                                : false;
     ws->row_cxt = NULL;
     ws->hybrid_entries = NULL;
     ws->n_hybrid = 0;
@@ -1011,20 +1024,10 @@ warp_begin_custom_scan(CustomScanState *node, EState *estate, int eflags)
 }
 
 static TupleTableSlot *
-warp_exec_custom_scan(CustomScanState *node)
+warp_scan_access(ScanState *ss)
 {
-    WarpDBScanState *ws = (WarpDBScanState *) node;
-    TupleTableSlot  *slot = node->ss.ss_ScanTupleSlot;
-
-    if (!ws->executed)
-        warp_execute_now(ws);
-
-    if (ws->use_fallback)
-    {
-        if (!ws->fallback_ps)
-            return ExecClearTuple(slot);
-        return ExecProcNode(ws->fallback_ps);
-    }
+    WarpDBScanState *ws = (WarpDBScanState *) ss;
+    TupleTableSlot  *slot = ss->ss_ScanTupleSlot;
 
     if (ws->cur_row >= (int64) ws->arrow_array.length)
     {
@@ -1050,6 +1053,53 @@ warp_exec_custom_scan(CustomScanState *node)
     }
     ws->cur_row++;
     return slot;
+}
+
+static bool
+warp_scan_recheck(ScanState *ss, TupleTableSlot *slot)
+{
+    (void) ss;
+    (void) slot;
+    return true;
+}
+
+static TupleTableSlot *
+warp_exec_custom_scan(CustomScanState *node)
+{
+    WarpDBScanState *ws = (WarpDBScanState *) node;
+
+    if (!ws->executed)
+        warp_execute_now(ws);
+
+    if (ws->use_fallback)
+    {
+        if (!ws->fallback_ps)
+            return ExecClearTuple(node->ss.ss_ScanTupleSlot);
+        /* Fallback plan already evaluates all base/join/having quals once.
+         * If an outer projection was folded into CustomScan's targetlist on top
+         * of an un-decomposed reltarget, apply ps_ProjInfo over fb_slot. When
+         * decomposed_target is true, fb_plan already evaluated rel->reltarget
+         * directly so returning fb_slot avoids double-evaluating outer UDFs. */
+        TupleTableSlot *fb_slot = ExecProcNode(ws->fallback_ps);
+        if (TupIsNull(fb_slot))
+            return fb_slot;
+        if (node->ss.ps.ps_ProjInfo && !ws->decomposed_target)
+        {
+            ExprContext *econtext = node->ss.ps.ps_ExprContext;
+            ResetExprContext(econtext);
+            econtext->ecxt_scantuple = fb_slot;
+            return ExecProject(node->ss.ps.ps_ProjInfo);
+        }
+        return fb_slot;
+    }
+
+    /* Fast path for whole-query CustomScan with no leftover quals or projection */
+    if (node->ss.ps.qual == NULL && node->ss.ps.ps_ProjInfo == NULL)
+        return warp_scan_access(&node->ss);
+
+    /* Subtree CustomScan: let PostgreSQL natively evaluate leftover quals
+     * (e.g. uncertified PL/pgSQL UDF filters) and outer projections. */
+    return ExecScan(&node->ss, warp_scan_access, warp_scan_recheck);
 }
 
 static void
@@ -1081,6 +1131,8 @@ warp_rescan_custom_scan(CustomScanState *node)
 {
     WarpDBScanState *ws = (WarpDBScanState *) node;
 
+    ExecScanReScan(&node->ss);
+
     if (ws->use_fallback)
     {
         if (ws->fallback_ps)
@@ -1095,12 +1147,25 @@ warp_rescan_custom_scan(CustomScanState *node)
         ws->cur_row = 0;
 }
 
+static const char *
+warp_pushdown_kind_name(PgWarpSubtreeKind k)
+{
+    switch (k)
+    {
+        case PG_WARP_SUBTREE_REL:  return "subtree-rel";
+        case PG_WARP_SUBTREE_JOIN: return "subtree-join";
+        case PG_WARP_SUBTREE_AGG:  return "subtree-agg";
+        default:                   return "whole-query";
+    }
+}
+
 static void
 warp_explain_custom_scan(CustomScanState *node, List *ancestors, ExplainState *es)
 {
     WarpDBScanState *ws = (WarpDBScanState *) node;
     (void) ancestors;
 
+    ExplainPropertyText("Pushdown", warp_pushdown_kind_name(ws->pushdown_kind), es);
     ExplainPropertyText("Mirrors", ws->mirrors_csv ? ws->mirrors_csv : "", es);
     if (ws->n_hybrid > 0)
         ExplainPropertyInteger("Hybrid Heap Tables", NULL, ws->n_hybrid, es);
@@ -1218,10 +1283,670 @@ query_references_mirrored_rel(Query *parse, int depth)
 }
 
 /* -------------------------------------------------------------------------
- * Opt-in planner_hook: emits CustomScan (WarpDB) strictly for certified ASTs
+ * Tier 2 Subtree CustomPath Pushdown (set_rel/set_join/create_upper hooks)
+ * Activates ONLY when Tier 1 whole-query pushdown declines.
  * ------------------------------------------------------------------------- */
-static bool g_in_planner_hook = false;
+typedef struct PgWarpSubtreePathInfo
+{
+    PgWarpSubtreeKind    kind;
+    PgWarpJoinNode      *jnode;
+    Relids               input_relids;
+    List                *scan_exprs;
+    List                *leftover_quals;
+    bool                 decomposed_target;
+    PgWarpDeparsedQuery  dep;
+} PgWarpSubtreePathInfo;
 
+static set_rel_pathlist_hook_type   pg_warp_prev_set_rel_pathlist_hook = NULL;
+static set_join_pathlist_hook_type  pg_warp_prev_set_join_pathlist_hook = NULL;
+static create_upper_paths_hook_type pg_warp_prev_create_upper_paths_hook = NULL;
+
+static bool  g_in_planner_hook = false;
+static bool  g_suppress_subtree_hooks = false;
+static bool  g_subtree_active = false;
+static bool  g_subtree_had_pushdown = false;
+static List *g_subtree_dep_oids = NIL;
+
+static Plan *warp_plan_custom_path(PlannerInfo *root, RelOptInfo *rel,
+                                   CustomPath *best_path, List *tlist,
+                                   List *clauses, List *custom_plans);
+
+static const CustomPathMethods warp_path_methods = {
+    .CustomName = "WarpDB",
+    .PlanCustomPath = warp_plan_custom_path,
+    .ReparameterizeCustomPathByChild = NULL
+};
+
+static bool
+is_warp_custom_path(const Path *p)
+{
+    return p != NULL && IsA(p, CustomPath) &&
+           ((const CustomPath *) p)->methods == &warp_path_methods;
+}
+
+static bool
+rel_has_warp_custom_path(const RelOptInfo *rel)
+{
+    ListCell *lc;
+    foreach(lc, rel->pathlist)
+    {
+        if (is_warp_custom_path((const Path *) lfirst(lc)))
+            return true;
+    }
+    return false;
+}
+
+static pg_noinline Path *
+find_cheapest_native_path(const RelOptInfo *rel)
+{
+    Path     *best = NULL;
+    ListCell *lc;
+
+    foreach(lc, rel->pathlist)
+    {
+        Path *p = (Path *) lfirst(lc);
+        if (is_warp_custom_path(p) || p->param_info != NULL)
+            continue;
+        if (!best || p->total_cost < best->total_cost)
+            best = p;
+    }
+    return best;
+}
+
+static PgWarpJoinNode *
+find_warp_join_node_for_rel(PlannerInfo *root, RelOptInfo *rel, bool require_no_leftover)
+{
+    if (!rel)
+        return NULL;
+
+    /* 1. Reuse existing WarpDB CustomPath's inductive join tree if present
+     * (unwrapping ProjectionPath inserted by apply_scanjoin_target_to_paths). */
+    ListCell *lc;
+    foreach(lc, rel->pathlist)
+    {
+        Path *p = (Path *) lfirst(lc);
+        while (p && IsA(p, ProjectionPath))
+            p = ((ProjectionPath *) p)->subpath;
+        if (is_warp_custom_path(p))
+        {
+            CustomPath *cp = (CustomPath *) p;
+            if (cp->custom_private != NIL)
+            {
+                PgWarpSubtreePathInfo *info = (PgWarpSubtreePathInfo *) linitial(cp->custom_private);
+                if (info && info->jnode)
+                {
+                    if (require_no_leftover && info->jnode->has_leftover_quals)
+                        return NULL;
+                    return info->jnode;
+                }
+            }
+        }
+    }
+
+    /* 2. Even if a small mirrored base table was below pg_warp.min_cost on its own,
+     * synthesize its base PgWarpJoinNode so multi-table joins / GROUP BY can push it. */
+    if (rel->reloptkind == RELOPT_BASEREL && rel->relid >= 1 &&
+        (int) rel->relid <= list_length(root->parse->rtable))
+    {
+        RangeTblEntry *rte = rt_fetch(rel->relid, root->parse->rtable);
+        if (rte->rtekind == RTE_RELATION && OidIsValid(rte->relid))
+        {
+            PgWarpMirrorInfo mi;
+            if (pg_warp_lookup_mirror(rte->relid, &mi) && mi.is_fresh)
+            {
+                PgWarpJoinNode *bn = (PgWarpJoinNode *) palloc0(sizeof(PgWarpJoinNode));
+                bn->is_base = true;
+                bn->rti = rel->relid;
+
+                List *cand_quals = NIL;
+                foreach(lc, rel->baserestrictinfo)
+                {
+                    RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
+                    if (rinfo->pseudoconstant)
+                    {
+                        if (require_no_leftover)
+                            return NULL;
+                        bn->has_leftover_quals = true;
+                        continue;
+                    }
+                    cand_quals = lappend(cand_quals, rinfo->clause);
+                }
+
+                if (cand_quals != NIL)
+                {
+                    List               *pushed = NIL;
+                    List               *leftover = NIL;
+                    PgWarpDeparsedQuery tmp_dep;
+                    if (!pg_warp_deparse_relopt(root, rel, PG_WARP_SUBTREE_REL, bn,
+                                                NIL, cand_quals, NIL, !require_no_leftover,
+                                                NULL, &pushed, &leftover, NULL, &tmp_dep))
+                        return NULL;
+                    pg_warp_free_deparsed(&tmp_dep);
+                    bn->base_quals = pushed;
+                    if (leftover != NIL)
+                    {
+                        if (require_no_leftover)
+                            return NULL;
+                        bn->has_leftover_quals = true;
+                    }
+                }
+                return bn;
+            }
+        }
+    }
+
+    return NULL;
+}
+
+static List *
+encode_hybrid_specs(List *hybrid_rels)
+{
+    List     *hybrid_specs = NIL;
+    ListCell *lc;
+    foreach(lc, hybrid_rels)
+    {
+        PgWarpHybridRel *hr = (PgWarpHybridRel *) lfirst(lc);
+        List            *att_list = NIL;
+        int              att = -1;
+        while ((att = bms_next_member(hr->attnums, att)) >= 0)
+            att_list = lappend_int(att_list, att);
+        List *spec = list_make3(
+            list_make1_oid(hr->relid),
+            makeString(pstrdup(hr->table_name)),
+            att_list);
+        hybrid_specs = lappend(hybrid_specs, spec);
+    }
+    return hybrid_specs;
+}
+
+static Plan *
+warp_plan_custom_path(PlannerInfo *root, RelOptInfo *rel,
+                      CustomPath *best_path, List *tlist,
+                      List *clauses, List *custom_plans)
+{
+    (void) root;
+    (void) clauses;
+    PgWarpSubtreePathInfo *info = (PgWarpSubtreePathInfo *) linitial(best_path->custom_private);
+
+    /* Build custom_scan_tlist matching WarpDB SQL's SELECT _c1.._cM so PG's setrefs.c
+     * automatically rewrites Vars/Aggrefs in tlist, leftover qual, and parent nodes. */
+    List      *scan_tlist = NIL;
+    AttrNumber resno = 1;
+    ListCell  *lc;
+    foreach(lc, info->scan_exprs)
+    {
+        Expr        *expr = (Expr *) copyObject(lfirst(lc));
+        TargetEntry *stle = makeTargetEntry(expr, resno, NULL, false);
+        scan_tlist = lappend(scan_tlist, stle);
+        resno++;
+    }
+
+    CustomScan *cscan = makeNode(CustomScan);
+    cscan->scan.plan.startup_cost = best_path->path.startup_cost;
+    cscan->scan.plan.total_cost = best_path->path.total_cost;
+    cscan->scan.plan.plan_rows = best_path->path.rows;
+    cscan->scan.plan.plan_width = best_path->path.pathtarget ? best_path->path.pathtarget->width : 0;
+    cscan->scan.plan.targetlist = tlist;
+    cscan->scan.plan.qual = (List *) copyObject(info->leftover_quals);
+    cscan->scan.plan.lefttree = NULL;
+    cscan->scan.plan.righttree = NULL;
+    cscan->scan.scanrelid = 0;
+    cscan->flags = 0;
+    cscan->custom_plans = custom_plans;
+    cscan->custom_exprs = NIL;
+    cscan->custom_scan_tlist = scan_tlist;
+    cscan->custom_relids = rel->relids ? bms_copy(rel->relids) : bms_copy(info->input_relids);
+    cscan->methods = &warp_scan_methods;
+
+    List *hybrid_specs = encode_hybrid_specs(info->dep.hybrid_rels);
+    cscan->custom_private = list_make5(
+        makeString(pstrdup(info->dep.sql)),
+        makeString(pstrdup(info->dep.mirrors_csv)),
+        (List *) copyObject(info->dep.mirror_oids),
+        makeInteger(info->dep.n_params),
+        hybrid_specs);
+    cscan->custom_private = lappend(cscan->custom_private, makeInteger((int) info->dep.tz_req));
+    cscan->custom_private = lappend(cscan->custom_private, makeInteger((int) info->kind));
+    cscan->custom_private = lappend(cscan->custom_private, makeInteger(info->decomposed_target ? 1 : 0));
+
+    g_subtree_had_pushdown = true;
+    foreach(lc, info->dep.dep_rel_oids)
+    {
+        Oid doid = lfirst_oid(lc);
+        if (!list_member_oid(g_subtree_dep_oids, doid))
+            g_subtree_dep_oids = lappend_oid(g_subtree_dep_oids, doid);
+    }
+
+    return (Plan *) cscan;
+}
+
+/* Shallow-clone the top-level Path struct so add_path() dominating and freeing
+ * best_native in rel->pathlist can never leave a dangling pointer in custom_paths. */
+static Path *
+clone_path_shell(const Path *p)
+{
+    size_t sz = 0;
+
+    if (!p)
+        return NULL;
+
+    switch (nodeTag(p))
+    {
+        case T_Path:                sz = sizeof(Path); break;
+        case T_IndexPath:           sz = sizeof(IndexPath); break;
+        case T_BitmapHeapPath:      sz = sizeof(BitmapHeapPath); break;
+        case T_TidPath:             sz = sizeof(TidPath); break;
+        case T_TidRangePath:        sz = sizeof(TidRangePath); break;
+        case T_NestPath:            sz = sizeof(NestPath); break;
+        case T_MergePath:           sz = sizeof(MergePath); break;
+        case T_HashPath:            sz = sizeof(HashPath); break;
+        case T_GatherPath:          sz = sizeof(GatherPath); break;
+        case T_GatherMergePath:     sz = sizeof(GatherMergePath); break;
+        case T_SortPath:            sz = sizeof(SortPath); break;
+        case T_IncrementalSortPath: sz = sizeof(IncrementalSortPath); break;
+        case T_AggPath:             sz = sizeof(AggPath); break;
+        case T_GroupPath:           sz = sizeof(GroupPath); break;
+        case T_ProjectionPath:      sz = sizeof(ProjectionPath); break;
+        case T_MaterialPath:        sz = sizeof(MaterialPath); break;
+        case T_MemoizePath:         sz = sizeof(MemoizePath); break;
+        case T_CustomPath:          sz = sizeof(CustomPath); break;
+        default:                    return NULL;
+    }
+
+    Path *cp = (Path *) palloc(sz);
+    memcpy(cp, p, sz);
+    return cp;
+}
+
+static void
+warp_add_subtree_custom_path(
+    PlannerInfo           *root,
+    RelOptInfo            *rel,
+    Path                  *best_native,
+    PgWarpSubtreeKind      kind,
+    PgWarpJoinNode        *jnode,
+    Relids                 input_relids,
+    List                  *scan_exprs,
+    List                  *leftover_quals,
+    bool                   decomposed_target,
+    PgWarpDeparsedQuery   *dep)
+{
+    (void) root;
+    Path *fb_copy = clone_path_shell(best_native);
+    if (!fb_copy)
+    {
+        pg_warp_free_deparsed(dep);
+        return;
+    }
+
+    CustomPath *cpath = makeNode(CustomPath);
+    cpath->path.pathtype = T_CustomScan;
+    cpath->path.parent = rel;
+    cpath->path.pathtarget = rel->reltarget;
+    cpath->path.param_info = NULL;
+    cpath->path.parallel_aware = false;
+    cpath->path.parallel_safe = false;
+    cpath->path.parallel_workers = 0;
+    cpath->path.rows = best_native->rows;
+    cpath->path.pathkeys = NIL;
+
+    /* Discount columnar execution cost relative to native PG baseline while
+     * keeping startup_cost modest so PG picks WarpDB over SeqScan/HashJoin/HashAgg. */
+    double discounted_total = best_native->total_cost * 0.15;
+    if (discounted_total >= best_native->total_cost)
+        discounted_total = best_native->total_cost * 0.5;
+    cpath->path.startup_cost = discounted_total * 0.10;
+    cpath->path.total_cost = discounted_total;
+
+    cpath->flags = 0;
+    cpath->custom_paths = list_make1(fb_copy);
+    cpath->methods = &warp_path_methods;
+
+    PgWarpSubtreePathInfo *info = (PgWarpSubtreePathInfo *) palloc0(sizeof(PgWarpSubtreePathInfo));
+    info->kind = kind;
+    info->jnode = jnode;
+    info->input_relids = input_relids ? bms_copy(input_relids) : NULL;
+    info->scan_exprs = scan_exprs;
+    info->leftover_quals = leftover_quals;
+    info->decomposed_target = decomposed_target;
+    info->dep = *dep;
+    /* Move ownership of dep strings to info */
+    memset(dep, 0, sizeof(*dep));
+
+    cpath->custom_private = list_make1(info);
+    add_path(rel, &cpath->path);
+}
+
+static pg_noinline bool
+planner_has_security_barrier(PlannerInfo *root)
+{
+    for (PlannerInfo *r = root; r != NULL; r = r->parent_root)
+    {
+        if (!r->parse)
+            continue;
+        ListCell *lc;
+        foreach(lc, r->parse->rtable)
+        {
+            RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
+            if (rte->security_barrier)
+                return true;
+        }
+    }
+    return false;
+}
+
+/* Isolate PG_TRY/PG_CATCH in a dedicated pg_noinline helper so GCC never flags
+ * caller loop locals as -Werror=clobbered across setjmp/longjmp. */
+static pg_noinline bool
+warp_try_deparse_relopt_safe(
+    PlannerInfo         *root,
+    RelOptInfo          *rel,
+    PgWarpSubtreeKind    kind,
+    PgWarpJoinNode      *jnode,
+    List                *target_exprs,
+    List                *candidate_quals,
+    List                *extra_tlist,
+    bool                 allow_leftover,
+    List               **out_scan_exprs,
+    List               **out_pushed_quals,
+    List               **out_leftover_quals,
+    bool                *out_decomposed_target,
+    PgWarpDeparsedQuery *out)
+{
+    MemoryContext save_cxt = CurrentMemoryContext;
+    volatile bool ok = false;
+
+    g_in_planner_hook = true;
+    PG_TRY();
+    {
+        ok = pg_warp_deparse_relopt(root, rel, kind, jnode,
+                                    target_exprs, candidate_quals, extra_tlist,
+                                    allow_leftover,
+                                    out_scan_exprs, out_pushed_quals,
+                                    out_leftover_quals, out_decomposed_target,
+                                    out);
+    }
+    PG_CATCH();
+    {
+        MemoryContextSwitchTo(save_cxt);
+        FlushErrorState();
+        ok = false;
+    }
+    PG_END_TRY();
+    g_in_planner_hook = false;
+    return ok;
+}
+
+static void
+pg_warp_set_rel_pathlist_hook(PlannerInfo *root, RelOptInfo *rel,
+                              Index rti, RangeTblEntry *rte)
+{
+    if (pg_warp_prev_set_rel_pathlist_hook)
+        pg_warp_prev_set_rel_pathlist_hook(root, rel, rti, rte);
+
+    if (!g_subtree_active || g_suppress_subtree_hooks || g_in_planner_hook ||
+        pg_warp_internal_spi_depth > 0 || !pg_warp_guc_accelerate)
+        return;
+
+    if (!root || !root->parse || root->parse->commandType != CMD_SELECT ||
+        root->parse->rowMarks != NIL || rel->reloptkind != RELOPT_BASEREL ||
+        rel->lateral_relids != NULL || rte->rtekind != RTE_RELATION || !OidIsValid(rte->relid))
+        return;
+
+    if (planner_has_security_barrier(root))
+        return;
+
+    if (rel_has_warp_custom_path(rel))
+        return;
+
+    Path *best_native = find_cheapest_native_path(rel);
+    if (!best_native)
+        return;
+
+    if (pg_warp_guc_min_cost > 0.0 && best_native->total_cost < pg_warp_guc_min_cost)
+        return;
+
+    PgWarpMirrorInfo mi;
+    if (!pg_warp_lookup_mirror(rte->relid, &mi) || !mi.is_fresh)
+        return;
+
+    PgWarpJoinNode *bn = (PgWarpJoinNode *) palloc0(sizeof(PgWarpJoinNode));
+    bn->is_base = true;
+    bn->rti = rti;
+
+    List     *cand_quals = NIL;
+    List     *pseudo_quals = NIL;
+    ListCell *lc;
+    foreach(lc, rel->baserestrictinfo)
+    {
+        RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
+        if (rinfo->pseudoconstant)
+            pseudo_quals = lappend(pseudo_quals, rinfo->clause);
+        else
+            cand_quals = lappend(cand_quals, rinfo->clause);
+    }
+
+    List               *scan_exprs = NIL;
+    List               *pushed_quals = NIL;
+    List               *leftover_quals = NIL;
+    bool                decomposed_target = false;
+    PgWarpDeparsedQuery dep;
+
+    if (!warp_try_deparse_relopt_safe(root, rel, PG_WARP_SUBTREE_REL, bn,
+                                      rel->reltarget ? rel->reltarget->exprs : NIL,
+                                      cand_quals, NIL, true,
+                                      &scan_exprs, &pushed_quals, &leftover_quals,
+                                      &decomposed_target, &dep))
+        return;
+
+    /* Standalone subtree-rel only pays off when at least one certified filter
+     * predicate is pushed into WarpDB (unfiltered 1-table Arrow copy is slower
+     * than native SeqScan; subtree-join and subtree-agg still synthesize
+     * unfiltered mirrored base leaves via find_warp_join_node_for_rel). */
+    if (pushed_quals == NIL && rte->securityQuals == NIL)
+    {
+        pg_warp_free_deparsed(&dep);
+        return;
+    }
+
+    foreach(lc, pseudo_quals)
+        leftover_quals = lappend(leftover_quals, lfirst(lc));
+
+    bn->base_quals = pushed_quals;
+    bn->has_leftover_quals = (leftover_quals != NIL);
+
+    warp_add_subtree_custom_path(root, rel, best_native, PG_WARP_SUBTREE_REL,
+                                 bn, rel->relids, scan_exprs, leftover_quals,
+                                 decomposed_target, &dep);
+}
+
+static void
+pg_warp_set_join_pathlist_hook(PlannerInfo *root, RelOptInfo *joinrel,
+                               RelOptInfo *outerrel, RelOptInfo *innerrel,
+                               JoinType jointype, JoinPathExtraData *extra)
+{
+    if (pg_warp_prev_set_join_pathlist_hook)
+        pg_warp_prev_set_join_pathlist_hook(root, joinrel, outerrel, innerrel, jointype, extra);
+
+    if (!g_subtree_active || g_suppress_subtree_hooks || g_in_planner_hook ||
+        pg_warp_internal_spi_depth > 0 || !pg_warp_guc_accelerate)
+        return;
+
+    if (!root || !root->parse || root->parse->commandType != CMD_SELECT ||
+        root->parse->rowMarks != NIL || joinrel->lateral_relids != NULL)
+        return;
+    if (planner_has_security_barrier(root))
+        return;
+
+    if (jointype != JOIN_INNER && jointype != JOIN_LEFT)
+        return;
+    if (extra && extra->sjinfo && extra->sjinfo->jointype != jointype)
+        return;
+    if (rel_has_warp_custom_path(joinrel))
+        return;
+
+    Path *best_native = find_cheapest_native_path(joinrel);
+    if (!best_native)
+        return;
+    if (pg_warp_guc_min_cost > 0.0 && best_native->total_cost < pg_warp_guc_min_cost)
+        return;
+
+    /* Both children must be clean mirrored subtrees without deferred leftover quals */
+    PgWarpJoinNode *ln = find_warp_join_node_for_rel(root, outerrel, true);
+    PgWarpJoinNode *rn = find_warp_join_node_for_rel(root, innerrel, true);
+    if (!ln || !rn)
+        return;
+
+    /* Partition extra->restrictlist into ON join quals vs post-join WHERE quals */
+    List     *on_quals = NIL;
+    List     *post_quals = NIL;
+    List     *pseudo_quals = NIL;
+    ListCell *lc;
+    if (extra)
+    {
+        foreach(lc, extra->restrictlist)
+        {
+            RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
+            if (rinfo->pseudoconstant)
+            {
+                pseudo_quals = lappend(pseudo_quals, rinfo->clause);
+                continue;
+            }
+            if (jointype == JOIN_LEFT)
+            {
+                if (RINFO_IS_PUSHED_DOWN(rinfo, joinrel->relids))
+                    post_quals = lappend(post_quals, rinfo->clause);
+                else
+                    on_quals = lappend(on_quals, rinfo->clause);
+            }
+            else
+            {
+                /* For INNER JOIN, try pushing join/filter quals; uncertified ones become leftover */
+                post_quals = lappend(post_quals, rinfo->clause);
+            }
+        }
+    }
+
+    PgWarpJoinNode *jn = (PgWarpJoinNode *) palloc0(sizeof(PgWarpJoinNode));
+    jn->is_base = false;
+    jn->jointype = jointype;
+    jn->left = ln;
+    jn->right = rn;
+    jn->join_quals = on_quals;
+
+    List               *scan_exprs = NIL;
+    List               *pushed_quals = NIL;
+    List               *leftover_quals = NIL;
+    bool                decomposed_target = false;
+    PgWarpDeparsedQuery dep;
+
+    if (!warp_try_deparse_relopt_safe(root, joinrel, PG_WARP_SUBTREE_JOIN, jn,
+                                      joinrel->reltarget ? joinrel->reltarget->exprs : NIL,
+                                      post_quals, NIL, true,
+                                      &scan_exprs, &pushed_quals, &leftover_quals,
+                                      &decomposed_target, &dep))
+        return;
+
+    foreach(lc, pseudo_quals)
+        leftover_quals = lappend(leftover_quals, lfirst(lc));
+
+    jn->base_quals = pushed_quals;
+    jn->has_leftover_quals = (leftover_quals != NIL);
+
+    warp_add_subtree_custom_path(root, joinrel, best_native, PG_WARP_SUBTREE_JOIN,
+                                 jn, joinrel->relids, scan_exprs, leftover_quals,
+                                 decomposed_target, &dep);
+}
+
+static void
+pg_warp_create_upper_paths_hook(PlannerInfo *root, UpperRelationKind stage,
+                                RelOptInfo *input_rel, RelOptInfo *output_rel,
+                                void *extra)
+{
+    if (pg_warp_prev_create_upper_paths_hook)
+        pg_warp_prev_create_upper_paths_hook(root, stage, input_rel, output_rel, extra);
+
+    if (!g_subtree_active || g_suppress_subtree_hooks || g_in_planner_hook ||
+        pg_warp_internal_spi_depth > 0 || !pg_warp_guc_accelerate)
+        return;
+
+    if (stage != UPPERREL_GROUP_AGG || !root || !root->parse || !input_rel || !output_rel)
+        return;
+    if (planner_has_security_barrier(root))
+        return;
+
+    GroupPathExtraData *gp_extra = (GroupPathExtraData *) extra;
+    if (!gp_extra || gp_extra->patype != PARTITIONWISE_AGGREGATE_NONE)
+        return;
+
+    Query *parse = root->parse;
+    if (parse->commandType != CMD_SELECT || parse->rowMarks != NIL ||
+        parse->groupingSets != NIL || parse->distinctClause != NIL ||
+        parse->constraintDeps != NIL || parse->groupDistinct ||
+        parse->hasWindowFuncs || parse->setOperations != NULL ||
+        parse->cteList != NIL)
+        return;
+
+    if (parse->groupClause == NIL && !parse->hasAggs)
+        return;
+    if (rel_has_warp_custom_path(output_rel))
+        return;
+
+    Path *best_native = find_cheapest_native_path(output_rel);
+    if (!best_native)
+        return;
+    if (pg_warp_guc_min_cost > 0.0 && best_native->total_cost < pg_warp_guc_min_cost)
+        return;
+
+    /* Input subtree must have zero uncertified deferred row-level quals */
+    PgWarpJoinNode *in_node = find_warp_join_node_for_rel(root, input_rel, true);
+    if (!in_node)
+        return;
+
+    List *having_list = NIL;
+    if (gp_extra->havingQual != NULL)
+    {
+        if (IsA(gp_extra->havingQual, List))
+            having_list = (List *) gp_extra->havingQual;
+        else
+            having_list = list_make1(gp_extra->havingQual);
+    }
+
+    List               *scan_exprs = NIL;
+    List               *leftover_having = NIL;
+    bool                decomposed_target = false;
+    PgWarpDeparsedQuery dep;
+
+    if (!warp_try_deparse_relopt_safe(root, output_rel, PG_WARP_SUBTREE_AGG, in_node,
+                                      output_rel->reltarget ? output_rel->reltarget->exprs : NIL,
+                                      having_list, gp_extra->targetList, true,
+                                      &scan_exprs, NULL, &leftover_having,
+                                      &decomposed_target, &dep))
+        return;
+
+    warp_add_subtree_custom_path(root, output_rel, best_native, PG_WARP_SUBTREE_AGG,
+                                 in_node, input_rel->relids, scan_exprs, leftover_having,
+                                 decomposed_target, &dep);
+}
+
+void
+pg_warp_install_path_hooks(void)
+{
+    pg_warp_prev_set_rel_pathlist_hook = set_rel_pathlist_hook;
+    set_rel_pathlist_hook = pg_warp_set_rel_pathlist_hook;
+
+    pg_warp_prev_set_join_pathlist_hook = set_join_pathlist_hook;
+    set_join_pathlist_hook = pg_warp_set_join_pathlist_hook;
+
+    pg_warp_prev_create_upper_paths_hook = create_upper_paths_hook;
+    create_upper_paths_hook = pg_warp_create_upper_paths_hook;
+}
+
+/* -------------------------------------------------------------------------
+ * Two-Tier planner_hook:
+ *   Tier 1: Whole-query AST deparse (suppresses subtree hooks on hit).
+ *   Tier 2: Subtree CustomPath hooks (activates only when Tier 1 declines).
+ * ------------------------------------------------------------------------- */
 PlannedStmt *
 pg_warp_planner_hook(
     Query        *parse,
@@ -1247,38 +1972,8 @@ pg_warp_planner_hook(
             PgWarpDeparsedQuery dep;
             volatile bool       deparsed_ok = false;
 
-            /* 1. Plan once with PostgreSQL's own planner: provides native cost for
-             * pg_warp.min_cost, authentic rtable/permInfos/subplans/relationOids, and
-             * a zero-error runtime fallback Plan inside CustomScan->custom_plans. */
-            g_in_planner_hook = true;
-            PG_TRY();
-            {
-                if (pg_warp_prev_planner_hook)
-                    pg_plan = pg_warp_prev_planner_hook(parse, query_string, cursorOptions, boundParams);
-                else
-                    pg_plan = standard_planner(parse, query_string, cursorOptions, boundParams);
-            }
-            PG_FINALLY();
-            {
-                g_in_planner_hook = false;
-            }
-            PG_END_TRY();
-
-            if (!pg_plan || !pg_plan->planTree)
-                return pg_plan;
-
-            if (pg_warp_guc_min_cost > 0.0 &&
-                pg_plan->planTree->total_cost < pg_warp_guc_min_cost)
-            {
-                char cbuf[96];
-                snprintf(cbuf, sizeof(cbuf), "total_cost %.2f < pg_warp.min_cost %.2f",
-                         pg_plan->planTree->total_cost, pg_warp_guc_min_cost);
-                pg_warp_record_decline(PG_WARP_DECLINE_COST_BELOW_MIN, cbuf);
-                return pg_plan;
-            }
-
-            /* 2. Certify and deparse pristine Query* AST inside PG_TRY/PG_CATCH so any
-             * unexpected deparser error delegates cleanly to pg_plan instead of aborting. */
+            /* 1. Try Tier 1 whole-query deparse FIRST so accelerated whole queries
+             * incur zero Tier 2 subtree path-hook overhead during standard_planner(). */
             MemoryContext save_cxt = CurrentMemoryContext;
             memset(&dep, 0, sizeof(dep));
             g_in_planner_hook = true;
@@ -1296,19 +1991,86 @@ pg_warp_planner_hook(
             PG_END_TRY();
             g_in_planner_hook = false;
 
-            if (!deparsed_ok)
+            /* 2. Plan once with PostgreSQL's own planner:
+             *   - If Tier 1 succeeded: suppress subtree hooks (zero overhead).
+             *   - If Tier 1 declined: activate Tier 2 subtree CustomPath hooks. */
+            bool  prev_suppress = g_suppress_subtree_hooks;
+            bool  prev_active = g_subtree_active;
+            bool  prev_had = g_subtree_had_pushdown;
+            List *prev_deps = g_subtree_dep_oids;
+
+            g_suppress_subtree_hooks = deparsed_ok;
+            g_subtree_active = !deparsed_ok;
+            g_subtree_had_pushdown = false;
+            g_subtree_dep_oids = NIL;
+            if (deparsed_ok)
+                g_in_planner_hook = true;
+
+            PG_TRY();
             {
-                pg_warp_record_decline(
-                    dep.decline_reason != PG_WARP_DECLINE_NONE
-                        ? dep.decline_reason
-                        : PG_WARP_DECLINE_UNSUPPORTED_SQL,
-                    dep.decline_detail);
+                if (pg_warp_prev_planner_hook)
+                    pg_plan = pg_warp_prev_planner_hook(parse, query_string, cursorOptions, boundParams);
+                else
+                    pg_plan = standard_planner(parse, query_string, cursorOptions, boundParams);
+            }
+            PG_FINALLY();
+            {
+                g_in_planner_hook = false;
+                g_suppress_subtree_hooks = prev_suppress;
+                g_subtree_active = prev_active;
+            }
+            PG_END_TRY();
+
+            bool  had_subtree = g_subtree_had_pushdown;
+            List *subtree_deps = g_subtree_dep_oids;
+            g_subtree_had_pushdown = prev_had;
+            g_subtree_dep_oids = prev_deps;
+
+            if (!pg_plan || !pg_plan->planTree)
+            {
+                if (deparsed_ok)
+                    pg_warp_free_deparsed(&dep);
                 return pg_plan;
             }
 
-            if (deparsed_ok)
+            if (!deparsed_ok)
             {
-                /* Build targetlist & custom_scan_tlist matching deparse_src->targetList */
+                if (had_subtree)
+                {
+                    ListCell *lc;
+                    pg_plan->transientPlan = true;
+                    pg_plan->dependsOnRole = true;
+                    foreach(lc, subtree_deps)
+                    {
+                        Oid dep_oid = lfirst_oid(lc);
+                        if (!list_member_oid(pg_plan->relationOids, dep_oid))
+                            pg_plan->relationOids = lappend_oid(pg_plan->relationOids, dep_oid);
+                    }
+                }
+                else
+                {
+                    pg_warp_record_decline(
+                        dep.decline_reason != PG_WARP_DECLINE_NONE
+                            ? dep.decline_reason
+                            : PG_WARP_DECLINE_UNSUPPORTED_SQL,
+                        dep.decline_detail);
+                }
+                return pg_plan;
+            }
+
+            if (pg_warp_guc_min_cost > 0.0 &&
+                pg_plan->planTree->total_cost < pg_warp_guc_min_cost)
+            {
+                char cbuf[96];
+                snprintf(cbuf, sizeof(cbuf), "total_cost %.2f < pg_warp.min_cost %.2f",
+                         pg_plan->planTree->total_cost, pg_warp_guc_min_cost);
+                pg_warp_record_decline(PG_WARP_DECLINE_COST_BELOW_MIN, cbuf);
+                pg_warp_free_deparsed(&dep);
+                return pg_plan;
+            }
+
+            /* Tier 1 hit above min_cost: wrap pg_plan->planTree with CustomScan (WarpDB) */
+            {
                 List      *plan_tlist = NIL;
                 List      *scan_tlist = NIL;
                 AttrNumber resno = 1;
@@ -1351,28 +2113,13 @@ pg_warp_planner_hook(
                 cscan->scan.plan.righttree = NULL;
                 cscan->scan.scanrelid = 0;
                 cscan->flags = 0;
-                /* Embed native PG Plan inside custom_plans for silent runtime fallback */
                 cscan->custom_plans = list_make1(pg_plan->planTree);
                 cscan->custom_exprs = NIL;
                 cscan->custom_scan_tlist = scan_tlist;
                 cscan->custom_relids = NULL;
                 cscan->methods = &warp_scan_methods;
-                /* Encode hybrid_rels strictly as copyObject()-safe standard PG Nodes */
-                List *hybrid_specs = NIL;
-                foreach(lc, dep.hybrid_rels)
-                {
-                    PgWarpHybridRel *hr = (PgWarpHybridRel *) lfirst(lc);
-                    List            *att_list = NIL;
-                    int              att = -1;
-                    while ((att = bms_next_member(hr->attnums, att)) >= 0)
-                        att_list = lappend_int(att_list, att);
-                    List *spec = list_make3(
-                        list_make1_oid(hr->relid),
-                        makeString(pstrdup(hr->table_name)),
-                        att_list);
-                    hybrid_specs = lappend(hybrid_specs, spec);
-                }
 
+                List *hybrid_specs = encode_hybrid_specs(dep.hybrid_rels);
                 cscan->custom_private = list_make5(
                     makeString(pstrdup(dep.sql)),
                     makeString(pstrdup(dep.mirrors_csv)),
@@ -1381,9 +2128,9 @@ pg_warp_planner_hook(
                     hybrid_specs);
                 cscan->custom_private = lappend(cscan->custom_private,
                                                 makeInteger((int) dep.tz_req));
+                cscan->custom_private = lappend(cscan->custom_private,
+                                                makeInteger((int) PG_WARP_SUBTREE_WHOLE_QUERY));
 
-                /* Wrap pg_plan directly so PG's own rtable, permInfos, subplans,
-                 * paramExecTypes, invalItems, and canSetTag stay 100% authentic. */
                 pg_plan->planTree = (Plan *) cscan;
                 pg_plan->transientPlan = true;
                 pg_plan->dependsOnRole = true;
@@ -1399,8 +2146,6 @@ pg_warp_planner_hook(
                 pg_warp_free_deparsed(&dep);
                 return pg_plan;
             }
-
-            return pg_plan;
         }
     }
 

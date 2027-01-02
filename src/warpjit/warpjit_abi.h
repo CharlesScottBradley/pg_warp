@@ -163,12 +163,25 @@ bool warpjit_op_emit_agg_trans(
     WarpJitBuf *b,
     Oid         transfn_oid,
     int         stepno,
-    bool        is_non_strict);
+    bool        is_non_strict,
+    const char *arg1_val,
+    const char *arg1_null);
 bool warpjit_op_can_inline_byref_extrema(Oid transfn_oid, Oid collation);
 bool warpjit_op_emit_byref_extrema_guard(
     WarpJitBuf *b,
     Oid         transfn_oid,
-    int         stepno);
+    int         stepno,
+    const char *arg1_val);
+bool warpjit_op_can_inline_hashfn(Oid fn_oid);
+bool warpjit_op_can_inline_saop(Oid fn_oid, Oid collation);
+bool warpjit_op_emit_saop(
+    WarpJitBuf *b,
+    Oid         fn_oid,
+    bool        use_or,
+    bool        is_hashed,
+    int         stepno,
+    const char *res_val,
+    const char *res_null);
 
 /* Tuple deforming codegen (warpjit_deform.c) */
 bool warpjit_deform_can_inline(const ExprEvalStep *op);

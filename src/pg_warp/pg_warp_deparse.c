@@ -1628,6 +1628,8 @@ deparse_var(DeparseCtx *ctx, DeparseScope *scope, Var *v)
     RangeTblEntry *rte = rt_fetch(v->varno, sc->parse->rtable);
     if (rte->rtekind == RTE_RELATION)
     {
+        if (!sc->rti_alias[v->varno])
+            return false;
         char *attname = get_attname(rte->relid, v->varattno, true);
         if (!attname)
             return false;
@@ -1896,7 +1898,7 @@ deparse_jsonb_extract_text(DeparseCtx *ctx, DeparseScope *scope, OpExpr *op)
         return false;
 
     RangeTblEntry *rte = rt_fetch(v->varno, sc->parse->rtable);
-    if (rte->rtekind != RTE_RELATION)
+    if (rte->rtekind != RTE_RELATION || !sc->rti_alias[v->varno])
         return false;
 
     char *attname = get_attname(rte->relid, v->varattno, true);
@@ -6316,6 +6318,646 @@ pg_warp_deparse_query(Query *parse, PgWarpDeparsedQuery *out)
     out->n_params = ctx.n_params;
     out->tz_req = ctx.tz_req;
     return true;
+}
+
+/* -------------------------------------------------------------------------
+ * Tier 2 Subtree RelOptInfo -> canonical WarpDB SQL deparser (v0.12.0)
+ * Reuses DeparseCtx / DeparseScope / deparse_expr() / certify_* with zero
+ * expression-deparser duplication.
+ * ------------------------------------------------------------------------- */
+static bool
+relopt_bind_join_node(DeparseCtx *ctx, DeparseScope *scope, const PgWarpJoinNode *jn,
+                      bool *has_outer_join, int depth)
+{
+    if (!jn || depth > PG_WARP_MAX_QUERY_DEPTH)
+        return false;
+
+    if (!jn->is_base)
+    {
+        if (jn->jointype != JOIN_INNER && jn->jointype != JOIN_LEFT)
+            return false;
+        if (jn->jointype == JOIN_LEFT)
+            *has_outer_join = true;
+        return relopt_bind_join_node(ctx, scope, jn->left, has_outer_join, depth + 1) &&
+               relopt_bind_join_node(ctx, scope, jn->right, has_outer_join, depth + 1);
+    }
+
+    Index rti = jn->rti;
+    if (rti < 1 || (int) rti > scope->n_rtis)
+        return false;
+
+    RangeTblEntry *rte = rt_fetch(rti, scope->parse->rtable);
+    if (rte->rtekind != RTE_RELATION || !OidIsValid(rte->relid))
+        return false;
+    if (rte->tablesample != NULL)
+        return false;
+
+    /* RLS check (identical to Tier 1) */
+    if (rte->securityQuals != NIL)
+    {
+        scope->has_rls_rte = true;
+        ctx->saw_rls = true;
+    }
+    else if (check_enable_rls(rte->relid, InvalidOid, true) == RLS_ENABLED)
+    {
+        deparse_set_decline(ctx, PG_WARP_DECLINE_RLS_OR_INHERITS,
+                            "row-level security enabled without attached securityQuals");
+        return false;
+    }
+
+    Oid rel_nsp = get_rel_namespace(rte->relid);
+    Oid warp_ns = get_namespace_oid("warp", true);
+    if (!OidIsValid(rel_nsp) || IsCatalogNamespace(rel_nsp) || IsToastNamespace(rel_nsp) ||
+        (OidIsValid(warp_ns) && rel_nsp == warp_ns))
+        return false;
+
+    char rk = get_rel_relkind(rte->relid);
+    if (rk == RELKIND_PARTITIONED_TABLE)
+    {
+        if (!rte->inh)
+            return false;
+    }
+    else if (rk == RELKIND_RELATION)
+    {
+        if (rte->inh && has_subclass(rte->relid))
+            return false;
+    }
+    else if (rk != RELKIND_MATVIEW)
+    {
+        return false;
+    }
+
+    if (rk == RELKIND_MATVIEW && !matview_is_populated(rte->relid))
+        return false;
+    if (relation_has_ci_dup_colnames(rte->relid))
+        return false;
+
+    PgWarpMirrorInfo mi;
+    if (!pg_warp_lookup_mirror(rte->relid, &mi) || !mi.is_fresh)
+    {
+        deparse_set_decline(ctx, PG_WARP_DECLINE_MIRROR_STALE,
+                            "subtree relation oid %u is not a fresh mirror",
+                            (unsigned) rte->relid);
+        return false;
+    }
+
+    if ((mi.flags & PG_WARP_FLAG_ALL_ASCII) == 0)
+        ctx->all_mirrors_ascii = false;
+
+    if (!scope->rti_alias[rti])
+    {
+        scope->rti_alias[rti] = psprintf("t%d", ++ctx->next_alias_id);
+        scope->rti_mirror[rti] = pstrdup(mi.mirror_name);
+    }
+
+    if (!list_member_oid(ctx->mirror_oids, rte->relid))
+    {
+        if (ctx->n_mirrors++ > 0)
+            appendStringInfoString(&ctx->mirrors_csv, ", ");
+        appendStringInfoString(&ctx->mirrors_csv, mi.mirror_name);
+        ctx->mirror_oids = lappend_oid(ctx->mirror_oids, rte->relid);
+    }
+    if (!list_member_oid(ctx->dep_rel_oids, rte->relid))
+        ctx->dep_rel_oids = lappend_oid(ctx->dep_rel_oids, rte->relid);
+    return true;
+}
+
+static bool
+relopt_jnode_has_nested_left_where(const PgWarpJoinNode *jn)
+{
+    if (!jn || jn->is_base)
+        return false;
+    if (jn->jointype == JOIN_LEFT && jn->base_quals != NIL)
+        return true;
+    return relopt_jnode_has_nested_left_where(jn->left) ||
+           relopt_jnode_has_nested_left_where(jn->right);
+}
+
+static void
+relopt_collect_all_base_quals(const PgWarpJoinNode *jn, List **out_quals)
+{
+    if (!jn)
+        return;
+    ListCell *lc;
+    foreach(lc, jn->base_quals)
+        *out_quals = lappend(*out_quals, lfirst(lc));
+    if (!jn->is_base)
+    {
+        relopt_collect_all_base_quals(jn->left, out_quals);
+        relopt_collect_all_base_quals(jn->right, out_quals);
+    }
+}
+
+/* Emit a right-subtree of pure INNER JOINs as flat left-deep INNER JOIN clauses
+ * (WarpDB SQL parses FROM (...) as a derived subquery, not parenthesized join trees). */
+static bool
+relopt_emit_inner_right_flat(DeparseCtx *ctx, DeparseScope *scope, const PgWarpJoinNode *jn,
+                             List **outer_where_quals, int depth)
+{
+    if (!jn || depth > PG_WARP_MAX_QUERY_DEPTH)
+        return false;
+    if (jn->is_base)
+    {
+        appendStringInfoString(&ctx->sql, " INNER JOIN ");
+        pg_warp_append_quoted_ident(&ctx->sql, scope->rti_mirror[jn->rti]);
+        appendStringInfo(&ctx->sql, " AS %s ON TRUE", scope->rti_alias[jn->rti]);
+        ListCell *lc;
+        foreach(lc, jn->base_quals)
+            *outer_where_quals = lappend(*outer_where_quals, lfirst(lc));
+        return true;
+    }
+    if (jn->jointype != JOIN_INNER)
+        return false;
+    if (!relopt_emit_inner_right_flat(ctx, scope, jn->left, outer_where_quals, depth + 1))
+        return false;
+    if (!relopt_emit_inner_right_flat(ctx, scope, jn->right, outer_where_quals, depth + 1))
+        return false;
+    ListCell *lc;
+    foreach(lc, jn->join_quals)
+        *outer_where_quals = lappend(*outer_where_quals, lfirst(lc));
+    foreach(lc, jn->base_quals)
+        *outer_where_quals = lappend(*outer_where_quals, lfirst(lc));
+    return true;
+}
+
+static bool
+relopt_emit_from_join_node(DeparseCtx *ctx, DeparseScope *scope, const PgWarpJoinNode *jn,
+                           List **outer_where_quals, int depth)
+{
+    if (!jn || depth > PG_WARP_MAX_QUERY_DEPTH)
+        return false;
+
+    if (jn->is_base)
+    {
+        pg_warp_append_quoted_ident(&ctx->sql, scope->rti_mirror[jn->rti]);
+        appendStringInfo(&ctx->sql, " AS %s", scope->rti_alias[jn->rti]);
+        ListCell *lc;
+        foreach(lc, jn->base_quals)
+            *outer_where_quals = lappend(*outer_where_quals, lfirst(lc));
+        return true;
+    }
+
+    if (!relopt_emit_from_join_node(ctx, scope, jn->left, outer_where_quals, depth + 1))
+        return false;
+
+    if (jn->jointype == JOIN_LEFT)
+    {
+        /* Left-deep LEFT JOIN requires base right leaf (no parenthesized right join) */
+        if (!jn->right->is_base || relopt_jnode_has_nested_left_where(jn->right))
+            return false;
+        appendStringInfoString(&ctx->sql, " LEFT JOIN ");
+        List *right_on_quals = NIL;
+        if (!relopt_emit_from_join_node(ctx, scope, jn->right, &right_on_quals, depth + 1))
+            return false;
+
+        appendStringInfoString(&ctx->sql, " ON ");
+        bool saved_in_on = ctx->in_join_on;
+        ctx->in_join_on = true;
+        int       nq = 0;
+        ListCell *lc;
+        foreach(lc, jn->join_quals)
+        {
+            if (nq++ > 0)
+                appendStringInfoString(&ctx->sql, " AND ");
+            appendStringInfoChar(&ctx->sql, '(');
+            if (!deparse_expr(ctx, scope, (Node *) lfirst(lc), false))
+            {
+                ctx->in_join_on = saved_in_on;
+                return false;
+            }
+            appendStringInfoChar(&ctx->sql, ')');
+        }
+        foreach(lc, right_on_quals)
+        {
+            if (nq++ > 0)
+                appendStringInfoString(&ctx->sql, " AND ");
+            appendStringInfoChar(&ctx->sql, '(');
+            if (!deparse_expr(ctx, scope, (Node *) lfirst(lc), false))
+            {
+                ctx->in_join_on = saved_in_on;
+                return false;
+            }
+            appendStringInfoChar(&ctx->sql, ')');
+        }
+        ctx->in_join_on = saved_in_on;
+        if (nq == 0)
+            appendStringInfoString(&ctx->sql, "TRUE");
+
+        /* Post-join pushed-down WHERE quals on this LEFT JOIN go into outer WHERE */
+        foreach(lc, jn->base_quals)
+            *outer_where_quals = lappend(*outer_where_quals, lfirst(lc));
+        return true;
+    }
+
+    /* JOIN_INNER: emit right subtree flat (handles both left-deep and bushy INNER trees) */
+    if (!relopt_emit_inner_right_flat(ctx, scope, jn->right, outer_where_quals, depth + 1))
+        return false;
+
+    ListCell *lc;
+    foreach(lc, jn->join_quals)
+        *outer_where_quals = lappend(*outer_where_quals, lfirst(lc));
+    foreach(lc, jn->base_quals)
+        *outer_where_quals = lappend(*outer_where_quals, lfirst(lc));
+    return true;
+}
+
+static bool
+relopt_test_deparse_expr(DeparseCtx *ctx, DeparseScope *scope, Node *expr, bool on_and_spine)
+{
+    int         saved_len = ctx->sql.len;
+    int         saved_nparams = ctx->n_params;
+    PgWarpTzReq saved_tz = ctx->tz_req;
+    bool        saved_ascii_op = ctx->used_ascii_only_string_op;
+    PgWarpDeclineReason saved_dec = ctx->decline_reason;
+    char        saved_detail[256];
+
+    memcpy(saved_detail, ctx->decline_detail, sizeof(saved_detail));
+    bool ok = deparse_expr(ctx, scope, expr, on_and_spine);
+    ctx->sql.len = saved_len;
+    ctx->sql.data[saved_len] = '\0';
+    if (!ok)
+    {
+        ctx->n_params = saved_nparams;
+        ctx->tz_req = saved_tz;
+        ctx->used_ascii_only_string_op = saved_ascii_op;
+        ctx->decline_reason = saved_dec;
+        memcpy(ctx->decline_detail, saved_detail, sizeof(saved_detail));
+    }
+    return ok;
+}
+
+static bool
+list_contains_equal_node(List *list, const Node *target)
+{
+    ListCell *lc;
+    foreach(lc, list)
+    {
+        if (equal(lfirst(lc), target))
+            return true;
+    }
+    return false;
+}
+
+/* Verify that every Var/Aggref inside a leftover HAVING qual is present in scan_exprs */
+typedef struct HavingCoverageCtx
+{
+    List *scan_exprs;
+    bool  missing;
+} HavingCoverageCtx;
+
+static bool
+having_coverage_walker(Node *node, HavingCoverageCtx *hctx)
+{
+    if (!node)
+        return false;
+    if (IsA(node, Aggref) || IsA(node, Var))
+    {
+        if (list_contains_equal_node(hctx->scan_exprs, node))
+            return false;
+        hctx->missing = true;
+        return true;
+    }
+    return expression_tree_walker(node, having_coverage_walker, hctx);
+}
+
+bool
+pg_warp_deparse_relopt(
+    PlannerInfo         *root,
+    RelOptInfo          *rel,
+    PgWarpSubtreeKind    kind,
+    PgWarpJoinNode      *jnode,
+    List                *target_exprs,
+    List                *candidate_quals,
+    List                *extra_tlist,
+    bool                 allow_leftover,
+    List               **out_scan_exprs,
+    List               **out_pushed_quals,
+    List               **out_leftover_quals,
+    bool                *out_decomposed_target,
+    PgWarpDeparsedQuery *out)
+{
+    (void) rel;
+    memset(out, 0, sizeof(*out));
+    if (out_scan_exprs)
+        *out_scan_exprs = NIL;
+    if (out_pushed_quals)
+        *out_pushed_quals = NIL;
+    if (out_leftover_quals)
+        *out_leftover_quals = NIL;
+    if (out_decomposed_target)
+        *out_decomposed_target = false;
+
+    if (!root || !root->parse || !jnode || root->parse->commandType != CMD_SELECT)
+        return false;
+    if (root->parse->rowMarks != NIL)
+        return false;
+
+    DeparseCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.all_mirrors_ascii = true;
+    ctx.depth = 1;
+    initStringInfo(&ctx.sql);
+    initStringInfo(&ctx.mirrors_csv);
+
+    DeparseScope scope;
+    memset(&scope, 0, sizeof(scope));
+    scope.parse = root->parse;
+    scope.n_rtis = list_length(root->parse->rtable);
+    if (scope.n_rtis <= 0)
+        goto fail;
+
+    scope.rti_alias = (char **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(char *));
+    scope.rti_mirror = (char **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(char *));
+    scope.rti_hybrid = (PgWarpHybridRel **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(PgWarpHybridRel *));
+    scope.rti_cte_emit = (char **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(char *));
+    scope.rti_unnest_arg = (Node **) palloc0((size_t) (scope.n_rtis + 1) * sizeof(Node *));
+    scope.rti_ncols = (int *) palloc0((size_t) (scope.n_rtis + 1) * sizeof(int));
+
+    bool has_outer_join = false;
+    if (!relopt_bind_join_node(&ctx, &scope, jnode, &has_outer_join, 0))
+        goto fail;
+    if (ctx.n_mirrors == 0)
+        goto fail;
+
+    /* RLS gate: reject outer joins under RLS, and require leakproof target expressions */
+    if (scope.has_rls_rte && has_outer_join)
+    {
+        deparse_set_decline(&ctx, PG_WARP_DECLINE_RLS_OR_INHERITS, "RLS with outer join in subtree");
+        goto fail;
+    }
+
+    /* Partition candidate_quals into pushed_quals vs leftover_quals */
+    List     *pushed = NIL;
+    List     *leftover = NIL;
+    ListCell *lc;
+    foreach(lc, candidate_quals)
+    {
+        Node *q = (Node *) lfirst(lc);
+        bool  can_push = true;
+        if (scope.has_rls_rte && rls_has_non_leakproof_walker(q, NULL))
+            can_push = false;
+        if (can_push && !relopt_test_deparse_expr(&ctx, &scope, q, kind != PG_WARP_SUBTREE_AGG))
+            can_push = false;
+
+        if (can_push)
+            pushed = lappend(pushed, q);
+        else if (allow_leftover)
+            leftover = lappend(leftover, q);
+        else
+            goto fail;
+    }
+
+    /* Build final_scan_exprs:
+     * For target_exprs that cannot be deparsed directly (e.g. outer PL/pgSQL UDF
+     * wrapping SUM(amount) in UPPERREL_GROUP_AGG), decompose into leaf Vars and
+     * Aggrefs so WarpDB executes the GROUP BY / aggregation and PostgreSQL's
+     * CustomScan projection evaluates only the outer wrapper over the reduced rows. */
+    List *final_scan = NIL;
+    bool  decomposed_target = false;
+    foreach(lc, target_exprs)
+    {
+        Node *expr = (Node *) lfirst(lc);
+        bool  direct_ok = true;
+        if (exprType(expr) == BPCHAROID && exprTypmod(expr) < VARHDRSZ)
+            direct_ok = false;
+        if (direct_ok && scope.has_rls_rte && rls_has_non_leakproof_walker(expr, NULL))
+            direct_ok = false;
+        if (direct_ok && !relopt_test_deparse_expr(&ctx, &scope, expr, false))
+            direct_ok = false;
+
+        if (direct_ok)
+        {
+            if (!list_contains_equal_node(final_scan, expr))
+                final_scan = lappend(final_scan, expr);
+        }
+        else if (allow_leftover)
+        {
+            /* Decompose uncertified outer target expression into leaf Vars & Aggrefs */
+            List     *leaves = pull_var_clause(expr,
+                                               PVC_INCLUDE_AGGREGATES |
+                                               PVC_RECURSE_WINDOWFUNCS |
+                                               PVC_INCLUDE_PLACEHOLDERS);
+            ListCell *llc;
+            decomposed_target = true;
+            foreach(llc, leaves)
+            {
+                Node *leaf = (Node *) lfirst(llc);
+                if (!list_contains_equal_node(final_scan, leaf))
+                    final_scan = lappend(final_scan, leaf);
+            }
+            list_free(leaves);
+        }
+        else
+        {
+            goto fail;
+        }
+    }
+
+    if (leftover != NIL)
+    {
+        if (kind == PG_WARP_SUBTREE_AGG)
+        {
+            /* Add any missing Aggrefs / Vars referenced by leftover HAVING quals into
+             * final_scan so PG's setrefs.c can resolve them against custom_scan_tlist. */
+            foreach(lc, leftover)
+            {
+                List     *hleaves = pull_var_clause((Node *) lfirst(lc),
+                                                    PVC_INCLUDE_AGGREGATES |
+                                                    PVC_RECURSE_WINDOWFUNCS |
+                                                    PVC_INCLUDE_PLACEHOLDERS);
+                ListCell *hlc;
+                foreach(hlc, hleaves)
+                {
+                    Node *leaf = (Node *) lfirst(hlc);
+                    if (!list_contains_equal_node(final_scan, leaf))
+                        final_scan = lappend(final_scan, leaf);
+                }
+                list_free(hleaves);
+            }
+            HavingCoverageCtx hctx;
+            hctx.scan_exprs = final_scan;
+            hctx.missing = false;
+            foreach(lc, leftover)
+            {
+                if (having_coverage_walker((Node *) lfirst(lc), &hctx) || hctx.missing)
+                    goto fail;
+            }
+        }
+        else
+        {
+            foreach(lc, leftover)
+            {
+                List     *qvars = pull_var_clause((Node *) lfirst(lc),
+                                                  PVC_RECURSE_AGGREGATES |
+                                                  PVC_RECURSE_WINDOWFUNCS |
+                                                  PVC_INCLUDE_PLACEHOLDERS);
+                ListCell *vlc;
+                foreach(vlc, qvars)
+                {
+                    Node *vn = (Node *) lfirst(vlc);
+                    if (!list_contains_equal_node(final_scan, vn))
+                        final_scan = lappend(final_scan, vn);
+                }
+                list_free(qvars);
+            }
+        }
+    }
+
+    if (kind == PG_WARP_SUBTREE_AGG && final_scan == NIL)
+        goto fail;
+
+    /* RLS check on every target expression and existing join/base quals */
+    if (scope.has_rls_rte)
+    {
+        foreach(lc, final_scan)
+        {
+            if (rls_has_non_leakproof_walker((Node *) lfirst(lc), NULL))
+                goto fail;
+        }
+        List *all_base_q = NIL;
+        relopt_collect_all_base_quals(jnode, &all_base_q);
+        foreach(lc, all_base_q)
+        {
+            if (rls_has_non_leakproof_walker((Node *) lfirst(lc), NULL))
+                goto fail;
+        }
+    }
+
+    /* Emit SELECT <final_scan as _c1.._cM> */
+    appendStringInfoString(&ctx.sql, "SELECT ");
+    if (final_scan == NIL)
+    {
+        appendStringInfoString(&ctx.sql, "1 AS _c1");
+    }
+    else
+    {
+        int n_sel = 0;
+        foreach(lc, final_scan)
+        {
+            Node *expr = (Node *) lfirst(lc);
+            /* Decline unconstrained top-level BPCHAR outputs (same as Tier 1) */
+            if (exprType(expr) == BPCHAROID && exprTypmod(expr) < VARHDRSZ)
+                goto fail;
+            if (n_sel > 0)
+                appendStringInfoString(&ctx.sql, ", ");
+            if (!deparse_expr(&ctx, &scope, expr, false))
+                goto fail;
+            n_sel++;
+            appendStringInfo(&ctx.sql, " AS _c%d", n_sel);
+        }
+    }
+
+    /* Emit FROM <jnode> and collect WHERE clauses */
+    appendStringInfoString(&ctx.sql, " FROM ");
+    List *where_quals = NIL;
+    if (!relopt_emit_from_join_node(&ctx, &scope, jnode, &where_quals, 0))
+        goto fail;
+
+    if (kind != PG_WARP_SUBTREE_AGG)
+    {
+        foreach(lc, pushed)
+            where_quals = lappend(where_quals, lfirst(lc));
+    }
+
+    /* Emit WHERE (mandatory RLS securityQuals first, then certified WHERE quals) */
+    bool wrote_where = false;
+    if (scope.has_rls_rte)
+    {
+        for (int rti = 1; rti <= scope.n_rtis; rti++)
+        {
+            if (!scope.rti_alias[rti])
+                continue;
+            RangeTblEntry *rrte = rt_fetch(rti, scope.parse->rtable);
+            if (rrte->securityQuals == NIL)
+                continue;
+            ListCell *sqlc;
+            foreach(sqlc, rrte->securityQuals)
+            {
+                appendStringInfoString(&ctx.sql, wrote_where ? " AND (" : " WHERE (");
+                wrote_where = true;
+                if (!deparse_expr(&ctx, &scope, (Node *) lfirst(sqlc), false))
+                    goto fail;
+                appendStringInfoChar(&ctx.sql, ')');
+            }
+        }
+    }
+    foreach(lc, where_quals)
+    {
+        appendStringInfoString(&ctx.sql, wrote_where ? " AND (" : " WHERE (");
+        wrote_where = true;
+        if (!deparse_expr(&ctx, &scope, (Node *) lfirst(lc), true))
+            goto fail;
+        appendStringInfoChar(&ctx.sql, ')');
+    }
+
+    /* Emit GROUP BY and HAVING for PG_WARP_SUBTREE_AGG */
+    if (kind == PG_WARP_SUBTREE_AGG)
+    {
+        List *gclause = root->processed_groupClause ? root->processed_groupClause
+                                                    : root->parse->groupClause;
+        List *gtlist = extra_tlist ? extra_tlist : root->parse->targetList;
+
+        if (gclause != NIL)
+        {
+            appendStringInfoString(&ctx.sql, " GROUP BY ");
+            int n_grp = 0;
+            foreach(lc, gclause)
+            {
+                SortGroupClause *sgc = (SortGroupClause *) lfirst(lc);
+                TargetEntry     *tle = find_tle_by_sortgroupref(gtlist, sgc->tleSortGroupRef);
+                if (!tle || !certify_eq_key(&ctx, (Node *) tle->expr, InvalidOid))
+                    goto fail;
+                if (n_grp++ > 0)
+                    appendStringInfoString(&ctx.sql, ", ");
+                if (!deparse_group_key_expr(&ctx, &scope, (Node *) tle->expr))
+                    goto fail;
+            }
+        }
+
+        if (pushed != NIL)
+        {
+            appendStringInfoString(&ctx.sql, " HAVING ");
+            int nh = 0;
+            foreach(lc, pushed)
+            {
+                if (nh++ > 0)
+                    appendStringInfoString(&ctx.sql, " AND ");
+                appendStringInfoChar(&ctx.sql, '(');
+                if (!deparse_expr(&ctx, &scope, (Node *) lfirst(lc), false))
+                    goto fail;
+                appendStringInfoChar(&ctx.sql, ')');
+            }
+        }
+    }
+
+    if (ctx.used_ascii_only_string_op && !ctx.all_mirrors_ascii)
+        goto fail;
+
+    out->sql = ctx.sql.data;
+    out->mirrors_csv = ctx.mirrors_csv.data;
+    out->mirror_oids = ctx.mirror_oids;
+    out->dep_rel_oids = ctx.dep_rel_oids;
+    out->hybrid_rels = ctx.hybrid_rels;
+    out->n_params = ctx.n_params;
+    out->tz_req = ctx.tz_req;
+    if (out_scan_exprs)
+        *out_scan_exprs = final_scan;
+    if (out_pushed_quals)
+        *out_pushed_quals = pushed;
+    if (out_leftover_quals)
+        *out_leftover_quals = leftover;
+    if (out_decomposed_target)
+        *out_decomposed_target = decomposed_target;
+    return true;
+
+fail:
+    out->decline_reason = (ctx.decline_reason != PG_WARP_DECLINE_NONE)
+                              ? ctx.decline_reason
+                              : PG_WARP_DECLINE_UNSUPPORTED_SQL;
+    snprintf(out->decline_detail, sizeof(out->decline_detail), "%s", ctx.decline_detail);
+    pfree(ctx.sql.data);
+    pfree(ctx.mirrors_csv.data);
+    return false;
 }
 
 void

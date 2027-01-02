@@ -13,19 +13,27 @@
 #include "catalog/pg_collation.h"
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_database.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
 
-/* Strict C/POSIX libc bytewise collation check (excludes libc C.UTF-8/C.utf8) */
+/* Strict C/POSIX libc bytewise collation check.
+ * On glibc Linux, C.UTF-8 / C.utf8 also uses pure bytewise memcmp ordering. */
 static bool
 warpjit_locale_str_is_strict_c_posix(const char *loc)
 {
     if (!loc || !loc[0])
         return false;
-    return strcmp(loc, "C") == 0 || strcmp(loc, "POSIX") == 0;
+    if (strcmp(loc, "C") == 0 || strcmp(loc, "POSIX") == 0)
+        return true;
+#ifdef __GLIBC__
+    if (strcmp(loc, "C.UTF-8") == 0 || strcmp(loc, "C.utf8") == 0)
+        return true;
+#endif
+    return false;
 }
 
 #ifdef COLLPROVIDER_BUILTIN
@@ -173,6 +181,10 @@ warpjit_op_can_inline_func(Oid fn_oid, int nargs, Oid collation)
             case F_FLOAT8_INT8:
             case F_FLOAT8_FLOAT4:
             case F_FLOAT4_FLOAT8:
+            case F_HASHINT2:
+            case F_HASHINT4:
+            case F_HASHINT8:
+            case F_HASHOID:
                 return true;
             default:
                 return false;
@@ -387,6 +399,12 @@ warpjit_op_can_inline_func(Oid fn_oid, int nargs, Oid collation)
             case F_TEXTEQ:
             case F_TEXTNE:
                 return warpjit_collation_is_deterministic(collation);
+            case F_TEXTLIKE:
+            case F_TEXTNLIKE:
+            {
+                int enc = GetDatabaseEncoding();
+                return (enc == PG_UTF8 || enc == PG_SQL_ASCII);
+            }
             case F_TEXT_LT:
             case F_TEXT_LE:
             case F_TEXT_GT:
@@ -733,6 +751,26 @@ warpjit_op_emit_func(
                     "    if (__builtin_expect(r == 0.0f && a != 0.0, 0)) warpjit_err_float_underflow();\n"
                     "    %s = f42d(r); %s = 0; }\n", a0_val, res_val, res_null);
                 return true;
+            case F_HASHINT2:
+                warpjit_buf_printf(b,
+                    "  %s = (Datum)(u64)wj_hash_u32((u32)(i32)(i16)%s); %s = 0;\n",
+                    res_val, a0_val, res_null);
+                return true;
+            case F_HASHINT4:
+                warpjit_buf_printf(b,
+                    "  %s = (Datum)(u64)wj_hash_u32((u32)(i32)%s); %s = 0;\n",
+                    res_val, a0_val, res_null);
+                return true;
+            case F_HASHOID:
+                warpjit_buf_printf(b,
+                    "  %s = (Datum)(u64)wj_hash_u32((u32)%s); %s = 0;\n",
+                    res_val, a0_val, res_null);
+                return true;
+            case F_HASHINT8:
+                warpjit_buf_printf(b,
+                    "  %s = (Datum)(u64)wj_hash_i64((i64)%s); %s = 0;\n",
+                    res_val, a0_val, res_null);
+                return true;
             default:
                 return false;
         }
@@ -1037,6 +1075,41 @@ warpjit_op_emit_func(
         case F_OIDGT: warpjit_buf_printf(b, "  %s = (Datum)(((u32)%s >  (u32)%s) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null); return true;
         case F_OIDGE: warpjit_buf_printf(b, "  %s = (Datum)(((u32)%s >= (u32)%s) ? 1u : 0u); %s = 0;\n", res_val, a0_val, a1_val, res_null); return true;
 
+        /* UTF-8 / SQL_ASCII literal prefix/suffix/substring LIKE with exact PG fallback */
+        case F_TEXTLIKE:
+        case F_TEXTNLIKE:
+        {
+            const char *invert = (fn_oid == F_TEXTNLIKE) ? "1u - " : "";
+            if (!allow_fallback_fcinfo)
+                return false;
+            warpjit_buf_printf(b,
+                "  { Datum ts_%d = %s; Datum tp_%d = %s; u8 lk_%d = 0;\n"
+                "    if (__builtin_expect(wj_text_like_fast(ts_%d, tp_%d, &lk_%d), 1)) {\n"
+                "      %s = (Datum)(%s(u32)lk_%d); %s = 0;\n"
+                "    } else {\n"
+                "      u8* ffc_%d = RD(u8*, STEP(%d), OFF_ST_FUNC_FCINFO);\n"
+                "      RD(Datum, ffc_%d, OFF_FC_ARGS + 0 * SZ_NLDATUM + OFF_NL_VAL) = ts_%d;\n"
+                "      RD(u8,    ffc_%d, OFF_FC_ARGS + 0 * SZ_NLDATUM + OFF_NL_NULL) = 0;\n"
+                "      RD(Datum, ffc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL) = tp_%d;\n"
+                "      RD(u8,    ffc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_NULL) = 0;\n"
+                "      RD(u8, ffc_%d, OFF_FC_ISNULL) = 0;\n"
+                "      void* ffn_%d = RD(void*, STEP(%d), OFF_ST_FUNC_FNADDR);\n"
+                "      %s = warpjit_call_pgfn(ffn_%d, ffc_%d); %s = RD(u8, ffc_%d, OFF_FC_ISNULL);\n"
+                "    }\n"
+                "  }\n",
+                stepno, a0_val, stepno, a1_val, stepno,
+                stepno, stepno, stepno,
+                res_val, invert, stepno, res_null,
+                stepno, stepno,
+                stepno, stepno,
+                stepno,
+                stepno, stepno,
+                stepno,
+                stepno,
+                stepno, stepno,
+                res_val, stepno, stepno, res_null, stepno);
+            return true;
+        }
         /* deterministic-collation short/4B-uncompressed text equality with TOAST fallback */
         case F_TEXTEQ:
         case F_TEXTNE:
@@ -1260,21 +1333,29 @@ warpjit_op_emit_agg_trans(
     WarpJitBuf *b,
     Oid         transfn_oid,
     int         stepno,
-    bool        is_non_strict)
+    bool        is_non_strict,
+    const char *arg1_val,
+    const char *arg1_null)
 {
     /* Assumes surrounding block defines:
      *   u8* pg_<stepno> (AggStatePerGroupData*)
      *   u8* fc_<stepno> (FunctionCallInfoBaseData*)
      */
+    char def_a1v[96], def_a1n[96];
+    snprintf(def_a1v, sizeof(def_a1v), "RD(Datum, fc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL)", stepno);
+    snprintf(def_a1n, sizeof(def_a1n), "RD(u8, fc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_NULL)", stepno);
+    const char *a1v = (arg1_val && arg1_val[0]) ? arg1_val : def_a1v;
+    const char *a1n = (arg1_null && arg1_null[0]) ? arg1_null : def_a1n;
+
     if (is_non_strict)
     {
         if (transfn_oid == F_INT4_SUM || transfn_oid == F_INT2_SUM)
         {
             const char *in_cast = (transfn_oid == F_INT4_SUM) ? "i32" : "i16";
             warpjit_buf_printf(b,
-                "      u8 an_%d = RD(u8, fc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_NULL);\n"
+                "      u8 an_%d = %s;\n"
                 "      if (!an_%d) {\n"
-                "        i64 v_%d = (i64)(%s)RD(Datum, fc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL);\n"
+                "        i64 v_%d = (i64)(%s)%s;\n"
                 "        if (RD(u8, pg_%d, OFF_PG_TNULL)) {\n"
                 "          RD(Datum, pg_%d, OFF_PG_TVAL) = (Datum)v_%d;\n"
                 "          RD(u8, pg_%d, OFF_PG_TNULL) = 0;\n"
@@ -1283,8 +1364,8 @@ warpjit_op_emit_agg_trans(
                 "          RD(Datum, pg_%d, OFF_PG_TVAL) = (Datum)(cur_%d + (u64)v_%d);\n"
                 "        }\n"
                 "      }\n",
-                stepno, stepno, stepno,
-                stepno, in_cast, stepno,
+                stepno, a1n, stepno,
+                stepno, in_cast, a1v,
                 stepno, stepno, stepno, stepno,
                 stepno, stepno, stepno, stepno, stepno);
             return true;
@@ -1327,12 +1408,11 @@ warpjit_op_emit_agg_trans(
         case F_BOOLAND_STATEFUNC:
         case F_BOOLOR_STATEFUNC:
         {
-            char a0[64], a1[64], rv[64], rn[64];
+            char a0[64], rv[64], rn[64];
             snprintf(a0, sizeof(a0), "RD(Datum, pg_%d, OFF_PG_TVAL)", stepno);
-            snprintf(a1, sizeof(a1), "RD(Datum, fc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL)", stepno);
             snprintf(rv, sizeof(rv), "RD(Datum, pg_%d, OFF_PG_TVAL)", stepno);
             snprintf(rn, sizeof(rn), "RD(u8, pg_%d, OFF_PG_TNULL)", stepno);
-            return warpjit_op_emit_func(b, transfn_oid, 2, a0, a1, rv, rn, stepno, false, NULL);
+            return warpjit_op_emit_func(b, transfn_oid, 2, a0, a1v, rv, rn, stepno, false, NULL);
         }
         default:
             return false;
@@ -1340,7 +1420,7 @@ warpjit_op_emit_agg_trans(
 }
 
 /* -------------------------------------------------------------------------
- * Public-ABI pass-by-ref extrema fast path (MIN/MAX on NUMERIC and C/POSIX TEXT)
+ * Public-ABI pass-by-ref extrema & float8_accum fast path
  * ------------------------------------------------------------------------- */
 bool
 warpjit_op_can_inline_byref_extrema(Oid transfn_oid, Oid collation)
@@ -1352,6 +1432,7 @@ warpjit_op_can_inline_byref_extrema(Oid transfn_oid, Oid collation)
     {
         case F_NUMERIC_SMALLER:
         case F_NUMERIC_LARGER:
+        case F_FLOAT8_ACCUM:
             return true;
         case F_TEXT_SMALLER:
         case F_TEXT_LARGER:
@@ -1365,8 +1446,13 @@ bool
 warpjit_op_emit_byref_extrema_guard(
     WarpJitBuf *b,
     Oid         transfn_oid,
-    int         stepno)
+    int         stepno,
+    const char *arg1_val)
 {
+    char def_a1v[96];
+    snprintf(def_a1v, sizeof(def_a1v), "RD(Datum, fc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL)", stepno);
+    const char *a1v = (arg1_val && arg1_val[0]) ? arg1_val : def_a1v;
+
     switch (transfn_oid)
     {
         case F_NUMERIC_SMALLER:
@@ -1376,31 +1462,319 @@ warpjit_op_emit_byref_extrema_guard(
              * returns 0 and executes PostgreSQL's exact slow path. */
             warpjit_buf_printf(b,
                 "      Datum cur_%d = RD(Datum, pg_%d, OFF_PG_TVAL);\n"
-                "      Datum arg_%d = RD(Datum, fc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL);\n"
+                "      Datum arg_%d = %s;\n"
                 "      if (__builtin_expect(wj_num_short_keep_extrema(cur_%d, arg_%d, %d), 1)) {\n"
                 "      } else {\n",
                 stepno, stepno,
-                stepno, stepno,
+                stepno, a1v,
                 stepno, stepno, (transfn_oid == F_NUMERIC_LARGER) ? 1 : 0);
             return true;
 
         case F_TEXT_SMALLER:
         case F_TEXT_LARGER:
-            /* Under C/POSIX collation, cmp == 0 means byte-for-byte identical strings. */
+            /* Under C/POSIX/glibc C.UTF-8 collation, cmp == 0 means byte-for-byte identical strings. */
             warpjit_buf_printf(b,
                 "      Datum cur_%d = RD(Datum, pg_%d, OFF_PG_TVAL);\n"
-                "      Datum arg_%d = RD(Datum, fc_%d, OFF_FC_ARGS + 1 * SZ_NLDATUM + OFF_NL_VAL);\n"
+                "      Datum arg_%d = %s;\n"
                 "      i32 cmp_%d = 0;\n"
                 "      if (__builtin_expect(wj_text_cmp_fast(cur_%d, arg_%d, &cmp_%d) && (cmp_%d %s 0), 1)) {\n"
                 "      } else {\n",
                 stepno, stepno,
-                stepno, stepno,
+                stepno, a1v,
                 stepno,
                 stepno, stepno, stepno, stepno,
                 (transfn_oid == F_TEXT_LARGER) ? ">=" : "<=");
             return true;
 
+        case F_FLOAT8_ACCUM:
+            /* In-place Youngs-Cramer update on public 3-element float8 ArrayType when all
+             * inputs/results are finite; falls back to PG float8_accum on NaN/Inf/overflow. */
+            warpjit_buf_printf(b,
+                "      Datum cur_%d = RD(Datum, pg_%d, OFF_PG_TVAL);\n"
+                "      Datum arg_%d = %s;\n"
+                "      if (__builtin_expect(wj_float8_accum_fast(cur_%d, arg_%d), 1)) {\n"
+                "      } else {\n",
+                stepno, stepno,
+                stepno, a1v,
+                stepno, stepno);
+            return true;
+
         default:
             return false;
     }
+}
+
+bool
+warpjit_op_can_inline_hashfn(Oid fn_oid)
+{
+    if (!warpjit_guc_inline_ops)
+        return false;
+    return (fn_oid == F_HASHINT2 || fn_oid == F_HASHINT4 ||
+            fn_oid == F_HASHINT8 || fn_oid == F_HASHOID);
+}
+
+bool
+warpjit_op_can_inline_saop(Oid fn_oid, Oid collation)
+{
+    if (!warpjit_guc_inline_ops)
+        return false;
+    switch (fn_oid)
+    {
+        case F_INT2EQ:
+        case F_INT4EQ:
+        case F_DATE_EQ:
+        case F_INT8EQ:
+        case F_OIDEQ:
+        case F_FLOAT4EQ:
+        case F_FLOAT8EQ:
+            return true;
+        case F_TEXTEQ:
+            return warpjit_collation_is_deterministic(collation);
+        default:
+            return false;
+    }
+}
+
+bool
+warpjit_op_emit_saop(
+    WarpJitBuf *b,
+    Oid         fn_oid,
+    bool        use_or,
+    bool        is_hashed,
+    int         stepno,
+    const char *res_val,
+    const char *res_null)
+{
+    int uor = use_or ? 1 : 0;
+
+    if (is_hashed)
+    {
+        /* EEOP_HASHED_SCALARARRAYOP: RHS is a Const ArrayType at saop->args[1];
+         * use_or == inclause (true -> IN / hit, false -> NOT IN / !hit). */
+        warpjit_buf_printf(b,
+            "  { u8* sfc_%d = RD(u8*, STEP(%d), OFF_ST_HSAOP_FCINFO);\n"
+            "    u8* sop_%d = RD(u8*, STEP(%d), OFF_ST_HSAOP_SAOP);\n"
+            "    u8* alst_%d = RD(u8*, sop_%d, OFF_SAOP_ARGS);\n"
+            "    u8* ael_%d = RD(u8*, alst_%d, OFF_LIST_ELEMS);\n"
+            "    u8* rhs_%d = RD(u8*, ael_%d, SZ_LISTCELL);\n"
+            "    u8 an_%d = RD(u8, rhs_%d, OFF_CONST_NULL);\n"
+            "    if (__builtin_expect(an_%d, 0)) {\n"
+            "      %s = 0; %s = 1;\n"
+            "    } else {\n"
+            "      u8* arr_%d = (u8*)RD(Datum, rhs_%d, OFF_CONST_VAL);\n",
+            stepno, stepno,
+            stepno, stepno,
+            stepno, stepno,
+            stepno, stepno,
+            stepno, stepno,
+            stepno, stepno,
+            stepno,
+            res_val, res_null,
+            stepno, stepno);
+    }
+    else
+    {
+        /* EEOP_SCALARARRAYOP: preceding step placed the RHS ArrayType Datum into
+         * *op->resvalue / *op->resnull (res_val / res_null), and LHS into fc->args[0]. */
+        warpjit_buf_printf(b,
+            "  { u8* sfc_%d = RD(u8*, STEP(%d), OFF_ST_SAOP_FCINFO);\n"
+            "    u8 an_%d = %s;\n"
+            "    if (__builtin_expect(an_%d, 0)) {\n"
+            "      %s = 0; %s = 1;\n"
+            "    } else {\n"
+            "      u8* arr_%d = (u8*)%s;\n",
+            stepno, stepno,
+            stepno, res_null,
+            stepno,
+            res_val, res_null,
+            stepno, res_val);
+    }
+
+    /* For hashed mode, we always scan for equality (hit=1 if matched);
+     * then res = inclause ? hit : (1 - hit).
+     * For non-hashed mode, useOr=1 means ANY (start 0, set 1 on eq);
+     * useOr=0 means ALL (start 1, set 0 on !eq). */
+    int  break_on_eq = (is_hashed || uor) ? 1 : 0;
+    unsigned int init_val = is_hashed ? (uor ? 0u : 1u) : (uor ? 0u : 1u);
+    unsigned int hit_val = is_hashed ? (uor ? 1u : 0u) : (uor ? 1u : 0u);
+
+    warpjit_buf_printf(b,
+        "      if (__builtin_expect((arr_%d[0] & 3u) == 0u && RD(i32, arr_%d, OFF_ARR_NDIM) == 1 &&\n"
+        "                           RD(i32, arr_%d, OFF_ARR_DATAOFF) == 0, 1)) {\n"
+        "        i32 n_%d = RD(i32, arr_%d, OFF_ARR_DIMS);\n"
+        "        if (__builtin_expect(n_%d >= 1 && n_%d <= 16, 1)) {\n"
+        "          u8 ln_%d = RD(u8, sfc_%d, OFF_FC_ARGS + OFF_NL_NULL);\n"
+        "          if (__builtin_expect(ln_%d, 0)) {\n"
+        "            %s = 0; %s = 1;\n"
+        "          } else {\n"
+        "            Datum lv_%d = RD(Datum, sfc_%d, OFF_FC_ARGS + OFF_NL_VAL);\n"
+        "            u8 res_%d = %uu;\n",
+        stepno, stepno,
+        stepno,
+        stepno, stepno,
+        stepno, stepno,
+        stepno, stepno,
+        stepno,
+        res_val, res_null,
+        stepno, stepno,
+        stepno, init_val);
+
+    switch (fn_oid)
+    {
+        case F_INT2EQ:
+            warpjit_buf_printf(b,
+                "            i16 lhs_%d = (i16)lv_%d;\n"
+                "            const i16* el_%d = (const i16*)(arr_%d + ARR_DATA_HDR_1D);\n"
+                "            for (i32 k = 0; k < n_%d; ++k) {\n"
+                "              if (%s(lhs_%d == el_%d[k])) { res_%d = %uu; break; }\n"
+                "            }\n",
+                stepno, stepno, stepno, stepno, stepno,
+                break_on_eq ? "" : "!", stepno, stepno, stepno, hit_val);
+            break;
+        case F_INT4EQ:
+        case F_DATE_EQ:
+            warpjit_buf_printf(b,
+                "            i32 lhs_%d = (i32)lv_%d;\n"
+                "            const i32* el_%d = (const i32*)(arr_%d + ARR_DATA_HDR_1D);\n"
+                "            for (i32 k = 0; k < n_%d; ++k) {\n"
+                "              if (%s(lhs_%d == el_%d[k])) { res_%d = %uu; break; }\n"
+                "            }\n",
+                stepno, stepno, stepno, stepno, stepno,
+                break_on_eq ? "" : "!", stepno, stepno, stepno, hit_val);
+            break;
+        case F_OIDEQ:
+            warpjit_buf_printf(b,
+                "            u32 lhs_%d = (u32)lv_%d;\n"
+                "            const u32* el_%d = (const u32*)(arr_%d + ARR_DATA_HDR_1D);\n"
+                "            for (i32 k = 0; k < n_%d; ++k) {\n"
+                "              if (%s(lhs_%d == el_%d[k])) { res_%d = %uu; break; }\n"
+                "            }\n",
+                stepno, stepno, stepno, stepno, stepno,
+                break_on_eq ? "" : "!", stepno, stepno, stepno, hit_val);
+            break;
+        case F_INT8EQ:
+            warpjit_buf_printf(b,
+                "            i64 lhs_%d = (i64)lv_%d;\n"
+                "            const i64* el_%d = (const i64*)(arr_%d + ARR_DATA_HDR_1D);\n"
+                "            for (i32 k = 0; k < n_%d; ++k) {\n"
+                "              if (%s(lhs_%d == el_%d[k])) { res_%d = %uu; break; }\n"
+                "            }\n",
+                stepno, stepno, stepno, stepno, stepno,
+                break_on_eq ? "" : "!", stepno, stepno, stepno, hit_val);
+            break;
+        case F_FLOAT4EQ:
+            warpjit_buf_printf(b,
+                "            float lhs_%d = d2f4(lv_%d);\n"
+                "            int lnan_%d = __builtin_isnan(lhs_%d);\n"
+                "            const float* el_%d = (const float*)(arr_%d + ARR_DATA_HDR_1D);\n"
+                "            for (i32 k = 0; k < n_%d; ++k) {\n"
+                "              float e = el_%d[k];\n"
+                "              int eq = lnan_%d ? __builtin_isnan(e) : (lhs_%d == e);\n"
+                "              if (%seq) { res_%d = %uu; break; }\n"
+                "            }\n",
+                stepno, stepno, stepno, stepno, stepno, stepno, stepno,
+                stepno, stepno, stepno, break_on_eq ? "" : "!", stepno, hit_val);
+            break;
+        case F_FLOAT8EQ:
+            warpjit_buf_printf(b,
+                "            double lhs_%d = d2f8(lv_%d);\n"
+                "            int lnan_%d = __builtin_isnan(lhs_%d);\n"
+                "            const double* el_%d = (const double*)(arr_%d + ARR_DATA_HDR_1D);\n"
+                "            for (i32 k = 0; k < n_%d; ++k) {\n"
+                "              double e = el_%d[k];\n"
+                "              int eq = lnan_%d ? __builtin_isnan(e) : (lhs_%d == e);\n"
+                "              if (%seq) { res_%d = %uu; break; }\n"
+                "            }\n",
+                stepno, stepno, stepno, stepno, stepno, stepno, stepno,
+                stepno, stepno, stepno, break_on_eq ? "" : "!", stepno, hit_val);
+            break;
+        case F_TEXTEQ:
+            warpjit_buf_printf(b,
+                "            const u8* lad_%d; u32 lal_%d;\n"
+                "            if (__builtin_expect(!wj_text_unpack(lv_%d, &lad_%d, &lal_%d), 0)) goto L_saop_slow_%d;\n"
+                "            const u8* ep_%d = arr_%d + ARR_DATA_HDR_1D;\n"
+                "            u32 eoff_%d = 0u;\n"
+                "            for (i32 k = 0; k < n_%d; ++k) {\n"
+                "              if (k > 0 && ep_%d[eoff_%d] == 0u) eoff_%d = (eoff_%d + 3u) & ~3u;\n"
+                "              u8 eh = ep_%d[eoff_%d]; const u8* ed; u32 el, step;\n"
+                "              if ((eh & 1u) != 0u) {\n"
+                "                if (__builtin_expect(eh == 1u, 0)) goto L_saop_slow_%d;\n"
+                "                step = (u32)(eh >> 1); el = step - 1u; ed = ep_%d + eoff_%d + 1u;\n"
+                "              } else if ((eh & 3u) == 0u) {\n"
+                "                u32 h4; __builtin_memcpy(&h4, ep_%d + eoff_%d, 4); step = (h4 >> 2);\n"
+                "                if (__builtin_expect(step < 4u, 0)) goto L_saop_slow_%d;\n"
+                "                el = step - 4u; ed = ep_%d + eoff_%d + 4u;\n"
+                "              } else { goto L_saop_slow_%d; }\n"
+                "              int eq = (lal_%d == el && (el == 0u || __builtin_memcmp(lad_%d, ed, (usize)el) == 0));\n"
+                "              if (%seq) { res_%d = %uu; break; }\n"
+                "              eoff_%d += step;\n"
+                "            }\n",
+                stepno, stepno,
+                stepno, stepno, stepno, stepno,
+                stepno, stepno,
+                stepno,
+                stepno,
+                stepno, stepno, stepno, stepno,
+                stepno, stepno,
+                stepno,
+                stepno, stepno,
+                stepno, stepno,
+                stepno,
+                stepno, stepno,
+                stepno,
+                stepno, stepno,
+                break_on_eq ? "" : "!", stepno, hit_val,
+                stepno);
+            break;
+        default:
+            return false;
+    }
+
+    if (is_hashed)
+    {
+        warpjit_buf_printf(b,
+            "            %s = (Datum)res_%d; %s = 0;\n"
+            "          }\n"
+            "          goto L_saop_done_%d;\n"
+            "        }\n"
+            "      }\n"
+            "    L_saop_slow_%d:\n"
+            "      RD(Datum, es, OFF_ES_RESVALUE) = es_rv;\n"
+            "      RD(u8, es, OFF_ES_RESNULL) = es_rn;\n"
+            "      ExecEvalHashedScalarArrayOp(es, STEP(%d), ec);\n"
+            "      es_rv = RD(Datum, es, OFF_ES_RESVALUE);\n"
+            "      es_rn = RD(u8, es, OFF_ES_RESNULL);\n"
+            "    L_saop_done_%d: ;\n"
+            "    }\n"
+            "  }\n",
+            res_val, stepno, res_null,
+            stepno,
+            stepno,
+            stepno,
+            stepno);
+    }
+    else
+    {
+        warpjit_buf_printf(b,
+            "            %s = (Datum)res_%d; %s = 0;\n"
+            "          }\n"
+            "          goto L_saop_done_%d;\n"
+            "        }\n"
+            "      }\n"
+            "    L_saop_slow_%d:\n"
+            "      RD(Datum, es, OFF_ES_RESVALUE) = es_rv;\n"
+            "      RD(u8, es, OFF_ES_RESNULL) = es_rn;\n"
+            "      ExecEvalScalarArrayOp(es, STEP(%d));\n"
+            "      es_rv = RD(Datum, es, OFF_ES_RESVALUE);\n"
+            "      es_rn = RD(u8, es, OFF_ES_RESNULL);\n"
+            "    L_saop_done_%d: ;\n"
+            "    }\n"
+            "  }\n",
+            res_val, stepno, res_null,
+            stepno,
+            stepno,
+            stepno,
+            stepno);
+    }
+    return true;
 }

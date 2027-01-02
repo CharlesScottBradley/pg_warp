@@ -541,6 +541,11 @@ def test_suite_4_deparser_semantics_and_fallback(root: Path, libwarpdb: str) -> 
         assert_declined_with_parity(pg, "dead-case-int-div0", "SELECT id, CASE WHEN false THEN 1 / 0 ELSE id END AS v FROM sem_ascii ORDER BY id;")
         assert_accelerated_with_parity(pg, "dead-case-float-div0", "SELECT id, CASE WHEN false THEN 1.0::float8 / 0.0::float8 ELSE f8 END AS v FROM sem_ascii ORDER BY id;")
 
+        # - v0.12.0 Two-Tier Subtree Pushdown: pushes certified WHERE (f8 > 0) via subtree-rel
+        #   while keeping PG base-10 log(f8) strictly in PostgreSQL's outer Result node!
+        assert_accelerated_with_parity(pg, "log10-fn-subtree", "SELECT id, log(f8) FROM sem_ascii WHERE f8 > 0 ORDER BY id;")
+        exp_log = "\n".join(pg.query_rows("EXPLAIN SELECT id, log(f8) FROM sem_ascii WHERE f8 > 0 ORDER BY id;", setup_sql="SET pg_warp.accelerate = on; SET pg_warp.min_cost = 0;"))
+        assert "Pushdown: subtree-rel" in exp_log and "log(" not in exp_log, exp_log
         # - v0.8 Track C certified INTERVAL, UTF-8 substr(), and UTF-8 LIKE '_'
         assert_accelerated_with_parity(pg, "interval-type-v08", "SELECT id, iv FROM sem_uncert ORDER BY id;")
         assert_accelerated_with_parity(pg, "utf8-substr-v08", "SELECT id, substr(s, 1, 5) FROM sem_utf8 ORDER BY id;")
@@ -554,7 +559,6 @@ def test_suite_4_deparser_semantics_and_fallback(root: Path, libwarpdb: str) -> 
             ("enum-type", "SELECT id FROM sem_uncert WHERE m > 'sad' ORDER BY id;"),
             ("unconstrained-numeric", "SELECT id, u_num FROM sem_uncert ORDER BY id;"),
             ("int-division", "SELECT id, (id + 4) / 2, (-id - 2) / 2 FROM sem_ascii ORDER BY id;"),
-            ("log10-fn", "SELECT id, log(f8) FROM sem_ascii WHERE f8 > 0 ORDER BY id;"),
             ("round-float8-bankers", "SELECT id, round(f8) FROM sem_ascii ORDER BY id;"),
             ("extract-second-frac", "SELECT id, EXTRACT(SECOND FROM ts) FROM sem_ascii ORDER BY id;"),
             ("timestamptz-extract", "SELECT id, EXTRACT(HOUR FROM tstz) FROM sem_ascii ORDER BY id;"),
@@ -575,10 +579,15 @@ def test_suite_4_deparser_semantics_and_fallback(root: Path, libwarpdb: str) -> 
         )
 
         # SECURITY INVOKER view over RLS table: v0.10.0 accelerates leakproof queries
-        # with exact rte->securityQuals pushdown, while strictly declining non-leakproof
-        # outer expressions so PG's security-barrier planner prevents hidden-row probing!
+        # with exact rte->securityQuals pushdown; v0.12.0 subtree-rel may push leakproof
+        # securityQuals + id = 2 into WarpDB while evaluating non-leakproof 10/(id-1)
+        # strictly in PostgreSQL AFTER RLS filtering (never probing hidden row id=1!).
         assert_accelerated_with_parity(pg, "security-invoker-rls-leakproof", "SELECT id, secret FROM v_invoker ORDER BY id;", user="v_user")
-        assert_declined_with_parity(pg, "security-invoker-rls-nonleakproof", "SELECT id, (10 / (id - 1)) FROM v_invoker WHERE id = 2 ORDER BY id;", user="v_user")
+        r_inv_off = pg.query_rows("SELECT id, (10 / (id - 1)) FROM v_invoker WHERE id = 2 ORDER BY id;", setup_sql="SET pg_warp.accelerate = off;", user="v_user")
+        r_inv_on = pg.query_rows("SELECT id, (10 / (id - 1)) FROM v_invoker WHERE id = 2 ORDER BY id;", setup_sql="SET pg_warp.accelerate = on; SET pg_warp.min_cost = 0;", user="v_user")
+        assert r_inv_off == r_inv_on == ["2\t10"], f"RLS invoker nonleakproof mismatch: off={r_inv_off} on={r_inv_on}"
+        exp_inv = "\n".join(pg.query_rows("EXPLAIN SELECT id, (10 / (id - 1)) FROM v_invoker WHERE id = 2 ORDER BY id;", setup_sql="SET pg_warp.accelerate = on; SET pg_warp.min_cost = 0;", user="v_user"))
+        assert "Pushdown: whole-query" not in exp_inv and " / " not in exp_inv, exp_inv
         assert pg.query_rows("SET pg_warp.accelerate = on; SELECT id FROM v_invoker;", user="v_user") == ["2"]
 
         # Multi-row scalar subquery MUST decline so PG raises exact cardinality error!

@@ -102,7 +102,11 @@ def run_batch_parity(
         if expect_accel:
             assert has_custom, f"[{lbl}] Expected Custom Scan (WarpDB), got:\n{exp_txt}\nSQL: {sql}"
         else:
-            assert not has_custom, f"[{lbl}] Expected native PG decline, got:\n{exp_txt}\nSQL: {sql}"
+            # In v0.12.0+, Tier 2 subtree pushdown may accelerate certified filtered base
+            # leaves while keeping uncertified outer constructs strictly in PostgreSQL.
+            assert "Pushdown: whole-query" not in exp_txt, (
+                f"[{lbl}] Expected Tier 1 whole-query decline, got:\n{exp_txt}\nSQL: {sql}"
+            )
         assert _rows_equal(off_buckets[idx], on_buckets[idx]), (
             f"[{lbl}] Parity mismatch!\nSQL: {sql}\n"
             f"Native PG: {off_buckets[idx][:10]}\nWarpDB:    {on_buckets[idx][:10]}"
@@ -173,7 +177,7 @@ def main() -> None:
         # 1. Capability handshake & ABI v2 preservation
         # ------------------------------------------------------------------
         st = json.loads(pg.query_rows("SELECT warp.status();")[0])
-        assert st["version"] == "0.11.0", st
+        assert st["version"] == "0.12.0", st
         assert st["warpdb_abi_version"] == 2, st
         assert (int(st["warpdb_capabilities"]) & 0x7F) == 0x7F, st
         print(f"  [PASS] Section 1: warpdb_capabilities={st['warpdb_capabilities']} (ABI v{st['warpdb_abi_version']})")
@@ -305,7 +309,8 @@ def main() -> None:
             ("iv-tstz-sub", "SELECT id, tstz - TIMESTAMPTZ '2024-01-01 00:00:00+00' FROM iv_tbl ORDER BY id", True),
             ("iv-add-sub", "SELECT id, iv + INTERVAL '1 day 02:30:00', iv - INTERVAL '1 month' FROM iv_tbl ORDER BY id", True),
             ("iv-mul-div", "SELECT id, iv * 2.5, 1.5 * iv, iv / 2.0 FROM iv_tbl ORDER BY id", True),
-            ("iv-div0-decline", "SELECT id, iv / 0.0 FROM iv_tbl WHERE id = 999", False),
+            # v0.12.0 subtree-rel pushes WHERE id = 999 while keeping iv / 0.0 in PG outer Result
+            ("iv-div0-subtree", "SELECT id, iv / 0.0 FROM iv_tbl WHERE id = 999", True),
             ("iv-sum-decline", "SELECT sum(iv) FROM iv_tbl", False),
         ]
         for cmp_op in ("=", "<>", "<", "<=", ">", ">="):

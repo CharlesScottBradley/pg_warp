@@ -638,6 +638,7 @@ _PG_init(void)
     }
 
     pg_warp_register_custom_scan();
+    pg_warp_install_path_hooks();
 
     pg_warp_prev_planner_hook = planner_hook;
     planner_hook = pg_warp_planner_hook;
@@ -674,7 +675,7 @@ pg_warp_status(PG_FUNCTION_ARGS)
 
     initStringInfo(&buf);
     appendStringInfo(&buf,
-        "{\"version\":\"0.11.0\","
+        "{\"version\":\"0.12.0\","
         "\"libwarpdb_available\":%s,"
         "\"warpdb_abi_version\":%u,"
         "\"warpdb_capabilities\":%llu,"

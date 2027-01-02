@@ -24,6 +24,8 @@ typedef struct WarpJitStepPlan
     bool       inlined_agg;
     bool       inlined_byref_extrema;
     bool       inlined_text_eq;
+    bool       inlined_hashdatum;
+    bool       inlined_saop;
     bool       stack_numeric_buf;
     bool       clear_arg1_after;
     bool       is_jump_target;
@@ -488,6 +490,8 @@ warpjit_build_plan(ExprState *state, int jit_flags, WarpJitStepPlan *plans)
         plans[i].inlined_agg = false;
         plans[i].inlined_byref_extrema = false;
         plans[i].inlined_text_eq = false;
+        plans[i].inlined_hashdatum = false;
+        plans[i].inlined_saop = false;
         plans[i].stack_numeric_buf = false;
         plans[i].clear_arg1_after = false;
         plans[i].is_jump_target = false;
@@ -541,6 +545,40 @@ warpjit_build_plan(ExprState *state, int jit_flags, WarpJitStepPlan *plans)
             if (warpjit_op_can_inline_func(F_TEXTEQ, 2, coll))
                 plans[i].inlined_text_eq = true;
         }
+#if WARPJIT_HAS_HASHDATUM
+        else if (allow_inline &&
+                 (code == EEOP_HASHDATUM_FIRST ||
+                  code == EEOP_HASHDATUM_FIRST_STRICT ||
+                  code == EEOP_HASHDATUM_NEXT32 ||
+                  code == EEOP_HASHDATUM_NEXT32_STRICT) &&
+                 op->d.hashdatum.fcinfo_data != NULL &&
+                 op->d.hashdatum.fcinfo_data->flinfo != NULL &&
+                 warpjit_op_can_inline_hashfn(op->d.hashdatum.fcinfo_data->flinfo->fn_oid))
+        {
+            plans[i].inlined_hashdatum = true;
+        }
+#endif
+        else if (allow_inline &&
+                 code == EEOP_SCALARARRAYOP &&
+                 op->d.scalararrayop.finfo != NULL &&
+                 op->d.scalararrayop.fcinfo_data != NULL &&
+                 warpjit_op_can_inline_saop(op->d.scalararrayop.finfo->fn_oid,
+                                            op->d.scalararrayop.fcinfo_data->fncollation))
+        {
+            plans[i].inlined_saop = true;
+        }
+        else if (allow_inline &&
+                 code == EEOP_HASHED_SCALARARRAYOP &&
+                 op->d.hashedscalararrayop.finfo != NULL &&
+                 op->d.hashedscalararrayop.fcinfo_data != NULL &&
+                 op->d.hashedscalararrayop.saop != NULL &&
+                 list_length(op->d.hashedscalararrayop.saop->args) == 2 &&
+                 IsA(lsecond(op->d.hashedscalararrayop.saop->args), Const) &&
+                 warpjit_op_can_inline_saop(op->d.hashedscalararrayop.finfo->fn_oid,
+                                            op->d.hashedscalararrayop.fcinfo_data->fncollation))
+        {
+            plans[i].inlined_saop = true;
+        }
     }
 
     /* Mark jump targets and verify forward-only CFG */
@@ -566,23 +604,52 @@ warpjit_build_plan(ExprState *state, int jit_flags, WarpJitStepPlan *plans)
     }
 
     /* Static def-use register promotion for single-writer / single-reader chains
-     * feeding inlined EEOP_FUNCEXPR_STRICT* arguments within a straight-line block. */
+     * feeding inlined EEOP_FUNCEXPR_STRICT*, inlined EEOP_AGG_PLAIN_TRANS_BYVAL,
+     * and inlined EEOP_HASHDATUM_* arguments within a straight-line block. */
     for (int j = 0; j < n; j++)
     {
-        if (!plans[j].inlined_func)
-            continue;
-
         ExprEvalStep    *cons = &state->steps[j];
-        FunctionCallInfo fc = cons->d.func.fcinfo_data;
-        int              nargs = cons->d.func.nargs;
+        FunctionCallInfo fc = NULL;
+        int              arg_idx_start = 0;
+        int              arg_idx_end = 0;
 
-        if (nargs < 1 || nargs > 2 || fc == NULL)
+        if (plans[j].inlined_func)
+        {
+            fc = cons->d.func.fcinfo_data;
+            if (cons->d.func.nargs >= 1 && cons->d.func.nargs <= 2)
+            {
+                arg_idx_start = 0;
+                arg_idx_end = cons->d.func.nargs;
+            }
+        }
+        else if (plans[j].inlined_agg &&
+                 plans[j].opcode == EEOP_AGG_PLAIN_TRANS_BYVAL &&
+                 cons->d.agg_trans.pertrans != NULL)
+        {
+            fc = cons->d.agg_trans.pertrans->transfn_fcinfo;
+            if (fc != NULL && fc->nargs >= 2)
+            {
+                arg_idx_start = 1;
+                arg_idx_end = 2;
+            }
+        }
+#if WARPJIT_HAS_HASHDATUM
+        else if (plans[j].inlined_hashdatum)
+        {
+            fc = cons->d.hashdatum.fcinfo_data;
+            arg_idx_start = 0;
+            arg_idx_end = 1;
+        }
+#endif
+
+        if (fc == NULL || arg_idx_end <= arg_idx_start)
             continue;
 
-        for (int k = 0; k < nargs; k++)
+        for (int k = arg_idx_start; k < arg_idx_end; k++)
         {
             Datum *arg_v = &fc->args[k].value;
             bool  *arg_n = &fc->args[k].isnull;
+            int    slot_k = k - arg_idx_start;
             int    writer = -1;
             int    writer_cnt = 0;
             bool   aliased = false;
@@ -633,8 +700,8 @@ warpjit_build_plan(ExprState *state, int jit_flags, WarpJitStepPlan *plans)
                 continue;
 
             plans[writer].promoted_to_step = j;
-            plans[writer].promoted_to_arg = k;
-            plans[j].arg_producer[k] = writer;
+            plans[writer].promoted_to_arg = slot_k;
+            plans[j].arg_producer[slot_k] = writer;
         }
     }
 
@@ -753,7 +820,7 @@ warpjit_hash_plan(ExprState *state, int jit_flags, const WarpJitStepPlan *plans,
 
     warpjit_key_init(key);
     warpjit_key_mix32(key, (uint32_t) PG_VERSION_NUM);
-    warpjit_key_mix32(key, 0x00080000U);
+    warpjit_key_mix32(key, 0x000C0000U);
     warpjit_key_mix32(key, (uint32_t) (jit_flags & (PGJIT_OPT3 | PGJIT_INLINE | PGJIT_DEFORM)));
     warpjit_key_mix32(key, (uint32_t) (warpjit_guc_opt_level == 0 ? 0 : 3));
     warpjit_key_mix32(key, (uint32_t) n);
@@ -770,7 +837,9 @@ warpjit_hash_plan(ExprState *state, int jit_flags, const WarpJitStepPlan *plans,
                                            (pl->inlined_byref_extrema ? 8U : 0U) |
                                            (pl->stack_numeric_buf ? 16U : 0U) |
                                            (pl->clear_arg1_after ? 32U : 0U) |
-                                           (pl->inlined_text_eq ? 64U : 0U)));
+                                           (pl->inlined_text_eq ? 64U : 0U) |
+                                           (pl->inlined_hashdatum ? 128U : 0U) |
+                                           (pl->inlined_saop ? 256U : 0U)));
         warpjit_key_mix32(key, (uint32_t) (pl->promoted_to_step + 1));
         warpjit_key_mix32(key, (uint32_t) (pl->arg_producer[0] + 1));
         warpjit_key_mix32(key, (uint32_t) (pl->arg_producer[1] + 1));
@@ -869,11 +938,37 @@ warpjit_hash_plan(ExprState *state, int jit_flags, const WarpJitStepPlan *plans,
                 break;
 
 #if WARPJIT_HAS_HASHDATUM
+            case EEOP_HASHDATUM_FIRST:
+            case EEOP_HASHDATUM_NEXT32:
+                if (pl->inlined_hashdatum && op->d.hashdatum.fcinfo_data &&
+                    op->d.hashdatum.fcinfo_data->flinfo)
+                    warpjit_key_mix32(key, (uint32_t) op->d.hashdatum.fcinfo_data->flinfo->fn_oid);
+                break;
+
             case EEOP_HASHDATUM_FIRST_STRICT:
             case EEOP_HASHDATUM_NEXT32_STRICT:
                 warpjit_key_mix32(key, (uint32_t) op->d.hashdatum.jumpdone);
+                if (pl->inlined_hashdatum && op->d.hashdatum.fcinfo_data &&
+                    op->d.hashdatum.fcinfo_data->flinfo)
+                    warpjit_key_mix32(key, (uint32_t) op->d.hashdatum.fcinfo_data->flinfo->fn_oid);
                 break;
 #endif
+
+            case EEOP_SCALARARRAYOP:
+                if (pl->inlined_saop && op->d.scalararrayop.finfo)
+                {
+                    warpjit_key_mix32(key, (uint32_t) op->d.scalararrayop.finfo->fn_oid);
+                    warpjit_key_mix32(key, op->d.scalararrayop.useOr ? 1U : 0U);
+                }
+                break;
+
+            case EEOP_HASHED_SCALARARRAYOP:
+                if (pl->inlined_saop && op->d.hashedscalararrayop.finfo)
+                {
+                    warpjit_key_mix32(key, (uint32_t) op->d.hashedscalararrayop.finfo->fn_oid);
+                    warpjit_key_mix32(key, op->d.hashedscalararrayop.inclause ? 1U : 0U);
+                }
+                break;
 
             case EEOP_AGGREF:
                 warpjit_key_mix32(key, (uint32_t) op->d.aggref.aggno);
@@ -1990,46 +2085,137 @@ warpjit_expr_emit_function(
 
             case EEOP_HASHDATUM_FIRST:
             case EEOP_HASHDATUM_FIRST_STRICT:
-                warpjit_buf_printf(b,
-                    "  { u8* fc = RD(u8*, STEP(%d), OFF_ST_HASH_FCINFO);\n"
-                    "    if (__builtin_expect(RD(u8, fc, OFF_FC_ARGS + OFF_NL_NULL), 0)) {\n",
-                    i);
-                if (pl->opcode == EEOP_HASHDATUM_FIRST_STRICT)
-                    warpjit_buf_printf(b, "      %s = 0; %s = 1; es_rv = 0; es_rn = 1; goto L_%d;\n",
-                                       rv, rn, op->d.hashdatum.jumpdone);
+                if (pl->inlined_hashdatum)
+                {
+                    Oid  hoid = op->d.hashdatum.fcinfo_data->flinfo->fn_oid;
+                    int  p0 = pl->arg_producer[0];
+                    char av[128], an[128], hexpr[160];
+
+                    if (p0 >= 0)
+                    {
+                        snprintf(av, sizeof(av), "rv_%d", p0);
+                        snprintf(an, sizeof(an), "rn_%d", p0);
+                    }
+                    else
+                    {
+                        snprintf(av, sizeof(av), "RD(Datum, fc_%d, OFF_FC_ARGS + OFF_NL_VAL)", i);
+                        snprintf(an, sizeof(an), "RD(u8, fc_%d, OFF_FC_ARGS + OFF_NL_NULL)", i);
+                    }
+                    if (hoid == F_HASHINT2)
+                        snprintf(hexpr, sizeof(hexpr), "wj_hash_u32((u32)(i32)(i16)%s)", av);
+                    else if (hoid == F_HASHINT4)
+                        snprintf(hexpr, sizeof(hexpr), "wj_hash_u32((u32)(i32)%s)", av);
+                    else if (hoid == F_HASHOID)
+                        snprintf(hexpr, sizeof(hexpr), "wj_hash_u32((u32)%s)", av);
+                    else
+                        snprintf(hexpr, sizeof(hexpr), "wj_hash_i64((i64)%s)", av);
+
+                    warpjit_buf_puts(b, "  {\n");
+                    if (p0 < 0)
+                        warpjit_buf_printf(b, "    u8* fc_%d = RD(u8*, STEP(%d), OFF_ST_HASH_FCINFO);\n", i, i);
+                    warpjit_buf_printf(b, "    if (__builtin_expect(%s, 0)) {\n", an);
+                    if (pl->opcode == EEOP_HASHDATUM_FIRST_STRICT)
+                        warpjit_buf_printf(b, "      %s = 0; %s = 1; es_rv = 0; es_rn = 1; goto L_%d;\n",
+                                           rv, rn, op->d.hashdatum.jumpdone);
+                    else
+                        warpjit_buf_printf(b, "      %s = 0; %s = 0;\n", rv, rn);
+                    warpjit_buf_printf(b,
+                        "    } else {\n"
+                        "      %s = (Datum)(u64)%s; %s = 0;\n"
+                        "    }\n"
+                        "  }\n", rv, hexpr, rn);
+                }
                 else
-                    warpjit_buf_printf(b, "      %s = 0; %s = 0;\n", rv, rn);
-                warpjit_buf_printf(b,
-                    "    } else {\n"
-                    "      RD(u8, fc, OFF_FC_ISNULL) = 0;\n"
-                    "      void* fn = RD(void*, STEP(%d), OFF_ST_HASH_FNADDR);\n"
-                    "      %s = warpjit_call_pgfn(fn, fc); %s = 0;\n"
-                    "    }\n"
-                    "  }\n", i, rv, rn);
+                {
+                    warpjit_buf_printf(b,
+                        "  { u8* fc = RD(u8*, STEP(%d), OFF_ST_HASH_FCINFO);\n"
+                        "    if (__builtin_expect(RD(u8, fc, OFF_FC_ARGS + OFF_NL_NULL), 0)) {\n",
+                        i);
+                    if (pl->opcode == EEOP_HASHDATUM_FIRST_STRICT)
+                        warpjit_buf_printf(b, "      %s = 0; %s = 1; es_rv = 0; es_rn = 1; goto L_%d;\n",
+                                           rv, rn, op->d.hashdatum.jumpdone);
+                    else
+                        warpjit_buf_printf(b, "      %s = 0; %s = 0;\n", rv, rn);
+                    warpjit_buf_printf(b,
+                        "    } else {\n"
+                        "      RD(u8, fc, OFF_FC_ISNULL) = 0;\n"
+                        "      void* fn = RD(void*, STEP(%d), OFF_ST_HASH_FNADDR);\n"
+                        "      %s = warpjit_call_pgfn(fn, fc); %s = 0;\n"
+                        "    }\n"
+                        "  }\n", i, rv, rn);
+                }
                 break;
 
             case EEOP_HASHDATUM_NEXT32:
             case EEOP_HASHDATUM_NEXT32_STRICT:
-                warpjit_buf_printf(b,
-                    "  { u8* fc = RD(u8*, STEP(%d), OFF_ST_HASH_FCINFO);\n"
-                    "    u8* ires = RD(u8*, STEP(%d), OFF_ST_HASH_IRES);\n"
-                    "    u32 h = (u32)RD(Datum, ires, OFF_NL_VAL);\n"
-                    "    h = (h << 1) | (h >> 31);\n"
-                    "    if (__builtin_expect(RD(u8, fc, OFF_FC_ARGS + OFF_NL_NULL), 0)) {\n",
-                    i, i);
-                if (pl->opcode == EEOP_HASHDATUM_NEXT32_STRICT)
-                    warpjit_buf_printf(b, "      %s = 0; %s = 1; es_rv = 0; es_rn = 1; goto L_%d;\n",
-                                       rv, rn, op->d.hashdatum.jumpdone);
+                if (pl->inlined_hashdatum)
+                {
+                    Oid  hoid = op->d.hashdatum.fcinfo_data->flinfo->fn_oid;
+                    int  p0 = pl->arg_producer[0];
+                    char av[128], an[128], hexpr[160];
+
+                    if (p0 >= 0)
+                    {
+                        snprintf(av, sizeof(av), "rv_%d", p0);
+                        snprintf(an, sizeof(an), "rn_%d", p0);
+                    }
+                    else
+                    {
+                        snprintf(av, sizeof(av), "RD(Datum, fc_%d, OFF_FC_ARGS + OFF_NL_VAL)", i);
+                        snprintf(an, sizeof(an), "RD(u8, fc_%d, OFF_FC_ARGS + OFF_NL_NULL)", i);
+                    }
+                    if (hoid == F_HASHINT2)
+                        snprintf(hexpr, sizeof(hexpr), "wj_hash_u32((u32)(i32)(i16)%s)", av);
+                    else if (hoid == F_HASHINT4)
+                        snprintf(hexpr, sizeof(hexpr), "wj_hash_u32((u32)(i32)%s)", av);
+                    else if (hoid == F_HASHOID)
+                        snprintf(hexpr, sizeof(hexpr), "wj_hash_u32((u32)%s)", av);
+                    else
+                        snprintf(hexpr, sizeof(hexpr), "wj_hash_i64((i64)%s)", av);
+
+                    warpjit_buf_puts(b, "  {\n");
+                    if (p0 < 0)
+                        warpjit_buf_printf(b, "    u8* fc_%d = RD(u8*, STEP(%d), OFF_ST_HASH_FCINFO);\n", i, i);
+                    warpjit_buf_printf(b,
+                        "    u8* ires = RD(u8*, STEP(%d), OFF_ST_HASH_IRES);\n"
+                        "    u32 h = (u32)RD(Datum, ires, OFF_NL_VAL);\n"
+                        "    h = (h << 1) | (h >> 31);\n"
+                        "    if (__builtin_expect(%s, 0)) {\n", i, an);
+                    if (pl->opcode == EEOP_HASHDATUM_NEXT32_STRICT)
+                        warpjit_buf_printf(b, "      %s = 0; %s = 1; es_rv = 0; es_rn = 1; goto L_%d;\n",
+                                           rv, rn, op->d.hashdatum.jumpdone);
+                    else
+                        warpjit_buf_printf(b, "      %s = (Datum)h; %s = 0;\n", rv, rn);
+                    warpjit_buf_printf(b,
+                        "    } else {\n"
+                        "      h ^= %s;\n"
+                        "      %s = (Datum)h; %s = 0;\n"
+                        "    }\n"
+                        "  }\n", hexpr, rv, rn);
+                }
                 else
-                    warpjit_buf_printf(b, "      %s = (Datum)h; %s = 0;\n", rv, rn);
-                warpjit_buf_printf(b,
-                    "    } else {\n"
-                    "      RD(u8, fc, OFF_FC_ISNULL) = 0;\n"
-                    "      void* fn = RD(void*, STEP(%d), OFF_ST_HASH_FNADDR);\n"
-                    "      h ^= (u32)warpjit_call_pgfn(fn, fc);\n"
-                    "      %s = (Datum)h; %s = 0;\n"
-                    "    }\n"
-                    "  }\n", i, rv, rn);
+                {
+                    warpjit_buf_printf(b,
+                        "  { u8* fc = RD(u8*, STEP(%d), OFF_ST_HASH_FCINFO);\n"
+                        "    u8* ires = RD(u8*, STEP(%d), OFF_ST_HASH_IRES);\n"
+                        "    u32 h = (u32)RD(Datum, ires, OFF_NL_VAL);\n"
+                        "    h = (h << 1) | (h >> 31);\n"
+                        "    if (__builtin_expect(RD(u8, fc, OFF_FC_ARGS + OFF_NL_NULL), 0)) {\n",
+                        i, i);
+                    if (pl->opcode == EEOP_HASHDATUM_NEXT32_STRICT)
+                        warpjit_buf_printf(b, "      %s = 0; %s = 1; es_rv = 0; es_rn = 1; goto L_%d;\n",
+                                           rv, rn, op->d.hashdatum.jumpdone);
+                    else
+                        warpjit_buf_printf(b, "      %s = (Datum)h; %s = 0;\n", rv, rn);
+                    warpjit_buf_printf(b,
+                        "    } else {\n"
+                        "      RD(u8, fc, OFF_FC_ISNULL) = 0;\n"
+                        "      void* fn = RD(void*, STEP(%d), OFF_ST_HASH_FNADDR);\n"
+                        "      h ^= (u32)warpjit_call_pgfn(fn, fc);\n"
+                        "      %s = (Datum)h; %s = 0;\n"
+                        "    }\n"
+                        "  }\n", i, rv, rn);
+                }
                 break;
 #endif
 
@@ -2040,15 +2226,31 @@ warpjit_expr_emit_function(
                 break;
 
             case EEOP_SCALARARRAYOP:
-                emit_flush_es(b);
-                warpjit_buf_printf(b, "  ExecEvalScalarArrayOp(es, STEP(%d));\n", i);
-                emit_reload_es(b, &slot_use);
+                if (pl->inlined_saop)
+                {
+                    warpjit_op_emit_saop(b, op->d.scalararrayop.finfo->fn_oid,
+                                         op->d.scalararrayop.useOr, false, i, rv, rn);
+                }
+                else
+                {
+                    emit_flush_es(b);
+                    warpjit_buf_printf(b, "  ExecEvalScalarArrayOp(es, STEP(%d));\n", i);
+                    emit_reload_es(b, &slot_use);
+                }
                 break;
 
             case EEOP_HASHED_SCALARARRAYOP:
-                emit_flush_es(b);
-                warpjit_buf_printf(b, "  ExecEvalHashedScalarArrayOp(es, STEP(%d), ec);\n", i);
-                emit_reload_es(b, &slot_use);
+                if (pl->inlined_saop)
+                {
+                    warpjit_op_emit_saop(b, op->d.hashedscalararrayop.finfo->fn_oid,
+                                         op->d.hashedscalararrayop.inclause, true, i, rv, rn);
+                }
+                else
+                {
+                    emit_flush_es(b);
+                    warpjit_buf_printf(b, "  ExecEvalHashedScalarArrayOp(es, STEP(%d), ec);\n", i);
+                    emit_reload_es(b, &slot_use);
+                }
                 break;
 
             case EEOP_XMLEXPR:
@@ -2206,8 +2408,16 @@ warpjit_expr_emit_function(
 
                 if (pl->inlined_agg)
                 {
+                    char a1v[32] = "", a1n[32] = "";
+                    if (pl->arg_producer[0] >= 0)
+                    {
+                        snprintf(a1v, sizeof(a1v), "rv_%d", pl->arg_producer[0]);
+                        snprintf(a1n, sizeof(a1n), "rn_%d", pl->arg_producer[0]);
+                    }
                     warpjit_op_emit_agg_trans(b, op->d.agg_trans.pertrans->transfn_oid,
-                                              i, !is_strict);
+                                              i, !is_strict,
+                                              a1v[0] ? a1v : NULL,
+                                              a1n[0] ? a1n : NULL);
                 }
                 else
                 {
@@ -2215,7 +2425,7 @@ warpjit_expr_emit_function(
                     if (pl->inlined_byref_extrema)
                     {
                         has_extrema_guard = warpjit_op_emit_byref_extrema_guard(
-                            b, op->d.agg_trans.pertrans->transfn_oid, i);
+                            b, op->d.agg_trans.pertrans->transfn_oid, i, NULL);
                     }
 
                     /* Switch CurrentMemoryContext inline to per-tuple tmpcontext so
